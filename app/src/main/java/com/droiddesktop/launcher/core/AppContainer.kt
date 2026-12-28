@@ -8,7 +8,9 @@ import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.media.AudioManager
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
@@ -23,6 +25,8 @@ import com.droiddesktop.launcher.input.InputInjectionBridge
 import com.droiddesktop.launcher.input.LiquidCursorOverlay
 import com.droiddesktop.launcher.input.OverlayHitTarget
 import com.droiddesktop.launcher.input.OverlayHitTestRegistry
+import com.droiddesktop.launcher.input.OverlayTrackpadController
+import com.droiddesktop.launcher.input.OverlayTrackpadPolicy
 import com.droiddesktop.launcher.shader.GenieEffectOverlay
 import com.droiddesktop.launcher.shader.GlassQualityPreset
 import com.droiddesktop.launcher.shader.LiquidGlassShaderEngine
@@ -46,11 +50,14 @@ import androidx.compose.material.icons.rounded.FilterNone
 import androidx.compose.material.icons.rounded.Remove
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -78,6 +85,13 @@ class AppContainer(context: Context) {
     val inputBridge: InputInjectionBridge = InputInjectionBridge(
         hitTestRegistry = hitTestRegistry,
         onCursorMoved = { x, y -> shaderEngine.updateCursorPosition(x, y) }
+    )
+
+    val overlayTrackpadController: OverlayTrackpadController = OverlayTrackpadController(
+        context = appContext,
+        inputBridge = inputBridge,
+        scope = appScope,
+        density = appContext.resources.displayMetrics.density
     )
 
     val genieOverlay: GenieEffectOverlay = GenieEffectOverlay(appContext, shaderEngine)
@@ -115,9 +129,11 @@ class AppContainer(context: Context) {
     private var lastFloatingKeyboardBounds: PixelRect? = null
     private val lastDragPositions = HashMap<String, Pair<Float, Float>>()
     private var cursorOverlay: LiquidCursorOverlay? = null
+    private var cursorOverlayUsesAccessibility = false
     private var overlayBoundToAccessibility = false
     private var lastOverlayWindowManager: WindowManager? = null
     private var autoNullImeAttempted = false
+    private var shizukuTaskPollerJob: Job? = null
 
     val tilingCoordinator: AutoTilingCoordinator = AutoTilingCoordinator(
         platformActions = object : TilingPlatformActions {
@@ -237,6 +253,7 @@ class AppContainer(context: Context) {
         onBoundsChanged = { bounds ->
             lastFloatingKeyboardBounds = bounds
             DroidDesktopAccessibilityService.instance.value?.setFloatingKeyboardBounds(bounds)
+            overlayTrackpadController.setFloatingKeyboardBounds(bounds)
             _isVirtualKeyboardOpen.value = bounds != null && floatingKeyboardOverlay.isVisible
         }
     )
@@ -251,6 +268,9 @@ class AppContainer(context: Context) {
             appScope.launch {
                 val settings = settingsStore.settingsFlow.value
                 val (w, h) = _currentDisplaySize.value
+                overlayTrackpadController.detach()
+                stopShizukuTaskPoller()
+
                 service.attachInputBridge(inputBridge)
                 service.updateDisplaySize(w, h)
                 service.setTrackpadSensitivity(settings.pointerSensitivity)
@@ -262,7 +282,8 @@ class AppContainer(context: Context) {
                 if (wm != null) {
                     attachOverlays(wm, useAccessibilityOverlay = true)
                 }
-                attachCursorOverlay(service)
+                attachCursorOverlay(service, useAccessibilityOverlay = true)
+                syncOverlayTrackpadAndCursorState()
                 syncSystemCursorVisibility()
             }
         }
@@ -279,6 +300,8 @@ class AppContainer(context: Context) {
                         attachOverlays(appWm, useAccessibilityOverlay = false)
                     }
                 }
+                syncOverlayTrackpadAndCursorState()
+                startShizukuTaskPollerIfNeeded()
             }
         }
 
@@ -308,6 +331,9 @@ class AppContainer(context: Context) {
             override val isShizukuReady: Boolean
                 get() = shizukuBridge.isReady
 
+            override val requiresOverlayPassThrough: Boolean
+                get() = DroidDesktopAccessibilityService.instance.value == null && overlayTrackpadController.isAttached
+
             override fun injectHover(x: Float, y: Float) {
                 shizukuBridge.injectMouseHover(x, y)
             }
@@ -326,6 +352,39 @@ class AppContainer(context: Context) {
 
             override fun injectScroll(x: Float, y: Float, vDelta: Float, hDelta: Float) {
                 shizukuBridge.injectScroll(x, y, vDelta, hDelta)
+            }
+
+            override fun performWithPassThrough(durationMs: Long, block: () -> Unit) {
+                overlayTrackpadController.withPassThrough(durationMs, block)
+            }
+
+            override fun replayInterpolatedDrag(
+                startX: Float,
+                startY: Float,
+                endX: Float,
+                endY: Float,
+                durationMs: Long
+            ) {
+                if (!shizukuBridge.isReady) return
+                val steps = 8
+                val points = OverlayTrackpadPolicy.interpolateDragPoints(startX, startY, endX, endY, steps)
+                val stepDelayMs = (durationMs / steps.toLong()).coerceIn(12L, 60L)
+                overlayTrackpadController.withPassThrough(durationMs + 120L) {
+                    appScope.launch {
+                        val downTime = SystemClock.uptimeMillis()
+                        points.forEachIndexed { index, (px, py) ->
+                            val action = when (index) {
+                                0 -> MotionEvent.ACTION_DOWN
+                                points.lastIndex -> MotionEvent.ACTION_UP
+                                else -> MotionEvent.ACTION_MOVE
+                            }
+                            shizukuBridge.injectDragEvent(action, px, py, downTime)
+                            if (index < points.lastIndex) {
+                                delay(stepDelayMs)
+                            }
+                        }
+                    }
+                }
             }
 
             override fun fallbackTap(x: Float, y: Float) {
@@ -358,11 +417,16 @@ class AppContainer(context: Context) {
                 tilingCoordinator.setLayoutMode(settings.layoutMode)
                 floatingKeyboardOverlay.updateScale(parseKeyboardScale(settings.keyboardScale))
 
+                overlayTrackpadController.setSensitivity(settings.pointerSensitivity)
+                overlayTrackpadController.setAcceleration(settings.pointerAcceleration)
+                overlayTrackpadController.setEdgeScrollStripDp(settings.edgeScrollStripDp)
+
                 DroidDesktopAccessibilityService.instance.value?.apply {
                     setTrackpadSensitivity(settings.pointerSensitivity)
                     setTrackpadAcceleration(settings.pointerAcceleration)
                     setTrackpadCaptureEnabled(settings.trackpadEnabled)
                 }
+                syncOverlayTrackpadAndCursorState()
                 syncSystemCursorVisibility()
             }
         }
@@ -406,17 +470,26 @@ class AppContainer(context: Context) {
                     shizukuBridge.enableFreeformSettings()
                     tilingCoordinator.syncFromPlatform()
                     syncSystemCursorVisibility()
+                    startShizukuTaskPollerIfNeeded()
                     if (!autoNullImeAttempted) {
                         autoNullImeAttempted = true
                         applyNullImeIfPossible()
                     }
+                } else {
+                    stopShizukuTaskPoller()
                 }
+                syncOverlayTrackpadAndCursorState()
             }
         }
 
         appScope.launch {
             taskbarOverlay.isAttachedFlow.collect { attached ->
                 _taskbarAttached.value = attached
+                if (attached) {
+                    startShizukuTaskPollerIfNeeded()
+                } else {
+                    stopShizukuTaskPoller()
+                }
             }
         }
     }
@@ -427,7 +500,8 @@ class AppContainer(context: Context) {
             val wm = accessibility.getSystemService(WindowManager::class.java)
             if (wm != null) {
                 attachOverlays(wm, useAccessibilityOverlay = true)
-                attachCursorOverlay(accessibility)
+                attachCursorOverlay(accessibility, useAccessibilityOverlay = true)
+                syncOverlayTrackpadAndCursorState()
                 return
             }
         }
@@ -435,6 +509,8 @@ class AppContainer(context: Context) {
             val wm = windowManager ?: appContext.getSystemService(WindowManager::class.java)
             if (wm != null) {
                 attachOverlays(wm, useAccessibilityOverlay = false)
+                attachCursorOverlay(appContext, useAccessibilityOverlay = false)
+                syncOverlayTrackpadAndCursorState()
             }
         }
     }
@@ -449,16 +525,31 @@ class AppContainer(context: Context) {
         lastOverlayWindowManager = windowManager
         overlayBoundToAccessibility = useAccessibilityOverlay
 
+        val (w, h) = _currentDisplaySize.value
+        if (!useAccessibilityOverlay) {
+            val settings = settingsStore.settingsFlow.value
+            overlayTrackpadController.updateDisplaySize(w, h)
+            overlayTrackpadController.setSensitivity(settings.pointerSensitivity)
+            overlayTrackpadController.setAcceleration(settings.pointerAcceleration)
+            overlayTrackpadController.setEdgeScrollStripDp(settings.edgeScrollStripDp)
+            overlayTrackpadController.setFloatingKeyboardBounds(lastFloatingKeyboardBounds)
+            // Attach FIRST so it stays at the lowest z-order below titlebars, taskbar, keyboard, and cursor.
+            overlayTrackpadController.attach(windowManager)
+        } else {
+            overlayTrackpadController.detach()
+        }
+
         genieOverlay.attach(windowManager, useAccessibilityOverlay)
         windowChromeManager.attach(windowManager, useAccessibilityOverlay)
         taskbarOverlay.attach(windowManager, useAccessibilityOverlay)
 
-        val (w, h) = _currentDisplaySize.value
         taskbarOverlay.updateDisplaySize(w, h)
         refreshWindowChromeNow()
     }
 
     fun detachOverlays() {
+        stopShizukuTaskPoller()
+        overlayTrackpadController.detach()
         genieOverlay.detach()
         windowChromeManager.detach()
         taskbarOverlay.detach()
@@ -470,18 +561,22 @@ class AppContainer(context: Context) {
         overlayBoundToAccessibility = false
     }
 
-    private fun attachCursorOverlay(service: DroidDesktopAccessibilityService) {
-        if (cursorOverlay?.isShowing == true) return
+    private fun attachCursorOverlay(hostContext: Context, useAccessibilityOverlay: Boolean) {
+        if (cursorOverlay?.isShowing == true && cursorOverlayUsesAccessibility == useAccessibilityOverlay) {
+            return
+        }
         cursorOverlay?.hide()
-        cursorOverlay = LiquidCursorOverlay(service, inputBridge.cursorUiState).also {
+        cursorOverlayUsesAccessibility = useAccessibilityOverlay
+        cursorOverlay = LiquidCursorOverlay(hostContext, inputBridge.cursorUiState).also {
             it.show()
         }
-        inputBridge.setCursorVisible(settingsStore.settingsFlow.value.trackpadEnabled)
+        syncOverlayTrackpadAndCursorState()
     }
 
     private fun detachCursorOverlay() {
         cursorOverlay?.hide()
         cursorOverlay = null
+        cursorOverlayUsesAccessibility = false
         inputBridge.setCursorVisible(false)
     }
 
@@ -493,6 +588,7 @@ class AppContainer(context: Context) {
                 shaderEngine.setDesktopVisible(true)
             }
         }
+        syncOverlayTrackpadAndCursorState()
     }
 
     fun openApp(app: AppInfo) {
@@ -542,6 +638,7 @@ class AppContainer(context: Context) {
     fun openSetupWizard(launchActivityIfBackground: Boolean = true) {
         dismissAllPopups()
         _isSetupWizardOpen.value = true
+        syncOverlayTrackpadAndCursorState()
         if (launchActivityIfBackground && !_isActivityResumed.value) {
             runCatching {
                 val intent = Intent(appContext, DesktopActivity::class.java).apply {
@@ -557,6 +654,7 @@ class AppContainer(context: Context) {
         if (markDismissed) {
             settingsStore.setSetupWizardDismissed(true)
         }
+        syncOverlayTrackpadAndCursorState()
     }
 
     fun dismissAllPopups() {
@@ -662,6 +760,7 @@ class AppContainer(context: Context) {
         val constraints = buildConstraints(context, safeW, safeH)
         tilingCoordinator.updateConstraints(constraints)
         taskbarOverlay.updateDisplaySize(safeW, safeH)
+        overlayTrackpadController.updateDisplaySize(safeW, safeH)
         DroidDesktopAccessibilityService.instance.value?.updateDisplaySize(safeW, safeH)
         if (floatingKeyboardOverlay.isVisible) {
             floatingKeyboardOverlay.updateScale(parseKeyboardScale(settingsStore.settingsFlow.value.keyboardScale))
@@ -735,6 +834,7 @@ class AppContainer(context: Context) {
     }
 
     fun shutdown() {
+        stopShizukuTaskPoller()
         detachCursorOverlay()
         detachOverlays()
         floatingKeyboardOverlay.destroy()
@@ -744,10 +844,64 @@ class AppContainer(context: Context) {
         DroidDesktopAccessibilityService.serviceHook = null
     }
 
+    fun syncOverlayTrackpadAndCursorState() {
+        val overlayOk = isOverlayGranted()
+        val trackpadOn = settingsStore.settingsFlow.value.trackpadEnabled
+        val a11yConnected = DroidDesktopAccessibilityService.instance.value != null
+        val shizukuReady = shizukuBridge.isReady
+        val desktopInForeground = _isActivityResumed.value && tilingCoordinator.visibleWindows.value.isEmpty()
+        val wizardOpen = _isSetupWizardOpen.value
+
+        val captureEnabled = OverlayTrackpadPolicy.shouldCaptureOverlayTrackpad(
+            overlayGranted = overlayOk,
+            trackpadEnabled = trackpadOn,
+            accessibilityConnected = a11yConnected,
+            shizukuReady = shizukuReady,
+            desktopInForeground = desktopInForeground,
+            setupWizardOpen = wizardOpen
+        )
+        overlayTrackpadController.setCaptureEnabled(captureEnabled)
+
+        val showCursor = OverlayTrackpadPolicy.shouldShowCursorOverlay(
+            overlayGranted = overlayOk,
+            trackpadEnabled = trackpadOn,
+            accessibilityConnected = a11yConnected,
+            shizukuReady = shizukuReady,
+            desktopInForeground = desktopInForeground,
+            setupWizardOpen = wizardOpen
+        )
+        inputBridge.setCursorVisible(showCursor && cursorOverlay?.isShowing == true)
+    }
+
+    private fun startShizukuTaskPollerIfNeeded() {
+        if (!shizukuBridge.isReady ||
+            DroidDesktopAccessibilityService.instance.value != null ||
+            !taskbarOverlay.isAttached
+        ) {
+            return
+        }
+        if (shizukuTaskPollerJob?.isActive == true) return
+        shizukuTaskPollerJob = appScope.launch {
+            while (isActive &&
+                shizukuBridge.isReady &&
+                DroidDesktopAccessibilityService.instance.value == null &&
+                taskbarOverlay.isAttached
+            ) {
+                tilingCoordinator.syncFromPlatform()
+                delay(SHIZUKU_TASK_POLL_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun stopShizukuTaskPoller() {
+        shizukuTaskPollerJob?.cancel()
+        shizukuTaskPollerJob = null
+    }
+
     private fun syncSystemCursorVisibility() {
         if (!shizukuBridge.isReady) return
         val hideSystemCursor = settingsStore.settingsFlow.value.trackpadEnabled &&
-            DroidDesktopAccessibilityService.instance.value != null
+            (DroidDesktopAccessibilityService.instance.value != null || overlayTrackpadController.isAttached)
         shizukuBridge.setSystemCursorVisibility(!hideSystemCursor)
     }
 
@@ -939,6 +1093,7 @@ class AppContainer(context: Context) {
 
         private const val TASK_RECORD_STRIDE = 6
         private const val WINDOWING_MODE_FREEFORM = 5
+        private const val SHIZUKU_TASK_POLL_INTERVAL_MS = 1200L
 
         private val IGNORED_SYSTEM_PACKAGES = setOf(
             "com.android.systemui",

@@ -50,8 +50,9 @@ import com.droiddesktop.launcher.shizuku.ShizukuConnectionState
 import com.droiddesktop.launcher.ui.theme.GlassPalette
 
 /**
- * Guided 5-step Liquid Glass onboarding dialog covering Overlay permission, Accessibility Service,
- * Shizuku Wireless Debugging, Built-in Null IME, and Default Home Launcher selection.
+ * Guided 5-step Liquid Glass onboarding dialog prioritizing the 100% legal
+ * Overlay + Shizuku flow (never blocked by Android Restricted Settings), with
+ * Accessibility Service clearly marked optional plus an official App Info shortcut.
  */
 @Composable
 fun SetupWizardDialog(
@@ -68,6 +69,8 @@ fun SetupWizardDialog(
             if (event == Lifecycle.Event.ON_RESUME) {
                 refreshNonce++
                 container.shizukuBridge.start()
+                container.attachOverlaysIfPermitted()
+                container.syncOverlayTrackpadAndCursorState()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -75,12 +78,12 @@ fun SetupWizardDialog(
     }
 
     val overlayOk = remember(refreshNonce) { container.isOverlayGranted() }
-    val accessibilityOk = remember(refreshNonce) { container.isAccessibilityEnabled() }
     val shizukuOk = shizukuState == ShizukuConnectionState.CONNECTED
     val nullImeOk = remember(refreshNonce, shizukuState) {
         container.isNullImeActive() || container.isNullImeEnabled()
     }
     val homeOk = remember(refreshNonce) { container.isDefaultHome() }
+    val accessibilityOk = remember(refreshNonce) { container.isAccessibilityEnabled() }
 
     Box(
         modifier = Modifier
@@ -93,7 +96,7 @@ fun SetupWizardDialog(
         Column(
             modifier = Modifier
                 .widthIn(max = 540.dp)
-                .heightIn(max = 640.dp)
+                .heightIn(max = 660.dp)
                 .fillMaxWidth()
                 .liquidGlass(
                     shaderEngine = container.shaderEngine,
@@ -103,7 +106,7 @@ fun SetupWizardDialog(
                     elevationShadow = true
                 )
                 .clip(RoundedCornerShape(24.dp))
-                .background(GlassPalette.DeepObsidian.copy(alpha = 0.72f))
+                .background(GlassPalette.DeepObsidian.copy(alpha = 0.78f))
                 .clickable(enabled = false) {}
                 .padding(20.dp)
                 .verticalScroll(rememberScrollState()),
@@ -122,7 +125,7 @@ fun SetupWizardDialog(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Aktifkan 5 komponen agar auto-tiling, trackpad XFCE & Liquid Glass optimal.",
+                        text = "Cukup aktifkan Langkah 1 & 2 (Overlay + Shizuku) — 100% legal tanpa terblokir Setelan Terbatas.",
                         color = GlassPalette.TextSecondary,
                         fontSize = 12.sp
                     )
@@ -140,8 +143,8 @@ fun SetupWizardDialog(
 
             WizardStepRow(
                 stepNumber = 1,
-                title = "Izin Overlay (Taskbar & Window Chrome)",
-                description = "Diperlukan untuk taskbar 95%, titlebar, Virtual Keyboard 100%, dan Genie overlay.",
+                title = "Izin Overlay (Wajib)",
+                description = "Untuk taskbar 95%, kursor & trackpad XFCE invisible, titlebar, Virtual Keyboard 100%, dan Genie Effect. Tidak diblokir Setelan Terbatas.",
                 isDone = overlayOk,
                 actionLabel = if (overlayOk) "Aktif" else "Izinkan",
                 onAction = {
@@ -157,30 +160,13 @@ fun SetupWizardDialog(
 
             WizardStepRow(
                 stepNumber = 2,
-                title = "Accessibility Service (Trackpad XFCE)",
-                description = "Mengaktifkan trackpad layar penuh invisible, klik kanan tahan 0.5 detik, dan fallback gesture.",
-                isDone = accessibilityOk,
-                actionLabel = if (accessibilityOk) "Aktif" else "Buka Pengaturan",
-                onAction = {
-                    runCatching {
-                        context.startActivity(
-                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                        )
-                    }
-                }
-            )
-
-            WizardStepRow(
-                stepNumber = 3,
-                title = "Shizuku (Freeform Multi-Window & Cursor)",
+                title = "Shizuku (Wajib untuk Auto-Tiling & Klik App Lain)",
                 description = when (shizukuState) {
-                    ShizukuConnectionState.CONNECTED -> "Terhubung (UID 2000 shell aktif)."
-                    ShizukuConnectionState.BINDER_READY_NO_PERMISSION -> "Shizuku berjalan — ketuk Izinkan untuk akses."
-                    ShizukuConnectionState.PERMISSION_DENIED -> "Izin Shizuku ditolak — ubah di aplikasi Shizuku."
+                    ShizukuConnectionState.CONNECTED -> "Terhubung (UID 2000 shell aktif) — auto-tiling, klik kiri/kanan, scroll & task sync berjalan."
+                    ShizukuConnectionState.BINDER_READY_NO_PERMISSION -> "Shizuku berjalan — ketuk Izinkan untuk memberikan akses."
+                    ShizukuConnectionState.PERMISSION_DENIED -> "Izin Shizuku ditolak — ubah izin di aplikasi Shizuku."
                     ShizukuConnectionState.CONNECTING -> "Menghubungkan ke service privileged..."
-                    ShizukuConnectionState.DISCONNECTED -> "Jalankan Shizuku via Wireless Debugging (opsional; mode Fallback tetap aktif)."
+                    ShizukuConnectionState.DISCONNECTED -> "Jalankan Shizuku via Wireless Debugging (tanpa root & tanpa Setelan Terbatas)."
                 },
                 isDone = shizukuOk,
                 actionLabel = when {
@@ -210,9 +196,9 @@ fun SetupWizardDialog(
             )
 
             WizardStepRow(
-                stepNumber = 4,
+                stepNumber = 3,
                 title = "Built-in Silent Keyboard (Null IME)",
-                description = "Mencegah keyboard bawaan HP muncul otomatis — gunakan Virtual Keyboard 100% dari Control Panel.",
+                description = "Mencegah keyboard bawaan HP muncul otomatis — pakai Virtual Keyboard Full 100% dari Control Panel.",
                 isDone = nullImeOk,
                 actionLabel = when {
                     container.isNullImeActive() -> "Aktif"
@@ -237,15 +223,44 @@ fun SetupWizardDialog(
             )
 
             WizardStepRow(
-                stepNumber = 5,
+                stepNumber = 4,
                 title = "Jadikan Home Launcher Default",
-                description = "Menjadikan DroidDesktop sebagai desktop utama saat menekan tombol Home.",
+                description = "Opsional/direkomendasikan agar tombol Home selalu kembali ke DroidDesktop.",
                 isDone = homeOk,
                 actionLabel = if (homeOk) "Default" else "Atur Home",
                 onAction = {
                     runCatching {
                         context.startActivity(
                             Intent(Settings.ACTION_HOME_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        )
+                    }
+                }
+            )
+
+            WizardStepRow(
+                stepNumber = 5,
+                title = "Accessibility Service (Opsional — Continuous Drag)",
+                description = "DroidDesktop SUDAH berjalan penuh hanya dengan Langkah 1 + 2 (Overlay + Shizuku). " +
+                    "Aktifkan ini hanya bila ingin continuous cross-app drag. Jika muncul \"Setelan Terbatas\", " +
+                    "ketuk Info Aplikasi → menu ⋮ kanan atas (atau gulir ke bawah di Android 15+/HiOS/XOS) → Izinkan setelan terbatas.",
+                isDone = accessibilityOk,
+                actionLabel = if (accessibilityOk) "Aktif" else "Buka Aksesibilitas",
+                secondaryActionLabel = if (accessibilityOk) null else "Info Aplikasi (Buka Setelan Terbatas)",
+                onSecondaryAction = {
+                    runCatching {
+                        val intent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:${context.packageName}")
+                        ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                        context.startActivity(intent)
+                    }
+                },
+                onAction = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
                         )
@@ -268,7 +283,7 @@ fun SetupWizardDialog(
                         .padding(horizontal = 18.dp, vertical = 10.dp)
                 ) {
                     Text(
-                        text = if (overlayOk && accessibilityOk) "Masuk ke Desktop" else "Lanjut ke Desktop (Fallback)",
+                        text = if (overlayOk && shizukuOk) "Masuk ke Desktop" else "Lanjut ke Desktop",
                         color = GlassPalette.TextPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold
@@ -286,9 +301,11 @@ private fun WizardStepRow(
     description: String,
     isDone: Boolean,
     actionLabel: String,
-    onAction: () -> Unit
+    onAction: () -> Unit,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
@@ -303,50 +320,74 @@ private fun WizardStepRow(
                 RoundedCornerShape(16.dp)
             )
             .padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Icon(
-            imageVector = if (isDone) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-            contentDescription = null,
-            tint = if (isDone) GlassPalette.PrismEmerald else GlassPalette.TextMuted,
-            modifier = Modifier.size(20.dp)
-        )
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                text = "$stepNumber. $title",
-                color = GlassPalette.TextPrimary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = description,
-                color = GlassPalette.TextSecondary,
-                fontSize = 11.sp
-            )
-        }
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(10.dp))
-                .background(
-                    if (isDone) GlassPalette.PrismEmerald.copy(alpha = 0.18f)
-                    else GlassPalette.PrismCyan.copy(alpha = 0.22f)
-                )
-                .border(
-                    0.75.dp,
-                    if (isDone) GlassPalette.PrismEmerald.copy(alpha = 0.5f)
-                    else GlassPalette.PrismCyan.copy(alpha = 0.65f),
-                    RoundedCornerShape(10.dp)
-                )
-                .clickable(onClick = onAction)
-                .padding(horizontal = 10.dp, vertical = 7.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = actionLabel,
-                color = GlassPalette.TextPrimary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold
+            Icon(
+                imageVector = if (isDone) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                contentDescription = null,
+                tint = if (isDone) GlassPalette.PrismEmerald else GlassPalette.TextMuted,
+                modifier = Modifier.size(20.dp)
             )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "$stepNumber. $title",
+                    color = GlassPalette.TextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = description,
+                    color = GlassPalette.TextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(
+                        if (isDone) GlassPalette.PrismEmerald.copy(alpha = 0.18f)
+                        else GlassPalette.PrismCyan.copy(alpha = 0.22f)
+                    )
+                    .border(
+                        0.75.dp,
+                        if (isDone) GlassPalette.PrismEmerald.copy(alpha = 0.5f)
+                        else GlassPalette.PrismCyan.copy(alpha = 0.65f),
+                        RoundedCornerShape(10.dp)
+                    )
+                    .clickable(onClick = onAction)
+                    .padding(horizontal = 10.dp, vertical = 7.dp)
+            ) {
+                Text(
+                    text = actionLabel,
+                    color = GlassPalette.TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        if (secondaryActionLabel != null && onSecondaryAction != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.End)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(GlassPalette.PrismAmber.copy(alpha = 0.16f))
+                    .border(0.75.dp, GlassPalette.PrismAmber.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                    .clickable(onClick = onSecondaryAction)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = secondaryActionLabel,
+                    color = GlassPalette.TextPrimary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
     }
 }
