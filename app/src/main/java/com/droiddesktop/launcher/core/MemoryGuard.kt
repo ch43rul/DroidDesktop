@@ -51,6 +51,7 @@ class MemoryGuard(context: Context) {
         }
     }
 
+    @Suppress("DEPRECATION")
     fun onTrimMemory(level: Int, onTrimCaches: () -> Unit = {}) {
         refresh()
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
