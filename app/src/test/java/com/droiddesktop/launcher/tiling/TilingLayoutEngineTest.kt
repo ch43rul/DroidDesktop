@@ -1,5 +1,7 @@
 package com.droiddesktop.launcher.tiling
 
+import com.droiddesktop.launcher.core.AppInfo
+import com.droiddesktop.launcher.daemon.DaemonTaskInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -329,5 +331,196 @@ class TilingLayoutEngineTest {
         val slots = TilingLayoutEngine.computeSlots(seven, TilingLayoutMode.ADAPTIVE_MASTER_STACK, landscape)
         assertSlotsValid(slots, 6, landscape)
         assertFalse(slots.any { it.windowId == "app-2" })
+    }
+
+    private class FakeTilingPlatformActions : TilingPlatformActions {
+        var visibleTasks: List<DaemonTaskInfo> = emptyList()
+        val resizedTasks: MutableList<Pair<Int, PixelRect>> = ArrayList()
+        val launchedApps: MutableList<Triple<String, String, PixelRect>> = ArrayList()
+        val minimizedTaskIds: MutableList<Int> = ArrayList()
+        val closedTaskIds: MutableList<Int> = ArrayList()
+        val focusedTaskIds: MutableList<Int> = ArrayList()
+
+        override fun launchFreeform(pkg: String, cls: String, bounds: PixelRect) {
+            launchedApps.add(Triple(pkg, cls, bounds))
+        }
+
+        override fun resizeTask(taskId: Int, bounds: PixelRect) {
+            resizedTasks.add(taskId to bounds)
+        }
+
+        override fun focusTask(taskId: Int) {
+            focusedTaskIds.add(taskId)
+        }
+
+        override fun minimizeTask(taskId: Int) {
+            minimizedTaskIds.add(taskId)
+        }
+
+        override fun closeTask(taskId: Int) {
+            closedTaskIds.add(taskId)
+        }
+
+        override fun queryVisibleTasks(onResult: (tasks: List<DaemonTaskInfo>) -> Unit) {
+            onResult(visibleTasks)
+        }
+
+        override fun playGenieOpen(targetRect: PixelRect, iconX: Float, iconY: Float, label: String) = Unit
+
+        override fun playGenieMinimize(sourceRect: PixelRect, iconX: Float, iconY: Float, label: String) = Unit
+
+        override fun onDesktopVisibilityChanged(isDesktopVisible: Boolean) = Unit
+    }
+
+    @Test
+    fun chromeEligibleSlots_alwaysEmptyWhenPrivilegedTilingInactive() {
+        val actions = FakeTilingPlatformActions()
+        val nowMs = 1_000L
+        val coordinator = AutoTilingCoordinator(
+            platformActions = actions,
+            initialConstraints = landscape,
+            clockMs = { nowMs }
+        )
+
+        val chrome = AppInfo("com.android.chrome", "Main", "Chrome")
+        val notes = AppInfo("com.example.notes", "NotesActivity", "Catatan")
+
+        coordinator.launchApp(chrome)
+        coordinator.launchApp(notes)
+
+        assertFalse(coordinator.isPrivilegedTilingActive.value)
+        assertEquals(2, coordinator.activeSlots.value.size)
+        assertTrue(
+            "No fake titlebars may be emitted when privileged tiling is inactive",
+            coordinator.chromeEligibleSlots.value.isEmpty()
+        )
+    }
+
+    @Test
+    fun chromeEligibleSlots_showsForFreeformAndHidesForFullscreenAndDisconnect() {
+        val actions = FakeTilingPlatformActions()
+        var nowMs = 5_000L
+        val coordinator = AutoTilingCoordinator(
+            platformActions = actions,
+            initialConstraints = landscape,
+            clockMs = { nowMs }
+        )
+        coordinator.setPrivilegedTilingActive(true)
+
+        val chrome = AppInfo("com.android.chrome", "Main", "Chrome")
+        coordinator.launchApp(chrome)
+
+        // Immediately after launch under active daemon, 3000ms grace window allows chrome.
+        assertEquals(1, coordinator.chromeEligibleSlots.value.size)
+
+        // Daemon confirms Chrome is actually in Freeform mode (windowingMode = 5).
+        nowMs += 200L
+        actions.visibleTasks = listOf(
+            DaemonTaskInfo(
+                taskId = 42,
+                packageName = "com.android.chrome",
+                bounds = PixelRect(8, 120, 2392, 964),
+                windowingMode = DaemonTaskInfo.WINDOWING_MODE_FREEFORM
+            )
+        )
+        coordinator.syncFromPlatform()
+        assertEquals(1, coordinator.chromeEligibleSlots.value.size)
+        assertEquals(42, coordinator.chromeEligibleSlots.value.first().taskId)
+
+        // Task switches to fullscreen covering the entire display (windowingMode = 1) -> hide chrome.
+        actions.visibleTasks = listOf(
+            DaemonTaskInfo(
+                taskId = 42,
+                packageName = "com.android.chrome",
+                bounds = PixelRect(0, 0, landscape.displayWidth, landscape.displayHeight),
+                windowingMode = 1
+            )
+        )
+        coordinator.syncFromPlatform()
+        assertTrue(
+            "Chrome overlay must hide for fullscreen windowingMode=1 tasks",
+            coordinator.chromeEligibleSlots.value.isEmpty()
+        )
+
+        // Grace window stays cleared once rejected, even before next poll.
+        assertTrue(coordinator.activeSlots.value.size == 1)
+
+        // Returning to freeform re-enables chrome immediately.
+        actions.visibleTasks = listOf(
+            DaemonTaskInfo(
+                taskId = 42,
+                packageName = "com.android.chrome",
+                bounds = PixelRect(8, 120, 1196, 964),
+                windowingMode = DaemonTaskInfo.WINDOWING_MODE_FREEFORM
+            )
+        )
+        coordinator.syncFromPlatform()
+        assertEquals(1, coordinator.chromeEligibleSlots.value.size)
+
+        // Disconnecting daemon clears chrome immediately.
+        coordinator.setPrivilegedTilingActive(false)
+        assertTrue(coordinator.chromeEligibleSlots.value.isEmpty())
+    }
+
+    @Test
+    fun updateConstraints_portraitToLandscape_immediatelyRecalculatesSlots() {
+        val actions = FakeTilingPlatformActions()
+        val nowMs = 1_000L
+        val coordinator = AutoTilingCoordinator(
+            platformActions = actions,
+            initialConstraints = portrait,
+            clockMs = { nowMs }
+        )
+        coordinator.setPrivilegedTilingActive(true)
+
+        val app1 = AppInfo("com.example.one", "Main", "One")
+        val app2 = AppInfo("com.example.two", "Main", "Two")
+        coordinator.launchApp(app1)
+        coordinator.launchApp(app2)
+
+        actions.visibleTasks = listOf(
+            DaemonTaskInfo(11, app1.packageName, PixelRect(8, 144, 1072, 1168), DaemonTaskInfo.WINDOWING_MODE_FREEFORM),
+            DaemonTaskInfo(12, app2.packageName, PixelRect(8, 1240, 1072, 2264), DaemonTaskInfo.WINDOWING_MODE_FREEFORM)
+        )
+        coordinator.syncFromPlatform()
+        actions.resizedTasks.clear()
+
+        val portraitSlots = coordinator.activeSlots.value
+        assertSlotsValid(portraitSlots, 2, portrait)
+        assertEquals(portraitSlots[0].fullSlotRect.width, portraitSlots[1].fullSlotRect.width)
+        assertTrue(portraitSlots[0].fullSlotRect.bottom <= portraitSlots[1].fullSlotRect.top)
+
+        // Rotate Portrait (1080x2400) -> Landscape (2400x1080).
+        coordinator.updateConstraints(landscape)
+
+        val landscapeSlots = coordinator.activeSlots.value
+        assertSlotsValid(landscapeSlots, 2, landscape)
+        assertEquals(2, coordinator.chromeEligibleSlots.value.size)
+        val landscapeUsable = TilingLayoutEngine.computeUsableArea(landscape)
+        assertEquals(landscapeUsable.height, landscapeSlots[0].fullSlotRect.height)
+        assertEquals(landscapeUsable.height, landscapeSlots[1].fullSlotRect.height)
+        assertTrue(landscapeSlots[0].fullSlotRect.right <= landscapeSlots[1].fullSlotRect.left)
+        assertTrue(landscapeSlots[0].fullSlotRect.width > portraitSlots[0].fullSlotRect.width)
+        assertTrue(landscapeSlots[0].fullSlotRect.height < portraitSlots[0].fullSlotRect.height)
+        assertEquals(2, actions.resizedTasks.size)
+    }
+
+    @Test
+    fun chromeEligibleSlots_graceWindowExpiresAfter3000ms() {
+        val actions = FakeTilingPlatformActions()
+        var nowMs = 10_000L
+        val coordinator = AutoTilingCoordinator(
+            platformActions = actions,
+            initialConstraints = landscape,
+            clockMs = { nowMs }
+        )
+        coordinator.setPrivilegedTilingActive(true)
+        coordinator.launchApp(AppInfo("com.example.pending", "Main", "Pending"))
+        assertEquals(1, coordinator.chromeEligibleSlots.value.size)
+
+        // Advance past PENDING_CONFIRM_GRACE_MS without daemon confirming the task.
+        nowMs += AutoTilingCoordinator.PENDING_CONFIRM_GRACE_MS + 1L
+        coordinator.syncFromPlatform()
+        assertTrue(coordinator.chromeEligibleSlots.value.isEmpty())
     }
 }

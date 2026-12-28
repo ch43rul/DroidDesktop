@@ -8,44 +8,93 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.droiddesktop.launcher.DroidDesktopApp
 import com.droiddesktop.launcher.R
 
 /**
- * Persistent foreground service keeping the 95% Liquid Glass taskbar, window chrome pool,
- * Shizuku bridge, and tilt sensors active while the user works inside tiled 3rd-party apps.
+ * Persistent foreground service keeping the 95% Liquid Glass taskbar, freeform window chrome
+ * pool, built-in wireless ADB daemon bridge, OTG mouse monitor, tilt sensors, and live
+ * orientation metrics active while the user works inside 3rd-party apps (e.g. Chrome).
  */
 class DesktopOverlayForegroundService : Service() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var displayManager: DisplayManager? = null
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            pushCurrentDisplayMetrics()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
         startInForeground()
 
+        displayManager = getSystemService(DisplayManager::class.java)?.also { dm ->
+            runCatching { dm.registerDisplayListener(displayListener, mainHandler) }
+        }
+
         val container = (application as? DroidDesktopApp)?.container ?: return
-        container.shizukuBridge.start()
+        container.daemonBridge.start()
+        container.otgDeviceMonitor.start()
         container.sensorTiltTracker.start()
         container.attachOverlaysIfPermitted()
+        pushCurrentDisplayMetrics()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val container = (application as? DroidDesktopApp)?.container
         if (container != null) {
+            container.daemonBridge.start()
+            container.otgDeviceMonitor.start()
             container.attachOverlaysIfPermitted()
             container.refreshMemoryAndSensors()
+            pushCurrentDisplayMetrics()
         }
         return START_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        pushCurrentDisplayMetrics()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        displayManager?.let { dm ->
+            runCatching { dm.unregisterDisplayListener(displayListener) }
+        }
+        displayManager = null
         val container = (application as? DroidDesktopApp)?.container
         container?.sensorTiltTracker?.stop()
         super.onDestroy()
+    }
+
+    private fun pushCurrentDisplayMetrics() {
+        val container = (application as? DroidDesktopApp)?.container ?: return
+        val wm = getSystemService(WindowManager::class.java)
+        val bounds = wm?.let { runCatching { it.currentWindowMetrics.bounds }.getOrNull() }
+        if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+            container.updateDisplayMetrics(this, bounds.width(), bounds.height())
+        } else {
+            val dm = resources.displayMetrics
+            if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                container.updateDisplayMetrics(this, dm.widthPixels, dm.heightPixels)
+            }
+        }
     }
 
     private fun startInForeground() {

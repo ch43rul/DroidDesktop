@@ -8,55 +8,63 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
+import kotlin.math.pow
 
 class XfceTrackpadEngineTest {
 
     private fun createEngine(
         width: Int = 1920,
         height: Int = 1080,
-        edgeStripPx: Float = 60f,
-        tapSlopPx: Float = 18f
+        edgeStripPx: Float = 64f,
+        density: Float = 2f,
+        touchSlopPx: Float = 16f
     ): XfceTrackpadEngine {
         return XfceTrackpadEngine().apply {
             setDisplaySize(width, height)
+            setDensityAndTouchSlop(density, touchSlopPx)
             setEdgeScrollStripPx(edgeStripPx)
-            setTapSlopPx(tapSlopPx)
             setCursorPosition(500f, 500f)
         }
     }
 
     @Test
-    fun physics_nonlinearScalingAndNoNanOnZeroOrNegativeDt() {
-        val physicsSlow = XfcePointerPhysics(sensitivity = 1.35f, acceleration = 1.25f)
-        val physicsFast = XfcePointerPhysics(sensitivity = 1.35f, acceleration = 1.25f)
+    fun physics_canvaLiteCurveDefaultsAndFiniteGuards() {
+        val physics = XfcePointerPhysics()
+        assertEquals(1.45f, physics.sensitivity, 0.001f)
+        assertEquals(1.1f, physics.accelerationPower, 0.001f)
 
-        val (slowDx, slowDy) = physicsSlow.computeDelta(rawDx = 1f, rawDy = 0f, dtMs = 16L)
-        val (fastDx, fastDy) = physicsFast.computeDelta(rawDx = 40f, rawDy = 0f, dtMs = 16L)
+        // dist < 0.01 returns zero.
+        assertEquals(0f to 0f, physics.computeDelta(0.005f, 0.005f, 16L))
+        assertEquals(0f to 0f, physics.computeDelta(Float.NaN, Float.POSITIVE_INFINITY, 16L))
 
-        assertTrue("Slow delta should remain pixel-precise (> 0)", slowDx >= 1f)
+        val slow = XfcePointerPhysics(sensitivity = 1.45f, accelerationPower = 1.1f)
+        val fast = XfcePointerPhysics(sensitivity = 1.45f, accelerationPower = 1.1f)
+        val (slowDx, slowDy) = slow.computeDelta(1f, 0f, 16L)
+        val (fastDx, fastDy) = fast.computeDelta(40f, 0f, 16L)
+
+        // Slow: (1 + (1/24)^1.1) * 1.45 ~= 1.49 -> truncates to 1f.
+        // Fast: (1 + 1.25^1.1) * 1.45 ~= 3.303 -> 40 * 3.303 = 132.1 -> 132f.
+        val expectedFast = kotlin.math.truncate(40f * (1.0f + 1.25f.pow(1.1f)) * 1.45f)
+        assertEquals(1f, slowDx, 0.001f)
         assertEquals(0f, slowDy, 0.001f)
+        assertEquals(expectedFast, fastDx, 0.001f)
         assertEquals(0f, fastDy, 0.001f)
+        assertTrue(fastDx / 40f > (slowDx / 1f) * 2f)
 
-        val slowGain = slowDx / 1f
-        val fastGain = fastDx / 40f
-        assertTrue(
-            "Fast sweep effective gain ($fastGain) must exceed slow gain ($slowGain)",
-            fastGain > slowGain * 2f
-        )
-
-        val (zeroDtDx, zeroDtDy) = physicsFast.computeDelta(5f, -5f, 0L)
-        val (negDtDx, negDtDy) = physicsFast.computeDelta(5f, -5f, -12L)
-        val (nanDx, nanDy) = physicsFast.computeDelta(Float.NaN, Float.POSITIVE_INFINITY, 16L)
-        assertTrue(zeroDtDx.isFinite() && zeroDtDy.isFinite())
-        assertTrue(negDtDx.isFinite() && negDtDy.isFinite())
-        assertEquals(0f, nanDx, 0.0f)
-        assertEquals(0f, nanDy, 0.0f)
+        // setAcceleration scales exponent cleanly within 0.8f..1.6f.
+        physics.setAcceleration(0.5f)
+        assertEquals(0.8f, physics.accelerationPower, 0.001f)
+        physics.setAcceleration(3.0f)
+        assertEquals(1.6f, physics.accelerationPower, 0.001f)
+        physics.setAcceleration(Float.NaN)
+        assertEquals(1.1f, physics.accelerationPower, 0.001f)
+        assertEquals(0f, fast.computeDelta(0f, 0f, 0L).first, 0.001f)
+        assertTrue(fast.computeDelta(5f, -5f, -10L).first.isFinite())
     }
 
     @Test
     fun physics_preservesSubPixelRemainderAndResetsCleanly() {
-        val physics = XfcePointerPhysics(sensitivity = 1.0f, acceleration = 0.0f)
-
+        val physics = XfcePointerPhysics(sensitivity = 1.0f, accelerationPower = 1.1f)
         val d1 = physics.computeDelta(0.4f, 0f, 16L).first
         val d2 = physics.computeDelta(0.4f, 0f, 16L).first
         val d3 = physics.computeDelta(0.4f, 0f, 16L).first
@@ -66,8 +74,7 @@ class XfceTrackpadEngineTest {
         assertEquals("Accumulated fractional deltas should emit 1px", 1f, d3, 0.001f)
 
         physics.resetRemainder()
-        val afterReset = physics.computeDelta(0.4f, 0f, 16L).first
-        assertEquals(0f, afterReset, 0.001f)
+        assertEquals(0f, physics.computeDelta(0.4f, 0f, 16L).first, 0.001f)
     }
 
     @Test
@@ -87,39 +94,150 @@ class XfceTrackpadEngineTest {
     }
 
     @Test
-    fun engine_singleTapEmitsLeftClick() {
+    fun engine_singleTapWaits145msWindowBeforeLeftClick() {
         val engine = createEngine()
         assertTrue(engine.onPointerDown(400f, 400f, 100L).isEmpty())
         assertTrue(engine.needsTick)
 
         val upActions = engine.onPointerUp(404f, 402f, 160L)
+        assertTrue("Single tap waits for 145ms double-tap window", upActions.isEmpty())
+        assertTrue("needsTick must stay true during 145ms single-tap window", engine.needsTick)
+
+        assertTrue(engine.tick(304L).isEmpty())
+        assertTrue(engine.needsTick)
+
+        val fired = engine.tick(305L)
+        assertEquals(listOf(TrackpadAction.LeftClick(500f, 500f)), fired)
         assertFalse(engine.needsTick)
-        assertEquals(
-            listOf(
-                TrackpadAction.CancelHold,
-                TrackpadAction.LeftClick(500f, 500f)
-            ),
-            upActions
-        )
     }
 
     @Test
-    fun engine_stationary500msHoldShowsProgressAndFiresRightClick() {
+    fun engine_quickTapAcceptsLargerQuickTapSlop() {
+        val engine = createEngine(density = 2f, touchSlopPx = 16f)
+        // tapSlop = max(23.2, 22) = 23.2f; quickTapSlop = max(29.6, 32) = 32f.
+        engine.onPointerDown(400f, 400f, 0L)
+        engine.onPointerMove(428f, 400f, 40L) // dist = 28f (between tapSlop and quickTapSlop)
+        val up = engine.onPointerUp(428f, 400f, 120L) // duration = 120ms <= 160ms
+        assertTrue(up.isEmpty())
+        assertTrue(engine.needsTick)
+
+        val fired = engine.tick(120L + XfceTrackpadEngine.SINGLE_TAP_DOUBLE_WINDOW_MS)
+        assertEquals(1, fired.size)
+        assertTrue(fired[0] is TrackpadAction.LeftClick)
+    }
+
+    @Test
+    fun engine_doubleTapWithin145msEmitsDoubleClickWithoutLeftClick() {
+        val engine = createEngine()
+        engine.onPointerDown(400f, 400f, 0L)
+        assertTrue(engine.onPointerUp(400f, 400f, 50L).isEmpty())
+        assertTrue(engine.needsTick)
+
+        // Second tap lands 90ms after first lift (within 145ms window).
+        assertTrue(engine.onPointerDown(402f, 400f, 140L).isEmpty())
+        assertTrue("needsTick must be true for tap-and-a-half 135ms engage timer", engine.needsTick)
+
+        val secondUp = engine.onPointerUp(402f, 400f, 200L)
+        assertEquals(listOf(TrackpadAction.DoubleClick(500f, 500f)), secondUp)
+        assertFalse(engine.isDragging)
+        assertFalse(engine.needsTick)
+        assertTrue(engine.tick(400L).isEmpty())
+    }
+
+    @Test
+    fun engine_tapAndHalfDragViaSlideWithin440msEmitsHandGrabDrag() {
+        val engine = createEngine(density = 2f, touchSlopPx = 16f)
+        // tapAndHalfDragSlop = 16f * 0.45f = 7.2f.
+
+        // First quick tap lifts at 60ms.
+        engine.onPointerDown(400f, 400f, 10L)
+        engine.onPointerUp(400f, 400f, 60L)
+
+        // 145ms single-tap window fires LeftClick at 205ms.
+        assertEquals(listOf(TrackpadAction.LeftClick(500f, 500f)), engine.tick(205L))
+
+        // Second touch lands at 300ms (240ms after first lift, inside 440ms arm window).
+        assertTrue(engine.onPointerDown(400f, 400f, 300L, HoverContext.DRAGGABLE_CONTENT).isEmpty())
+        assertTrue(engine.needsTick)
+
+        // Sub-slop movement does not start drag yet.
+        assertTrue(engine.onPointerMove(405f, 400f, 310L, HoverContext.DRAGGABLE_CONTENT).isEmpty())
+        assertFalse(engine.isDragging)
+
+        // Moving >= 7.2px engages DRAGGING immediately.
+        val dragActions = engine.onPointerMove(409f, 400f, 320L, HoverContext.DRAGGABLE_CONTENT)
+        assertTrue(engine.isDragging)
+        val dragStart = dragActions.first() as TrackpadAction.DragStart
+        assertEquals(CursorShape.HAND_GRAB, dragStart.shape)
+        assertEquals(300L, dragStart.downTimeMs)
+        assertTrue(dragActions.any { it is TrackpadAction.DragMove })
+
+        val moveMore = engine.onPointerMove(440f, 412f, 336L, HoverContext.DRAGGABLE_CONTENT)
+        assertEquals(1, moveMore.size)
+        val dm = moveMore[0] as TrackpadAction.DragMove
+        assertEquals(CursorShape.HAND_GRAB, dm.shape)
+        assertEquals(300L, dm.downTimeMs)
+
+        val endActions = engine.onPointerUp(440f, 412f, 360L)
+        assertFalse(engine.isDragging)
+        assertEquals(1, endActions.size)
+        assertTrue(endActions[0] is TrackpadAction.DragEnd)
+    }
+
+    @Test
+    fun engine_tapAndHalfDragVia135msHoldUsesFreeTransformOnHandle() {
+        val engine = createEngine()
+
+        engine.onPointerDown(400f, 400f, 0L, HoverContext.TRANSFORM_HANDLE)
+        engine.onPointerUp(400f, 400f, 60L)
+
+        engine.onPointerDown(400f, 400f, 180L, HoverContext.TRANSFORM_HANDLE)
+        assertTrue(engine.needsTick)
+        assertTrue(engine.tick(314L, HoverContext.TRANSFORM_HANDLE).isEmpty())
+        assertFalse(engine.isDragging)
+
+        val promoted = engine.tick(315L, HoverContext.TRANSFORM_HANDLE)
+        assertTrue(engine.isDragging)
+        assertEquals(1, promoted.size)
+        val dragStart = promoted[0] as TrackpadAction.DragStart
+        assertEquals(CursorShape.FREE_TRANSFORM, dragStart.shape)
+        assertEquals(180L, dragStart.downTimeMs)
+
+        val end = engine.onPointerCancel()
+        assertFalse(engine.isDragging)
+        assertEquals(listOf(TrackpadAction.DragEnd(500f, 500f, 180L)), end)
+    }
+
+    @Test
+    fun engine_tapAndHalfQuickLiftAfterSingleClickEmitsLeftClick() {
+        val engine = createEngine()
+
+        engine.onPointerDown(400f, 400f, 0L)
+        engine.onPointerUp(400f, 400f, 50L)
+        assertEquals(listOf(TrackpadAction.LeftClick(500f, 500f)), engine.tick(195L))
+
+        // Inside 440ms arm window (250 - 50 = 200ms), lifted before 135ms without dragging -> LeftClick.
+        engine.onPointerDown(400f, 400f, 250L)
+        val lift = engine.onPointerUp(400f, 400f, 300L)
+        assertEquals(listOf(TrackpadAction.LeftClick(500f, 500f)), lift)
+        assertFalse(engine.isDragging)
+    }
+
+    @Test
+    fun engine_stationary500msHoldShowsProgressAndFiresHoldRightClick() {
         val engine = createEngine()
         engine.onPointerDown(400f, 400f, 1000L)
 
         assertTrue(engine.tick(1100L).isEmpty())
         assertTrue(engine.tick(1179L).isEmpty())
 
-        // Sub-slop micro-jitter should NOT cancel hold timer.
+        // Sub-moveSlop jitter (moveSlop = 11.2f) should NOT cancel hold timer.
         assertTrue(engine.onPointerMove(405f, 403f, 1175L).isEmpty())
 
         val pStart = engine.tick(1180L)
-        assertEquals(1, pStart.size)
         assertEquals(0f, (pStart[0] as TrackpadAction.HoldProgress).progress, 0.001f)
 
         val pMid = engine.tick(1340L)
-        assertEquals(1, pMid.size)
         assertEquals(0.5f, (pMid[0] as TrackpadAction.HoldProgress).progress, 0.01f)
 
         val fired = engine.tick(1500L)
@@ -131,17 +249,17 @@ class XfceTrackpadEngineTest {
             ),
             fired
         )
+        assertTrue(engine.lastRightClickWasHold)
         assertFalse(engine.needsTick)
 
-        // Jitter while finger remains down after right-click is ignored.
         assertTrue(engine.onPointerMove(450f, 450f, 1520L).isEmpty())
-        // Releasing does NOT emit a stray LeftClick.
         assertTrue(engine.onPointerUp(450f, 450f, 1600L).isEmpty())
     }
 
     @Test
-    fun engine_movePastSlopCancelsHoldAndMovesCursor() {
-        val engine = createEngine(tapSlopPx = 18f)
+    fun engine_movePastMoveSlopCancelsHoldAndMovesCursor() {
+        val engine = createEngine(density = 2f, touchSlopPx = 16f)
+        // moveSlop = 11.2f.
         engine.onPointerDown(300f, 300f, 0L)
 
         val moveActions = engine.onPointerMove(330f, 300f, 20L)
@@ -151,94 +269,99 @@ class XfceTrackpadEngineTest {
         assertTrue(engine.cursorX > 500f)
         assertFalse(engine.needsTick)
 
-        // Subsequent tick past 500ms must NOT fire right click.
         assertTrue(engine.tick(700L).isEmpty())
 
         val nextMove = engine.onPointerMove(360f, 310f, 36L)
         assertEquals(1, nextMove.size)
         assertTrue(nextMove[0] is TrackpadAction.MoveCursor)
 
+        // Total distance 60.8f > quickTapSlop 32f -> no tap emitted on release.
         assertTrue(engine.onPointerUp(360f, 310f, 50L).isEmpty())
     }
 
     @Test
-    fun engine_doubleTapHoldMoveStartsHandGrabDrag() {
+    fun engine_twoFingerTapEmitsInstantRightClickWithoutHoldFlag() {
         val engine = createEngine()
+        engine.onPointerDown(400f, 400f, 100L)
+        assertTrue(engine.onSecondaryPointerDown(120L).isEmpty())
+        assertFalse(engine.needsTick)
 
-        // First quick tap completed at 100ms.
-        engine.onPointerDown(400f, 400f, 40L)
-        engine.onPointerUp(400f, 400f, 100L)
+        val secondaryUp = engine.onSecondaryPointerUp(210L)
+        assertEquals(listOf(TrackpadAction.RightClick(500f, 500f)), secondaryUp)
+        assertFalse(engine.lastRightClickWasHold)
 
-        // Second touch within 250ms window.
-        assertTrue(engine.onPointerDown(400f, 400f, 220L, HoverContext.DRAGGABLE_CONTENT).isEmpty())
-        val dragActions = engine.onPointerMove(430f, 410f, 240L, HoverContext.DRAGGABLE_CONTENT)
-
-        assertTrue(engine.isDragging)
-        val dragStart = dragActions.first() as TrackpadAction.DragStart
-        assertEquals(CursorShape.HAND_GRAB, dragStart.shape)
-        assertEquals(220L, dragStart.downTimeMs)
-        assertTrue(dragActions.any { it is TrackpadAction.DragMove })
-
-        val moveMore = engine.onPointerMove(460f, 420f, 256L, HoverContext.DRAGGABLE_CONTENT)
-        assertEquals(1, moveMore.size)
-        val dm = moveMore[0] as TrackpadAction.DragMove
-        assertEquals(CursorShape.HAND_GRAB, dm.shape)
-        assertEquals(220L, dm.downTimeMs)
-
-        val endActions = engine.onPointerUp(460f, 420f, 280L)
-        assertFalse(engine.isDragging)
-        assertEquals(1, endActions.size)
-        assertTrue(endActions[0] is TrackpadAction.DragEnd)
+        // Final finger release does not duplicate RightClick or emit LeftClick.
+        assertTrue(engine.onPointerUp(400f, 400f, 230L).isEmpty())
     }
 
     @Test
-    fun engine_doubleTapHoldOnTransformHandleUsesFreeTransformShape() {
+    fun engine_twoFingerTapTooSlowDoesNotEmitRightClick() {
         val engine = createEngine()
-
-        engine.onPointerDown(400f, 400f, 0L, HoverContext.TRANSFORM_HANDLE)
-        engine.onPointerUp(400f, 400f, 60L)
-
-        engine.onPointerDown(400f, 400f, 180L, HoverContext.TRANSFORM_HANDLE)
-        val promoted = engine.tick(300L, HoverContext.TRANSFORM_HANDLE)
-
-        assertTrue(engine.isDragging)
-        assertEquals(1, promoted.size)
-        val dragStart = promoted[0] as TrackpadAction.DragStart
-        assertEquals(CursorShape.FREE_TRANSFORM, dragStart.shape)
-        assertEquals(180L, dragStart.downTimeMs)
-
-        val end = engine.onPointerCancel()
-        assertFalse(engine.isDragging)
-        assertEquals(1, end.size)
-        assertTrue(end[0] is TrackpadAction.DragEnd)
-    }
-
-    @Test
-    fun engine_doubleTapReleasedQuicklyEmitsLeftClickAndLateTapDoesNotDrag() {
-        val engine = createEngine()
-
-        // Quick double tap -> LeftClick.
         engine.onPointerDown(400f, 400f, 0L)
-        engine.onPointerUp(400f, 400f, 50L)
-        engine.onPointerDown(400f, 400f, 150L)
-        val secondUp = engine.onPointerUp(400f, 400f, 190L)
-        assertEquals(listOf(TrackpadAction.LeftClick(500f, 500f)), secondUp)
-        assertFalse(engine.isDragging)
+        engine.onSecondaryPointerDown(20L)
+        assertTrue(engine.onSecondaryPointerUp(350L).isEmpty())
+        assertTrue(engine.onPointerUp(400f, 400f, 370L).isEmpty())
+    }
 
-        // Touch arriving outside 250ms window behaves as normal cursor move, not drag.
-        engine.onPointerDown(400f, 400f, 500L)
-        val moveActions = engine.onPointerMove(440f, 400f, 520L)
-        assertFalse(engine.isDragging)
-        assertTrue(moveActions.any { it is TrackpadAction.MoveCursor })
+    @Test
+    fun engine_twoFingerSlideEmits2DScrollAndSuppressesRightClick() {
+        val engine = createEngine(density = 2f, touchSlopPx = 16f)
+        // scrollScale = 1f / (12f * 2f) = 1f / 24f; twoFingerScrollSlop = 12f.
+        engine.setCursorPosition(600f, 450f)
+
+        engine.onPointerDown(400f, 400f, 0L)
+        engine.onSecondaryPointerDown(15L)
+
+        // Tiny sub-slop jitter does not scroll yet.
+        assertTrue(engine.onTwoFingerMove(3f, 4f).isEmpty())
+        assertFalse(engine.isTwoFingerScrolling)
+
+        // Exceeds slop (accum = (15, 24), dist = 28.3f > 12f).
+        val first = engine.onTwoFingerMove(12f, 20f)
+        assertTrue(engine.isTwoFingerScrolling)
+        assertEquals(1, first.size)
+        val s1 = first[0] as TrackpadAction.Scroll
+        assertEquals(600f, s1.x, 0.001f)
+        assertEquals(450f, s1.y, 0.001f)
+        assertEquals(24f / 24f, s1.vDelta, 0.001f)
+        assertEquals(15f / 24f, s1.hDelta, 0.001f)
+
+        val second = engine.onTwoFingerMove(-6f, -12f)
+        assertEquals(1, second.size)
+        val s2 = second[0] as TrackpadAction.Scroll
+        assertEquals(-12f / 24f, s2.vDelta, 0.001f)
+        assertEquals(-6f / 24f, s2.hDelta, 0.001f)
+
+        // Cursor position must remain stationary during 2-finger scroll.
+        assertEquals(600f, engine.cursorX, 0.001f)
+        assertEquals(450f, engine.cursorY, 0.001f)
+
+        // Releasing after scroll must NOT emit RightClick.
+        assertTrue(engine.onSecondaryPointerUp(100L).isEmpty())
+        assertTrue(engine.onPointerUp(400f, 400f, 120L).isEmpty())
+    }
+
+    @Test
+    fun engine_threeFingerTapEmitsThreeFingerTapOnce() {
+        val engine = createEngine()
+        engine.onPointerDown(300f, 300f, 100L)
+        engine.onSecondaryPointerDown(115L)
+        engine.onThirdPointerDown(130L)
+
+        val thirdUp = engine.onThirdPointerUp(220L)
+        assertEquals(listOf(TrackpadAction.ThreeFingerTap), thirdUp)
+        assertTrue(engine.onSecondaryPointerUp(235L).isEmpty())
+        assertTrue(engine.onPointerUp(300f, 300f, 250L).isEmpty())
     }
 
     @Test
     fun engine_rightEdgeStripScrollsVerticallyWithoutMovingCursor() {
-        val engine = createEngine(width = 1920, height = 1080, edgeStripPx = 60f)
+        val engine = createEngine(width = 1920, height = 1080, edgeStripPx = 64f, density = 2f)
         engine.setCursorPosition(700f, 400f)
 
-        // Touch lands inside right-edge strip (x >= 1860).
+        // Touch lands inside right-edge strip (x >= 1856).
         assertTrue(engine.onPointerDown(1890f, 600f, 0L).isEmpty())
+        assertTrue(engine.isEdgeScrolling)
 
         val scrollUp = engine.onPointerMove(1890f, 500f, 16L)
         val scrollDown = engine.onPointerMove(1890f, 580f, 32L)
@@ -250,6 +373,8 @@ class XfceTrackpadEngineTest {
         val s2 = scrollDown[0] as TrackpadAction.Scroll
 
         assertTrue("Vertical scroll delta must be non-zero", abs(s1.vDelta) > 0f)
+        assertEquals(0f, s1.hDelta, 0.001f)
+        assertEquals(0f, s2.hDelta, 0.001f)
         assertTrue("Up and down swipes must produce opposite scroll signs", s1.vDelta * s2.vDelta < 0f)
         assertEquals(700f, engine.cursorX, 0.001f)
         assertEquals(400f, engine.cursorY, 0.001f)
@@ -257,6 +382,7 @@ class XfceTrackpadEngineTest {
         assertEquals(400f, s1.y, 0.001f)
 
         assertTrue(engine.onPointerUp(1890f, 580f, 48L).isEmpty())
+        assertFalse(engine.isEdgeScrolling)
     }
 
     @Test

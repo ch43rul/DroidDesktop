@@ -63,8 +63,8 @@ import com.droiddesktop.launcher.input.HoverContext
 import com.droiddesktop.launcher.input.OverlayHitTarget
 import com.droiddesktop.launcher.shader.LiquidMeshWallpaper
 import com.droiddesktop.launcher.shader.WallpaperMode
+import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.shader.liquidGlass
-import com.droiddesktop.launcher.shizuku.ShizukuConnectionState
 import com.droiddesktop.launcher.tiling.PixelRect
 import com.droiddesktop.launcher.ui.theme.GlassPalette
 import kotlinx.coroutines.Dispatchers
@@ -80,7 +80,7 @@ import kotlin.math.roundToInt
  * - Interactive AGSL [LiquidMeshWallpaper] (pauses automatically when windows cover the desktop)
  * - Subtle ambient Liquid Glass clock/status widget
  * - Draggable desktop shortcut icons persisted via [AppContainer.settingsStore]
- * - Right-click (0.5s hold / XFCE RMB) desktop context menu
+ * - Right-click (0.5s hold / 2-finger tap / CanvaLite RMB) desktop context menu
  * - Fallback embedded taskbar & popups when system overlay permission is not yet active
  * - [SetupWizardDialog]
  */
@@ -95,7 +95,8 @@ fun DesktopCanvas(
     val settings by container.settingsStore.settingsFlow.collectAsState()
     val apps by container.installedAppsRepository.apps.collectAsState()
     val displaySize by container.currentDisplaySize.collectAsState()
-    val shizukuState by container.shizukuBridge.connectionState.collectAsState()
+    val daemonState by container.daemonBridge.connectionState.collectAsState()
+    val devStatus by container.daemonBridge.developerModeStatus.collectAsState()
     val layoutMode by container.tilingCoordinator.layoutMode.collectAsState()
     val taskbarAttached by container.taskbarAttached.collectAsState()
     val startOpen by container.isStartMenuOpen.collectAsState()
@@ -221,7 +222,8 @@ fun DesktopCanvas(
         // Subtle ambient Liquid Glass clock & status widget (top-left)
         DesktopAmbientWidget(
             layoutModeLabel = layoutMode.displayName,
-            isShizukuConnected = shizukuState == ShizukuConnectionState.CONNECTED,
+            daemonState = daemonState,
+            isFreeformReady = devStatus.isFreeformReady,
             container = container,
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -310,12 +312,24 @@ fun DesktopCanvas(
 @Composable
 private fun DesktopAmbientWidget(
     layoutModeLabel: String,
-    isShizukuConnected: Boolean,
+    daemonState: DaemonConnectionState,
+    isFreeformReady: Boolean,
     container: AppContainer,
     modifier: Modifier = Modifier
 ) {
     var clock by remember { mutableStateOf(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())) }
     var date by remember { mutableStateOf(SimpleDateFormat("EEEE, dd MMMM", Locale.getDefault()).format(Date())) }
+
+    val statusColor = when {
+        daemonState == DaemonConnectionState.CONNECTED -> GlassPalette.PrismEmerald
+        isFreeformReady -> GlassPalette.PrismCyan
+        else -> GlassPalette.PrismAmber
+    }
+    val statusLabel = when {
+        daemonState == DaemonConnectionState.CONNECTED -> "Daemon"
+        isFreeformReady -> "Freeform Dev"
+        else -> "Pairing"
+    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -361,9 +375,7 @@ private fun DesktopAmbientWidget(
                     modifier = Modifier
                         .size(6.dp)
                         .clip(CircleShape)
-                        .background(
-                            if (isShizukuConnected) GlassPalette.PrismEmerald else GlassPalette.PrismAmber
-                        )
+                        .background(statusColor)
                 )
                 Icon(
                     imageVector = Icons.Rounded.AutoAwesome,
@@ -372,7 +384,7 @@ private fun DesktopAmbientWidget(
                     modifier = Modifier.size(11.dp)
                 )
                 Text(
-                    text = "$layoutModeLabel • ${if (isShizukuConnected) "Shizuku" else "Fallback"}",
+                    text = "$layoutModeLabel • $statusLabel",
                     color = GlassPalette.TextMuted,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Medium

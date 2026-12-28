@@ -13,8 +13,8 @@ android {
         applicationId = "com.droiddesktop.launcher"
         minSdk = 33
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.1-alpha"
+        versionCode = 3
+        versionName = "0.2.0-alpha"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -39,7 +39,7 @@ android {
 
     buildFeatures {
         compose = true
-        aidl = true
+        aidl = false
         buildConfig = true
     }
 
@@ -63,6 +63,8 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "org/bouncycastle/pqc/**"
+            excludes += "org/bouncycastle/x509/CertPathReviewerMessages_*.properties"
         }
     }
 
@@ -90,8 +92,9 @@ dependencies {
     implementation(libs.compose.material3)
     implementation(libs.compose.material.icons.extended)
 
-    implementation(libs.shizuku.api)
-    implementation(libs.shizuku.provider)
+    implementation(libs.libadb.android)
+    implementation(libs.sun.security.android)
+    implementation(libs.conscrypt.android)
     implementation(libs.hidden.api.bypass)
 
     testImplementation(libs.junit)

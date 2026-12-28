@@ -1,0 +1,95 @@
+package com.droiddesktop.launcher.daemon
+
+import com.droiddesktop.launcher.tiling.PixelRect
+
+enum class DaemonConnectionState {
+    DISCONNECTED,
+    PAIRING,
+    CONNECTING,
+    CONNECTED,
+    ERROR
+}
+
+data class DeveloperModeStatus(
+    val developerOptionsEnabled: Boolean,
+    val freeformSupportEnabled: Boolean,
+    val forceResizableEnabled: Boolean,
+    val nonResizableMultiWindowEnabled: Boolean
+) {
+    val isFreeformReady: Boolean
+        get() = developerOptionsEnabled && (freeformSupportEnabled || forceResizableEnabled)
+}
+
+data class DaemonTaskInfo(
+    val taskId: Int,
+    val packageName: String,
+    val bounds: PixelRect,
+    val windowingMode: Int
+) {
+    val isFreeform: Boolean
+        get() = windowingMode == WINDOWING_MODE_FREEFORM
+
+    companion object {
+        const val WINDOWING_MODE_FREEFORM = 5
+    }
+}
+
+data class PairingEndpoint(
+    val host: String,
+    val port: Int,
+    val serviceName: String = ""
+)
+
+/**
+ * Pure line-delimited protocol codec between LocalShellDaemonBridge and DroidDesktopDaemonMain
+ * over localhost TCP (127.0.0.1:<port>) authenticated with a random 256-bit hex token.
+ */
+object DaemonProtocol {
+    const val CMD_AUTH = "AUTH"
+    const val CMD_PING = "PING"
+    const val CMD_ENABLE_FREEFORM = "ENABLE_FREEFORM"
+    const val CMD_GET_VISIBLE_TASKS = "GET_VISIBLE_TASKS"
+    const val CMD_LAUNCH_FREEFORM = "LAUNCH_FREEFORM"
+    const val CMD_RESIZE_TASK = "RESIZE_TASK"
+    const val CMD_SET_WINDOWING_MODE = "SET_WINDOWING_MODE"
+    const val CMD_FOCUS_TASK = "FOCUS_TASK"
+    const val CMD_MINIMIZE_TASK = "MINIMIZE_TASK"
+    const val CMD_CLOSE_TASK = "CLOSE_TASK"
+    const val CMD_SET_SYSTEM_CURSOR = "SET_SYSTEM_CURSOR"
+    const val CMD_INJECT_HOVER = "INJECT_HOVER"
+    const val CMD_INJECT_CLICK = "INJECT_CLICK"
+    const val CMD_INJECT_DOUBLE_CLICK = "INJECT_DOUBLE_CLICK"
+    const val CMD_INJECT_RIGHT_CLICK = "INJECT_RIGHT_CLICK"
+    const val CMD_INJECT_DRAG = "INJECT_DRAG"
+    const val CMD_INJECT_SCROLL = "INJECT_SCROLL"
+    const val CMD_INJECT_KEY = "INJECT_KEY"
+    const val CMD_GET_IME = "GET_IME"
+    const val CMD_SET_IME = "SET_IME"
+    const val CMD_SHUTDOWN = "SHUTDOWN"
+
+    const val RESP_OK = "OK"
+    const val RESP_PONG = "PONG"
+    const val RESP_ERR = "ERR"
+
+    fun encodeTaskList(tasks: List<DaemonTaskInfo>): String =
+        tasks.joinToString(";") { t ->
+            "${t.taskId},${t.packageName.replace(",", "").replace(";", "")},${t.bounds.left},${t.bounds.top},${t.bounds.right},${t.bounds.bottom},${t.windowingMode}"
+        }
+
+    fun decodeTaskList(payload: String): List<DaemonTaskInfo> {
+        if (payload.isBlank()) return emptyList()
+        return payload.split(";").mapNotNull { entry ->
+            val parts = entry.split(",")
+            if (parts.size < 7) return@mapNotNull null
+            val taskId = parts[0].toIntOrNull() ?: return@mapNotNull null
+            val pkg = parts[1].trim()
+            val l = parts[2].toIntOrNull() ?: return@mapNotNull null
+            val t = parts[3].toIntOrNull() ?: return@mapNotNull null
+            val r = parts[4].toIntOrNull() ?: return@mapNotNull null
+            val b = parts[5].toIntOrNull() ?: return@mapNotNull null
+            val mode = parts[6].toIntOrNull() ?: 0
+            if (pkg.isBlank()) return@mapNotNull null
+            DaemonTaskInfo(taskId, pkg, PixelRect(l, t, r, b), mode)
+        }
+    }
+}

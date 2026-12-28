@@ -14,15 +14,25 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CropSquare
+import androidx.compose.material.icons.rounded.FilterNone
+import androidx.compose.material.icons.rounded.Remove
+import com.droiddesktop.launcher.daemon.AdbPairingNotificationHelper
+import com.droiddesktop.launcher.daemon.DaemonConnectionState
+import com.droiddesktop.launcher.daemon.DaemonTaskInfo
+import com.droiddesktop.launcher.daemon.FloatingPairingOverlay
+import com.droiddesktop.launcher.daemon.LocalShellDaemonBridge
 import com.droiddesktop.launcher.ime.DroidDesktopNullImeService
 import com.droiddesktop.launcher.ime.FloatingFullKeyboardOverlay
 import com.droiddesktop.launcher.ime.KeyboardKeyDispatcher
 import com.droiddesktop.launcher.ime.KeyboardScale
-import com.droiddesktop.launcher.input.DroidDesktopAccessibilityService
 import com.droiddesktop.launcher.input.HoverContext
 import com.droiddesktop.launcher.input.InputBackend
 import com.droiddesktop.launcher.input.InputInjectionBridge
 import com.droiddesktop.launcher.input.LiquidCursorOverlay
+import com.droiddesktop.launcher.input.OtgDeviceMonitor
 import com.droiddesktop.launcher.input.OverlayHitTarget
 import com.droiddesktop.launcher.input.OverlayHitTestRegistry
 import com.droiddesktop.launcher.input.OverlayTrackpadController
@@ -30,11 +40,11 @@ import com.droiddesktop.launcher.input.OverlayTrackpadPolicy
 import com.droiddesktop.launcher.shader.GenieEffectOverlay
 import com.droiddesktop.launcher.shader.GlassQualityPreset
 import com.droiddesktop.launcher.shader.LiquidGlassShaderEngine
-import com.droiddesktop.launcher.shizuku.ShizukuBridge
-import com.droiddesktop.launcher.shizuku.ShizukuConnectionState
 import com.droiddesktop.launcher.tiling.AutoTilingCoordinator
 import com.droiddesktop.launcher.tiling.LayoutConstraints
+import com.droiddesktop.launcher.tiling.ManagedWindow
 import com.droiddesktop.launcher.tiling.PixelRect
+import com.droiddesktop.launcher.tiling.TileSlot
 import com.droiddesktop.launcher.tiling.TilingLayoutMode
 import com.droiddesktop.launcher.tiling.TilingPlatformActions
 import com.droiddesktop.launcher.tiling.TitlebarHitTarget
@@ -43,11 +53,6 @@ import com.droiddesktop.launcher.ui.ContextMenuAction
 import com.droiddesktop.launcher.ui.ContextMenuRequest
 import com.droiddesktop.launcher.ui.DesktopActivity
 import com.droiddesktop.launcher.ui.FloatingTaskbarOverlay
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.CropSquare
-import androidx.compose.material.icons.rounded.FilterNone
-import androidx.compose.material.icons.rounded.Remove
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,9 +67,10 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
- * Manual dependency-injection container wiring all DroidDesktop Wave 1 subsystems together
- * (Shizuku bridge, AGSL shaders, auto-tiling, XFCE trackpad, Null IME, floating keyboard,
- * taskbar, popups, and window chrome).
+ * Manual dependency-injection container wiring all DroidDesktop v0.2 subsystems together:
+ * built-in Wireless Debugging ADB daemon (UID 2000), OTG hardware mouse monitor, CanvaLite
+ * overlay trackpad & cursor, AGSL shaders, auto-tiling, Null IME, floating keyboard,
+ * taskbar, popups, and freeform-only window chrome.
  */
 class AppContainer(context: Context) {
 
@@ -75,7 +81,8 @@ class AppContainer(context: Context) {
     val memoryGuard: MemoryGuard = MemoryGuard(appContext)
     val installedAppsRepository: InstalledAppsRepository = InstalledAppsRepository(appContext)
     val sensorTiltTracker: SensorTiltTracker = SensorTiltTracker(appContext)
-    val shizukuBridge: ShizukuBridge = ShizukuBridge(appContext)
+    val daemonBridge: LocalShellDaemonBridge = LocalShellDaemonBridge(appContext)
+    val otgDeviceMonitor: OtgDeviceMonitor = OtgDeviceMonitor(appContext)
     val shaderEngine: LiquidGlassShaderEngine = LiquidGlassShaderEngine.shared
     val hitTestRegistry: OverlayHitTestRegistry = OverlayHitTestRegistry()
 
@@ -94,7 +101,9 @@ class AppContainer(context: Context) {
         density = appContext.resources.displayMetrics.density
     )
 
-    val genieOverlay: GenieEffectOverlay = GenieEffectOverlay(appContext, shaderEngine)
+    val genieOverlay: GenieEffectOverlay = GenieEffectOverlay(appContext, shaderEngine) {
+        bringCursorToFront()
+    }
 
     private val _isStartMenuOpen = MutableStateFlow(false)
     val isStartMenuOpen: StateFlow<Boolean> = _isStartMenuOpen.asStateFlow()
@@ -107,6 +116,9 @@ class AppContainer(context: Context) {
 
     private val _isSetupWizardOpen = MutableStateFlow(false)
     val isSetupWizardOpen: StateFlow<Boolean> = _isSetupWizardOpen.asStateFlow()
+
+    private val _isPairingOverlayOpen = MutableStateFlow(false)
+    val isPairingOverlayOpen: StateFlow<Boolean> = _isPairingOverlayOpen.asStateFlow()
 
     private val _contextMenuState = MutableStateFlow<ContextMenuRequest?>(null)
     val contextMenuState: StateFlow<ContextMenuRequest?> = _contextMenuState.asStateFlow()
@@ -125,15 +137,24 @@ class AppContainer(context: Context) {
 
     private val _isActivityResumed = MutableStateFlow(false)
 
+    val floatingPairingOverlay: FloatingPairingOverlay = FloatingPairingOverlay(
+        context = appContext,
+        daemonBridge = daemonBridge
+    ) { visible ->
+        _isPairingOverlayOpen.value = visible
+        syncOverlayTrackpadAndCursorState()
+        if (visible) {
+            bringCursorToFront()
+        }
+    }
+
     @Volatile
     private var lastFloatingKeyboardBounds: PixelRect? = null
     private val lastDragPositions = HashMap<String, Pair<Float, Float>>()
     private var cursorOverlay: LiquidCursorOverlay? = null
-    private var cursorOverlayUsesAccessibility = false
-    private var overlayBoundToAccessibility = false
     private var lastOverlayWindowManager: WindowManager? = null
     private var autoNullImeAttempted = false
-    private var shizukuTaskPollerJob: Job? = null
+    private var daemonTaskPollerJob: Job? = null
 
     val tilingCoordinator: AutoTilingCoordinator = AutoTilingCoordinator(
         platformActions = object : TilingPlatformActions {
@@ -142,60 +163,40 @@ class AppContainer(context: Context) {
             }
 
             override fun resizeTask(taskId: Int, bounds: PixelRect) {
-                if (shizukuBridge.isReady) {
-                    shizukuBridge.resizeTask(taskId, bounds.left, bounds.top, bounds.right, bounds.bottom)
+                if (daemonBridge.isReady) {
+                    daemonBridge.resizeTask(taskId, bounds.left, bounds.top, bounds.right, bounds.bottom)
                 }
             }
 
             override fun focusTask(taskId: Int) {
-                if (shizukuBridge.isReady) {
-                    shizukuBridge.focusTask(taskId)
+                if (daemonBridge.isReady) {
+                    daemonBridge.focusTask(taskId)
                 }
             }
 
             override fun minimizeTask(taskId: Int) {
-                if (shizukuBridge.isReady) {
-                    shizukuBridge.minimizeTask(taskId)
+                if (daemonBridge.isReady) {
+                    daemonBridge.minimizeTask(taskId)
                 }
             }
 
             override fun closeTask(taskId: Int) {
-                if (shizukuBridge.isReady) {
-                    shizukuBridge.closeTask(taskId)
+                if (daemonBridge.isReady) {
+                    daemonBridge.closeTask(taskId)
                 }
             }
 
-            override fun queryVisibleTasks(onResult: (tasks: List<Triple<Int, String, PixelRect>>) -> Unit) {
-                if (!shizukuBridge.isReady) {
+            override fun queryVisibleTasks(onResult: (List<DaemonTaskInfo>) -> Unit) {
+                if (!daemonBridge.isReady) {
                     onResult(emptyList())
                     return
                 }
-                shizukuBridge.getVisibleTasksRaw { raw ->
-                    if (raw.size < TASK_RECORD_STRIDE) {
-                        onResult(emptyList())
-                        return@getVisibleTasksRaw
-                    }
-                    shizukuBridge.getVisibleTaskPackages { packages ->
-                        val parsed = ArrayList<Triple<Int, String, PixelRect>>(raw.size / TASK_RECORD_STRIDE)
-                        var idx = 0
-                        var recordIndex = 0
-                        while (idx + (TASK_RECORD_STRIDE - 1) < raw.size) {
-                            val taskId = raw[idx]
-                            val left = raw[idx + 1]
-                            val top = raw[idx + 2]
-                            val right = raw[idx + 3]
-                            val bottom = raw[idx + 4]
-                            val pkg = packages.getOrNull(recordIndex)
-                            if (!pkg.isNullOrBlank() && pkg != appContext.packageName) {
-                                parsed.add(
-                                    Triple(taskId, pkg, PixelRect(left, top, right, bottom))
-                                )
-                            }
-                            idx += TASK_RECORD_STRIDE
-                            recordIndex++
+                daemonBridge.getVisibleTasks { tasks ->
+                    onResult(
+                        tasks.filter {
+                            it.packageName.isNotBlank() && it.packageName != appContext.packageName
                         }
-                        onResult(parsed)
-                    }
+                    )
                 }
             }
 
@@ -232,14 +233,15 @@ class AppContainer(context: Context) {
             handleTitlebarDragEnd(windowId, rawX, rawY)
         },
         iconProvider = { pkg -> installedAppsRepository.getAppIcon(pkg) },
-        onHitTargetsUpdated = { targets -> registerTitlebarHitTargets(targets) }
+        onHitTargetsUpdated = { targets -> registerTitlebarHitTargets(targets) },
+        onOverlayShown = { bringCursorToFront() }
     )
 
     val floatingKeyboardOverlay: FloatingFullKeyboardOverlay = FloatingFullKeyboardOverlay(
         context = appContext,
         dispatcher = object : KeyboardKeyDispatcher {
             override fun injectKeyEvent(keyCode: Int, action: Int, metaState: Int) {
-                shizukuBridge.injectKeyEvent(keyCode, action, metaState)
+                daemonBridge.injectKeyEvent(keyCode, action, metaState)
             }
 
             override fun adjustVolume(direction: Int) {
@@ -252,9 +254,14 @@ class AppContainer(context: Context) {
         },
         onBoundsChanged = { bounds ->
             lastFloatingKeyboardBounds = bounds
-            DroidDesktopAccessibilityService.instance.value?.setFloatingKeyboardBounds(bounds)
             overlayTrackpadController.setFloatingKeyboardBounds(bounds)
             _isVirtualKeyboardOpen.value = bounds != null && floatingKeyboardOverlay.isVisible
+        },
+        onVisibilityChanged = { visible ->
+            _isVirtualKeyboardOpen.value = visible
+            if (visible) {
+                bringCursorToFront()
+            }
         }
     )
 
@@ -263,95 +270,37 @@ class AppContainer(context: Context) {
         container = this
     )
 
-    private val accessibilityServiceHook = object : DroidDesktopAccessibilityService.ServiceHook {
-        override fun onServiceConnected(service: DroidDesktopAccessibilityService) {
-            appScope.launch {
-                val settings = settingsStore.settingsFlow.value
-                val (w, h) = _currentDisplaySize.value
-                overlayTrackpadController.detach()
-                stopShizukuTaskPoller()
-
-                service.attachInputBridge(inputBridge)
-                service.updateDisplaySize(w, h)
-                service.setTrackpadSensitivity(settings.pointerSensitivity)
-                service.setTrackpadAcceleration(settings.pointerAcceleration)
-                service.setFloatingKeyboardBounds(lastFloatingKeyboardBounds)
-                service.setTrackpadCaptureEnabled(settings.trackpadEnabled)
-
-                val wm = service.getSystemService(WindowManager::class.java)
-                if (wm != null) {
-                    attachOverlays(wm, useAccessibilityOverlay = true)
-                }
-                attachCursorOverlay(service, useAccessibilityOverlay = true)
-                syncOverlayTrackpadAndCursorState()
-                syncSystemCursorVisibility()
-            }
-        }
-
-        override fun onServiceDisconnected(service: DroidDesktopAccessibilityService) {
-            appScope.launch {
-                detachCursorOverlay()
-                if (overlayBoundToAccessibility) {
-                    detachOverlays()
-                }
-                if (isOverlayGranted()) {
-                    val appWm = appContext.getSystemService(WindowManager::class.java)
-                    if (appWm != null) {
-                        attachOverlays(appWm, useAccessibilityOverlay = false)
-                    }
-                }
-                syncOverlayTrackpadAndCursorState()
-                startShizukuTaskPollerIfNeeded()
-            }
-        }
-
-        override fun onForegroundPackageChanged(packageName: String) {
-            if (packageName.isBlank()) return
-            if (packageName == appContext.packageName) {
-                if (tilingCoordinator.visibleWindows.value.isEmpty()) {
-                    shaderEngine.setDesktopVisible(true)
-                }
-                return
-            }
-            if (IGNORED_SYSTEM_PACKAGES.contains(packageName) || packageName.contains("inputmethod")) {
-                return
-            }
-            val app = installedAppsRepository.getAppByPackage(packageName)
-            val label = app?.label ?: packageName.substringAfterLast('.').ifBlank { packageName }
-            tilingCoordinator.onExternalTaskDetected(packageName, label)
-        }
-
-        override fun onDisplayConfigurationChanged(widthPx: Int, heightPx: Int) {
-            updateDisplayMetrics(DroidDesktopAccessibilityService.instance.value ?: appContext, widthPx, heightPx)
-        }
-    }
-
     init {
+        inputBridge.onThreeFingerTap = { toggleControlPanel() }
         inputBridge.setInputBackend(object : InputBackend {
-            override val isShizukuReady: Boolean
-                get() = shizukuBridge.isReady
+            override val isDaemonReady: Boolean
+                get() = daemonBridge.isReady
 
             override val requiresOverlayPassThrough: Boolean
-                get() = DroidDesktopAccessibilityService.instance.value == null && overlayTrackpadController.isAttached
+                get() = overlayTrackpadController.isAttached
 
             override fun injectHover(x: Float, y: Float) {
-                shizukuBridge.injectMouseHover(x, y)
+                daemonBridge.injectMouseHover(x, y)
             }
 
             override fun injectPrimaryClick(x: Float, y: Float) {
-                shizukuBridge.injectPrimaryClick(x, y)
+                daemonBridge.injectPrimaryClick(x, y)
+            }
+
+            override fun injectDoubleClick(x: Float, y: Float) {
+                daemonBridge.injectDoubleClick(x, y)
             }
 
             override fun injectSecondaryClick(x: Float, y: Float) {
-                shizukuBridge.injectSecondaryClick(x, y)
+                daemonBridge.injectSecondaryClick(x, y)
             }
 
             override fun injectDrag(action: Int, x: Float, y: Float, downTimeMs: Long) {
-                shizukuBridge.injectDragEvent(action, x, y, downTimeMs)
+                daemonBridge.injectDragEvent(action, x, y, downTimeMs)
             }
 
             override fun injectScroll(x: Float, y: Float, vDelta: Float, hDelta: Float) {
-                shizukuBridge.injectScroll(x, y, vDelta, hDelta)
+                daemonBridge.injectScroll(x, y, vDelta, hDelta)
             }
 
             override fun performWithPassThrough(durationMs: Long, block: () -> Unit) {
@@ -365,7 +314,7 @@ class AppContainer(context: Context) {
                 endY: Float,
                 durationMs: Long
             ) {
-                if (!shizukuBridge.isReady) return
+                if (!daemonBridge.isReady) return
                 val steps = 8
                 val points = OverlayTrackpadPolicy.interpolateDragPoints(startX, startY, endX, endY, steps)
                 val stepDelayMs = (durationMs / steps.toLong()).coerceIn(12L, 60L)
@@ -378,7 +327,7 @@ class AppContainer(context: Context) {
                                 points.lastIndex -> MotionEvent.ACTION_UP
                                 else -> MotionEvent.ACTION_MOVE
                             }
-                            shizukuBridge.injectDragEvent(action, px, py, downTime)
+                            daemonBridge.injectDragEvent(action, px, py, downTime)
                             if (index < points.lastIndex) {
                                 delay(stepDelayMs)
                             }
@@ -386,28 +335,11 @@ class AppContainer(context: Context) {
                     }
                 }
             }
-
-            override fun fallbackTap(x: Float, y: Float) {
-                DroidDesktopAccessibilityService.instance.value?.performFallbackTap(x, y)
-            }
-
-            override fun fallbackLongPress(x: Float, y: Float) {
-                DroidDesktopAccessibilityService.instance.value?.performFallbackLongPress(x, y)
-            }
-
-            override fun fallbackSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
-                DroidDesktopAccessibilityService.instance.value?.performFallbackSwipe(x1, y1, x2, y2, durationMs)
-            }
         })
 
-        DroidDesktopAccessibilityService.serviceHook = accessibilityServiceHook
         installedAppsRepository.registerPackageReceiver()
+        otgDeviceMonitor.start()
         observeFlows()
-
-        // Bind immediately if accessibility service was already alive before AppContainer init.
-        DroidDesktopAccessibilityService.instance.value?.let { existing ->
-            accessibilityServiceHook.onServiceConnected(existing)
-        }
     }
 
     private fun observeFlows() {
@@ -421,11 +353,21 @@ class AppContainer(context: Context) {
                 overlayTrackpadController.setAcceleration(settings.pointerAcceleration)
                 overlayTrackpadController.setEdgeScrollStripDp(settings.edgeScrollStripDp)
 
-                DroidDesktopAccessibilityService.instance.value?.apply {
-                    setTrackpadSensitivity(settings.pointerSensitivity)
-                    setTrackpadAcceleration(settings.pointerAcceleration)
-                    setTrackpadCaptureEnabled(settings.trackpadEnabled)
-                }
+                syncOverlayTrackpadAndCursorState()
+                syncSystemCursorVisibility()
+            }
+        }
+
+        appScope.launch {
+            _isSetupWizardOpen.collect { wizardOpen ->
+                taskbarOverlay.setHidden(wizardOpen)
+                windowChromeManager.setSuppressed(wizardOpen)
+                syncOverlayTrackpadAndCursorState()
+            }
+        }
+
+        appScope.launch {
+            otgDeviceMonitor.isHardwareMouseConnected.collect {
                 syncOverlayTrackpadAndCursorState()
                 syncSystemCursorVisibility()
             }
@@ -446,7 +388,7 @@ class AppContainer(context: Context) {
 
         appScope.launch {
             combine(
-                tilingCoordinator.activeSlots,
+                tilingCoordinator.chromeEligibleSlots,
                 tilingCoordinator.allWindows,
                 tilingCoordinator.focusedWindowId,
                 tilingCoordinator.swapPreviewTargetId,
@@ -465,18 +407,21 @@ class AppContainer(context: Context) {
         }
 
         appScope.launch {
-            shizukuBridge.connectionState.collect { state ->
-                if (state == ShizukuConnectionState.CONNECTED) {
-                    shizukuBridge.enableFreeformSettings()
+            daemonBridge.connectionState.collect { state ->
+                val privilegedActive = state == DaemonConnectionState.CONNECTED
+                tilingCoordinator.setPrivilegedTilingActive(privilegedActive)
+                if (privilegedActive) {
+                    daemonBridge.enableFreeformSettings()
+                    daemonBridge.refreshDeveloperModeStatus()
                     tilingCoordinator.syncFromPlatform()
                     syncSystemCursorVisibility()
-                    startShizukuTaskPollerIfNeeded()
+                    startDaemonTaskPollerIfNeeded()
                     if (!autoNullImeAttempted) {
                         autoNullImeAttempted = true
                         applyNullImeIfPossible()
                     }
                 } else {
-                    stopShizukuTaskPoller()
+                    stopDaemonTaskPoller()
                 }
                 syncOverlayTrackpadAndCursorState()
             }
@@ -486,69 +431,84 @@ class AppContainer(context: Context) {
             taskbarOverlay.isAttachedFlow.collect { attached ->
                 _taskbarAttached.value = attached
                 if (attached) {
-                    startShizukuTaskPollerIfNeeded()
+                    startDaemonTaskPollerIfNeeded()
                 } else {
-                    stopShizukuTaskPoller()
+                    stopDaemonTaskPoller()
                 }
             }
         }
     }
 
-    fun attachOverlaysIfPermitted(windowManager: WindowManager? = null) {
-        val accessibility = DroidDesktopAccessibilityService.instance.value
-        if (accessibility != null) {
-            val wm = accessibility.getSystemService(WindowManager::class.java)
-            if (wm != null) {
-                attachOverlays(wm, useAccessibilityOverlay = true)
-                attachCursorOverlay(accessibility, useAccessibilityOverlay = true)
-                syncOverlayTrackpadAndCursorState()
-                return
-            }
-        }
+    /**
+     * Re-asserts [LiquidCursorOverlay] at the top of the `TYPE_APPLICATION_OVERLAY` z-stack
+     * whenever another overlay (taskbar, popup, titlebar, OSK, genie, pairing card) shows.
+     */
+    fun bringCursorToFront() {
+        cursorOverlay?.bringToFront()
+    }
+
+    fun startBuiltInWirelessPairing(context: Context) {
+        daemonBridge.discovery.startDiscovery()
+        runCatching { AdbPairingNotificationHelper.showPairingNotification(appContext) }
         if (isOverlayGranted()) {
-            val wm = windowManager ?: appContext.getSystemService(WindowManager::class.java)
-            if (wm != null) {
-                attachOverlays(wm, useAccessibilityOverlay = false)
-                attachCursorOverlay(appContext, useAccessibilityOverlay = false)
-                syncOverlayTrackpadAndCursorState()
+            floatingPairingOverlay.show()
+        }
+        val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching {
+            context.startActivity(devIntent)
+        }.onFailure {
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
             }
         }
     }
 
-    private fun attachOverlays(windowManager: WindowManager, useAccessibilityOverlay: Boolean) {
-        if (lastOverlayWindowManager === windowManager &&
-            overlayBoundToAccessibility == useAccessibilityOverlay &&
-            taskbarOverlay.isAttached
-        ) {
+    fun attachOverlaysIfPermitted(windowManager: WindowManager? = null) {
+        if (!isOverlayGranted()) return
+        val wm = windowManager ?: appContext.getSystemService(WindowManager::class.java) ?: return
+        attachOverlays(wm)
+        attachCursorOverlay(appContext)
+        syncOverlayTrackpadAndCursorState()
+        bringCursorToFront()
+    }
+
+    private fun attachOverlays(windowManager: WindowManager) {
+        if (lastOverlayWindowManager === windowManager && taskbarOverlay.isAttached) {
             return
         }
         lastOverlayWindowManager = windowManager
-        overlayBoundToAccessibility = useAccessibilityOverlay
 
         val (w, h) = _currentDisplaySize.value
-        if (!useAccessibilityOverlay) {
-            val settings = settingsStore.settingsFlow.value
-            overlayTrackpadController.updateDisplaySize(w, h)
-            overlayTrackpadController.setSensitivity(settings.pointerSensitivity)
-            overlayTrackpadController.setAcceleration(settings.pointerAcceleration)
-            overlayTrackpadController.setEdgeScrollStripDp(settings.edgeScrollStripDp)
-            overlayTrackpadController.setFloatingKeyboardBounds(lastFloatingKeyboardBounds)
-            // Attach FIRST so it stays at the lowest z-order below titlebars, taskbar, keyboard, and cursor.
-            overlayTrackpadController.attach(windowManager)
-        } else {
-            overlayTrackpadController.detach()
-        }
+        val settings = settingsStore.settingsFlow.value
+        overlayTrackpadController.updateDisplaySize(w, h)
+        overlayTrackpadController.setSensitivity(settings.pointerSensitivity)
+        overlayTrackpadController.setAcceleration(settings.pointerAcceleration)
+        overlayTrackpadController.setEdgeScrollStripDp(settings.edgeScrollStripDp)
+        overlayTrackpadController.setFloatingKeyboardBounds(lastFloatingKeyboardBounds)
 
-        genieOverlay.attach(windowManager, useAccessibilityOverlay)
-        windowChromeManager.attach(windowManager, useAccessibilityOverlay)
-        taskbarOverlay.attach(windowManager, useAccessibilityOverlay)
+        // Attach trackpad FIRST so it stays at the lowest z-order below titlebars, taskbar,
+        // popups, keyboard, genie effects, pairing card, and the cursor overlay.
+        overlayTrackpadController.attach(windowManager)
+        genieOverlay.attach(windowManager)
+        windowChromeManager.attach(windowManager)
+        taskbarOverlay.attach(windowManager)
 
+        val wizardOpen = _isSetupWizardOpen.value
+        taskbarOverlay.setHidden(wizardOpen)
+        windowChromeManager.setSuppressed(wizardOpen)
         taskbarOverlay.updateDisplaySize(w, h)
         refreshWindowChromeNow()
+        bringCursorToFront()
     }
 
     fun detachOverlays() {
-        stopShizukuTaskPoller()
+        stopDaemonTaskPoller()
         overlayTrackpadController.detach()
         genieOverlay.detach()
         windowChromeManager.detach()
@@ -558,25 +518,24 @@ class AppContainer(context: Context) {
         hitTestRegistry.unregisterByPrefix("popup:")
         hitTestRegistry.unregisterByPrefix("context:")
         lastOverlayWindowManager = null
-        overlayBoundToAccessibility = false
     }
 
-    private fun attachCursorOverlay(hostContext: Context, useAccessibilityOverlay: Boolean) {
-        if (cursorOverlay?.isShowing == true && cursorOverlayUsesAccessibility == useAccessibilityOverlay) {
+    private fun attachCursorOverlay(hostContext: Context) {
+        if (cursorOverlay?.isShowing == true) {
+            bringCursorToFront()
             return
         }
         cursorOverlay?.hide()
-        cursorOverlayUsesAccessibility = useAccessibilityOverlay
         cursorOverlay = LiquidCursorOverlay(hostContext, inputBridge.cursorUiState).also {
             it.show()
         }
+        bringCursorToFront()
         syncOverlayTrackpadAndCursorState()
     }
 
     private fun detachCursorOverlay() {
         cursorOverlay?.hide()
         cursorOverlay = null
-        cursorOverlayUsesAccessibility = false
         inputBridge.setCursorVisible(false)
     }
 
@@ -601,6 +560,9 @@ class AppContainer(context: Context) {
         _contextMenuState.value = null
         _isControlPanelOpen.value = false
         _isStartMenuOpen.value = next
+        if (next) {
+            bringCursorToFront()
+        }
     }
 
     fun toggleControlPanel() {
@@ -612,6 +574,7 @@ class AppContainer(context: Context) {
             refreshMemoryAndSensors()
             _volumeFraction.value = readVolumeFraction()
             _brightnessFraction.value = readBrightnessFraction()
+            bringCursorToFront()
         }
     }
 
@@ -632,12 +595,15 @@ class AppContainer(context: Context) {
             _contextMenuState.value = null
             _isStartMenuOpen.value = false
             _isControlPanelOpen.value = false
+            bringCursorToFront()
         }
     }
 
     fun openSetupWizard(launchActivityIfBackground: Boolean = true) {
         dismissAllPopups()
         _isSetupWizardOpen.value = true
+        taskbarOverlay.setHidden(true)
+        windowChromeManager.setSuppressed(true)
         syncOverlayTrackpadAndCursorState()
         if (launchActivityIfBackground && !_isActivityResumed.value) {
             runCatching {
@@ -654,7 +620,10 @@ class AppContainer(context: Context) {
         if (markDismissed) {
             settingsStore.setSetupWizardDismissed(true)
         }
+        taskbarOverlay.setHidden(false)
+        windowChromeManager.setSuppressed(false)
         syncOverlayTrackpadAndCursorState()
+        bringCursorToFront()
     }
 
     fun dismissAllPopups() {
@@ -667,6 +636,7 @@ class AppContainer(context: Context) {
         _isStartMenuOpen.value = false
         _isControlPanelOpen.value = false
         _contextMenuState.value = request
+        bringCursorToFront()
     }
 
     fun dismissContextMenu() {
@@ -728,27 +698,27 @@ class AppContainer(context: Context) {
     }
 
     fun applyNullImeIfPossible() {
-        if (!shizukuBridge.isReady) return
+        if (!daemonBridge.isReady) return
         val nullImeId = getNullImeComponentId()
-        shizukuBridge.getCurrentImeId { currentId ->
+        daemonBridge.getCurrentImeId { currentId ->
             if (!currentId.isNullOrBlank() && currentId != nullImeId) {
                 settingsStore.setPreviousImeId(currentId)
             }
-            shizukuBridge.setActiveIme(nullImeId)
+            daemonBridge.setActiveIme(nullImeId)
         }
     }
 
     fun restorePreviousIme() {
         val previous = settingsStore.settingsFlow.value.previousImeId
-        if (!shizukuBridge.isReady) return
+        if (!daemonBridge.isReady) return
         if (!previous.isNullOrBlank() && previous != getNullImeComponentId()) {
-            shizukuBridge.setActiveIme(previous)
+            daemonBridge.setActiveIme(previous)
         } else {
             val fallback = inputMethodManager?.enabledInputMethodList
                 ?.firstOrNull { it.packageName != appContext.packageName }
                 ?.id
             if (!fallback.isNullOrBlank()) {
-                shizukuBridge.setActiveIme(fallback)
+                daemonBridge.setActiveIme(fallback)
             }
         }
     }
@@ -756,13 +726,17 @@ class AppContainer(context: Context) {
     fun updateDisplayMetrics(context: Context, widthPx: Int, heightPx: Int) {
         val safeW = widthPx.coerceAtLeast(320)
         val safeH = heightPx.coerceAtLeast(320)
-        _currentDisplaySize.value = safeW to safeH
+        val sizeChanged = _currentDisplaySize.value != (safeW to safeH)
+        if (sizeChanged) {
+            _currentDisplaySize.value = safeW to safeH
+        }
         val constraints = buildConstraints(context, safeW, safeH)
-        tilingCoordinator.updateConstraints(constraints)
+        if (sizeChanged || constraints != tilingCoordinator.constraints.value) {
+            tilingCoordinator.updateConstraints(constraints)
+        }
         taskbarOverlay.updateDisplaySize(safeW, safeH)
         overlayTrackpadController.updateDisplaySize(safeW, safeH)
-        DroidDesktopAccessibilityService.instance.value?.updateDisplaySize(safeW, safeH)
-        if (floatingKeyboardOverlay.isVisible) {
+        if (sizeChanged && floatingKeyboardOverlay.isVisible) {
             floatingKeyboardOverlay.updateScale(parseKeyboardScale(settingsStore.settingsFlow.value.keyboardScale))
         }
     }
@@ -785,20 +759,6 @@ class AppContainer(context: Context) {
 
     fun isOverlayGranted(): Boolean = Settings.canDrawOverlays(appContext)
 
-    fun isAccessibilityEnabled(): Boolean {
-        if (DroidDesktopAccessibilityService.instance.value != null) return true
-        val enabled = runCatching {
-            Settings.Secure.getString(
-                appContext.contentResolver,
-                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-            )
-        }.getOrNull().orEmpty()
-        val expected = ComponentName(appContext, DroidDesktopAccessibilityService::class.java).flattenToString()
-        val shortExpected = ComponentName(appContext, DroidDesktopAccessibilityService::class.java).flattenToShortString()
-        return enabled.contains(expected, ignoreCase = true) ||
-            enabled.contains(shortExpected, ignoreCase = true)
-    }
-
     fun isDefaultHome(): Boolean {
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
         val resolved = runCatching {
@@ -820,6 +780,8 @@ class AppContainer(context: Context) {
         val requested = settingsStore.settingsFlow.value.glassQualityPreset
         shaderEngine.updateEffectivePreset(memoryGuard.effectivePreset(requested))
         sensorTiltTracker.start()
+        otgDeviceMonitor.start()
+        daemonBridge.refreshDeveloperModeStatus()
         _volumeFraction.value = readVolumeFraction()
         _brightnessFraction.value = readBrightnessFraction()
     }
@@ -834,80 +796,78 @@ class AppContainer(context: Context) {
     }
 
     fun shutdown() {
-        stopShizukuTaskPoller()
+        stopDaemonTaskPoller()
+        floatingPairingOverlay.destroy()
         detachCursorOverlay()
         detachOverlays()
         floatingKeyboardOverlay.destroy()
+        otgDeviceMonitor.stop()
         sensorTiltTracker.stop()
         installedAppsRepository.unregisterPackageReceiver()
-        shizukuBridge.destroy()
-        DroidDesktopAccessibilityService.serviceHook = null
+        daemonBridge.destroy()
     }
 
     fun syncOverlayTrackpadAndCursorState() {
         val overlayOk = isOverlayGranted()
         val trackpadOn = settingsStore.settingsFlow.value.trackpadEnabled
-        val a11yConnected = DroidDesktopAccessibilityService.instance.value != null
-        val shizukuReady = shizukuBridge.isReady
+        val otgConnected = otgDeviceMonitor.isHardwareMouseConnected.value
+        val daemonReady = daemonBridge.isReady
         val desktopInForeground = _isActivityResumed.value && tilingCoordinator.visibleWindows.value.isEmpty()
         val wizardOpen = _isSetupWizardOpen.value
+        val pairingOpen = _isPairingOverlayOpen.value
 
         val captureEnabled = OverlayTrackpadPolicy.shouldCaptureOverlayTrackpad(
             overlayGranted = overlayOk,
             trackpadEnabled = trackpadOn,
-            accessibilityConnected = a11yConnected,
-            shizukuReady = shizukuReady,
+            otgMouseConnected = otgConnected,
+            daemonReady = daemonReady,
             desktopInForeground = desktopInForeground,
-            setupWizardOpen = wizardOpen
+            setupWizardOpen = wizardOpen,
+            pairingOverlayOpen = pairingOpen
         )
         overlayTrackpadController.setCaptureEnabled(captureEnabled)
 
         val showCursor = OverlayTrackpadPolicy.shouldShowCursorOverlay(
             overlayGranted = overlayOk,
             trackpadEnabled = trackpadOn,
-            accessibilityConnected = a11yConnected,
-            shizukuReady = shizukuReady,
+            otgMouseConnected = otgConnected,
+            daemonReady = daemonReady,
             desktopInForeground = desktopInForeground,
-            setupWizardOpen = wizardOpen
+            setupWizardOpen = wizardOpen,
+            pairingOverlayOpen = pairingOpen
         )
         inputBridge.setCursorVisible(showCursor && cursorOverlay?.isShowing == true)
     }
 
-    private fun startShizukuTaskPollerIfNeeded() {
-        if (!shizukuBridge.isReady ||
-            DroidDesktopAccessibilityService.instance.value != null ||
-            !taskbarOverlay.isAttached
-        ) {
+    private fun startDaemonTaskPollerIfNeeded() {
+        if (!daemonBridge.isReady || !taskbarOverlay.isAttached) {
             return
         }
-        if (shizukuTaskPollerJob?.isActive == true) return
-        shizukuTaskPollerJob = appScope.launch {
-            while (isActive &&
-                shizukuBridge.isReady &&
-                DroidDesktopAccessibilityService.instance.value == null &&
-                taskbarOverlay.isAttached
-            ) {
+        if (daemonTaskPollerJob?.isActive == true) return
+        daemonTaskPollerJob = appScope.launch {
+            while (isActive && daemonBridge.isReady && taskbarOverlay.isAttached) {
                 tilingCoordinator.syncFromPlatform()
-                delay(SHIZUKU_TASK_POLL_INTERVAL_MS)
+                delay(DAEMON_TASK_POLL_INTERVAL_MS)
             }
         }
     }
 
-    private fun stopShizukuTaskPoller() {
-        shizukuTaskPollerJob?.cancel()
-        shizukuTaskPollerJob = null
+    private fun stopDaemonTaskPoller() {
+        daemonTaskPollerJob?.cancel()
+        daemonTaskPollerJob = null
     }
 
     private fun syncSystemCursorVisibility() {
-        if (!shizukuBridge.isReady) return
+        if (!daemonBridge.isReady) return
         val hideSystemCursor = settingsStore.settingsFlow.value.trackpadEnabled &&
-            (DroidDesktopAccessibilityService.instance.value != null || overlayTrackpadController.isAttached)
-        shizukuBridge.setSystemCursorVisibility(!hideSystemCursor)
+            overlayTrackpadController.isAttached &&
+            !otgDeviceMonitor.isHardwareMouseConnected.value
+        daemonBridge.setSystemCursorVisibility(!hideSystemCursor)
     }
 
     private fun refreshWindowChromeNow() {
         windowChromeManager.updateChrome(
-            slots = tilingCoordinator.activeSlots.value,
+            slots = tilingCoordinator.chromeEligibleSlots.value,
             windowsById = tilingCoordinator.allWindows.value.associateBy { it.id },
             focusedWindowId = tilingCoordinator.focusedWindowId.value,
             swapPreviewTargetId = tilingCoordinator.swapPreviewTargetId.value,
@@ -1028,8 +988,8 @@ class AppContainer(context: Context) {
     }
 
     private fun launchAppWithBounds(pkg: String, cls: String, bounds: PixelRect) {
-        if (shizukuBridge.isReady) {
-            shizukuBridge.launchComponentInFreeform(pkg, cls, bounds.left, bounds.top, bounds.right, bounds.bottom)
+        if (daemonBridge.isReady) {
+            daemonBridge.launchComponentInFreeform(pkg, cls, bounds.left, bounds.top, bounds.right, bounds.bottom)
             return
         }
         val intent = if (cls.isNotBlank()) {
@@ -1041,6 +1001,9 @@ class AppContainer(context: Context) {
         } ?: return
 
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
+        if (tilingCoordinator.visibleWindows.value.size > 1) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+        }
 
         val launchedWithBounds = runCatching {
             val options = ActivityOptions.makeBasic()
@@ -1075,8 +1038,8 @@ class AppContainer(context: Context) {
     }
 
     private data class ChromeSnapshot(
-        val slots: List<com.droiddesktop.launcher.tiling.TileSlot>,
-        val windowsById: Map<String, com.droiddesktop.launcher.tiling.ManagedWindow>,
+        val slots: List<TileSlot>,
+        val windowsById: Map<String, ManagedWindow>,
         val focusedWindowId: String?,
         val swapPreviewTargetId: String?,
         val preset: GlassQualityPreset
@@ -1091,17 +1054,8 @@ class AppContainer(context: Context) {
         const val Z_POPUP = 70
         const val Z_CONTEXT_MENU = 90
 
-        private const val TASK_RECORD_STRIDE = 6
         private const val WINDOWING_MODE_FREEFORM = 5
-        private const val SHIZUKU_TASK_POLL_INTERVAL_MS = 1200L
-
-        private val IGNORED_SYSTEM_PACKAGES = setOf(
-            "com.android.systemui",
-            "com.android.launcher",
-            "com.android.launcher3",
-            "com.google.android.inputmethod.latin",
-            "android"
-        )
+        private const val DAEMON_TASK_POLL_INTERVAL_MS = 1200L
 
         fun parseKeyboardScale(raw: String): KeyboardScale =
             KeyboardScale.entries.firstOrNull { it.name == raw } ?: KeyboardScale.STANDARD

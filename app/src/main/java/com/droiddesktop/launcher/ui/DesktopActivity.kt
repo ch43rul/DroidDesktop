@@ -59,17 +59,17 @@ class DesktopActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
         hideSystemNavigationBar()
 
-        // Start foreground overlay service, load apps, and connect Shizuku.
+        // Start foreground overlay service, load apps, OTG monitor, and built-in ADB daemon bridge.
         DesktopOverlayForegroundService.start(this)
         container.installedAppsRepository.loadApps()
-        container.shizukuBridge.start()
+        container.daemonBridge.start()
+        container.daemonBridge.refreshDeveloperModeStatus()
+        container.otgDeviceMonitor.start()
         container.attachOverlaysIfPermitted(getSystemService(WindowManager::class.java))
 
-        // Open setup wizard automatically on first boot until granted or dismissed.
+        // Open setup wizard automatically on first boot until overlay permission is granted or dismissed.
         val settings = container.settingsStore.settingsFlow.value
-        if (!settings.setupWizardDismissed &&
-            (!container.isOverlayGranted() || !container.isAccessibilityEnabled())
-        ) {
+        if (!settings.setupWizardDismissed && !container.isOverlayGranted()) {
             container.openSetupWizard(launchActivityIfBackground = false)
         }
 
@@ -79,6 +79,7 @@ class DesktopActivity : ComponentActivity() {
                 when {
                     container.contextMenuState.value != null -> container.dismissContextMenu()
                     container.isStartMenuOpen.value || container.isControlPanelOpen.value -> container.dismissAllPopups()
+                    container.floatingPairingOverlay.isVisible -> container.floatingPairingOverlay.hide()
                     container.isSetupWizardOpen.value -> container.dismissSetupWizard(markDismissed = false)
                     container.isVirtualKeyboardOpen.value -> container.toggleVirtualKeyboard()
                 }
@@ -117,11 +118,13 @@ class DesktopActivity : ComponentActivity() {
         super.onResume()
         hideSystemNavigationBar()
         container.setActivityResumed(true)
-        container.shizukuBridge.start()
+        container.daemonBridge.start()
+        container.daemonBridge.refreshDeveloperModeStatus()
+        container.otgDeviceMonitor.start()
         container.sensorTiltTracker.start()
         container.attachOverlaysIfPermitted(getSystemService(WindowManager::class.java))
         pushCurrentDisplayMetrics()
-        if (container.shizukuBridge.isReady) {
+        if (container.daemonBridge.isReady) {
             container.applyNullImeIfPossible()
         }
     }

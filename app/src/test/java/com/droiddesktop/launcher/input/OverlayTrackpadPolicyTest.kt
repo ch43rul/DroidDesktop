@@ -13,8 +13,8 @@ class OverlayTrackpadPolicyTest {
             OverlayTrackpadPolicy.shouldCaptureOverlayTrackpad(
                 overlayGranted = false,
                 trackpadEnabled = true,
-                accessibilityConnected = false,
-                shizukuReady = true,
+                otgMouseConnected = false,
+                daemonReady = true,
                 desktopInForeground = true,
                 setupWizardOpen = false
             )
@@ -23,8 +23,8 @@ class OverlayTrackpadPolicyTest {
             OverlayTrackpadPolicy.shouldCaptureOverlayTrackpad(
                 overlayGranted = true,
                 trackpadEnabled = false,
-                accessibilityConnected = false,
-                shizukuReady = true,
+                otgMouseConnected = false,
+                daemonReady = true,
                 desktopInForeground = true,
                 setupWizardOpen = false
             )
@@ -32,37 +32,72 @@ class OverlayTrackpadPolicyTest {
     }
 
     @Test
-    fun captureDisabledWhenAccessibilityConnectedOrWizardOpen() {
+    fun captureAndCursorDisabledWhenOtgMouseConnectedOrOverlaysBlocking() {
         assertFalse(
             OverlayTrackpadPolicy.shouldCaptureOverlayTrackpad(
                 overlayGranted = true,
                 trackpadEnabled = true,
-                accessibilityConnected = true,
-                shizukuReady = true,
+                otgMouseConnected = true,
+                daemonReady = true,
                 desktopInForeground = true,
-                setupWizardOpen = false
+                setupWizardOpen = false,
+                pairingOverlayOpen = false
+            )
+        )
+        assertFalse(
+            OverlayTrackpadPolicy.shouldShowCursorOverlay(
+                overlayGranted = true,
+                trackpadEnabled = true,
+                otgMouseConnected = true,
+                daemonReady = true,
+                desktopInForeground = true,
+                setupWizardOpen = false,
+                pairingOverlayOpen = false
             )
         )
         assertFalse(
             OverlayTrackpadPolicy.shouldCaptureOverlayTrackpad(
                 overlayGranted = true,
                 trackpadEnabled = true,
-                accessibilityConnected = false,
-                shizukuReady = true,
+                otgMouseConnected = false,
+                daemonReady = true,
                 desktopInForeground = true,
-                setupWizardOpen = true
+                setupWizardOpen = true,
+                pairingOverlayOpen = false
+            )
+        )
+        assertFalse(
+            OverlayTrackpadPolicy.shouldCaptureOverlayTrackpad(
+                overlayGranted = true,
+                trackpadEnabled = true,
+                otgMouseConnected = false,
+                daemonReady = true,
+                desktopInForeground = true,
+                setupWizardOpen = false,
+                pairingOverlayOpen = true
+            )
+        )
+        assertFalse(
+            OverlayTrackpadPolicy.shouldShowCursorOverlay(
+                overlayGranted = true,
+                trackpadEnabled = true,
+                otgMouseConnected = false,
+                daemonReady = true,
+                desktopInForeground = true,
+                setupWizardOpen = false,
+                pairingOverlayOpen = true
             )
         )
     }
 
     @Test
-    fun capturePreventsThirdPartyLockoutWhenShizukuOffline() {
+    fun capturePreventsThirdPartyLockoutWhenDaemonOffline() {
         assertFalse(
             OverlayTrackpadPolicy.shouldCaptureOverlayTrackpad(
                 overlayGranted = true,
                 trackpadEnabled = true,
-                accessibilityConnected = false,
-                shizukuReady = false,
+                otgMouseConnected = false,
+                daemonReady = false,
                 desktopInForeground = false,
                 setupWizardOpen = false
             )
@@ -71,8 +106,8 @@ class OverlayTrackpadPolicyTest {
             OverlayTrackpadPolicy.shouldCaptureOverlayTrackpad(
                 overlayGranted = true,
                 trackpadEnabled = true,
-                accessibilityConnected = false,
-                shizukuReady = false,
+                otgMouseConnected = false,
+                daemonReady = false,
                 desktopInForeground = true,
                 setupWizardOpen = false
             )
@@ -80,13 +115,23 @@ class OverlayTrackpadPolicyTest {
     }
 
     @Test
-    fun captureEnabledAcrossAppsWhenShizukuReadyWithoutAccessibility() {
+    fun captureAndCursorEnabledAcrossAppsWhenDaemonReady() {
         assertTrue(
             OverlayTrackpadPolicy.shouldCaptureOverlayTrackpad(
                 overlayGranted = true,
                 trackpadEnabled = true,
-                accessibilityConnected = false,
-                shizukuReady = true,
+                otgMouseConnected = false,
+                daemonReady = true,
+                desktopInForeground = false,
+                setupWizardOpen = false
+            )
+        )
+        assertTrue(
+            OverlayTrackpadPolicy.shouldShowCursorOverlay(
+                overlayGranted = true,
+                trackpadEnabled = true,
+                otgMouseConnected = false,
+                daemonReady = true,
                 desktopInForeground = false,
                 setupWizardOpen = false
             )
@@ -94,33 +139,23 @@ class OverlayTrackpadPolicyTest {
     }
 
     @Test
-    fun cursorVisibilityFollowsAccessibilityOrOverlayPolicy() {
+    fun cursorRequiresOverlayPermissionAndActiveContext() {
         assertFalse(
-            OverlayTrackpadPolicy.shouldShowCursorOverlay(
-                overlayGranted = true,
-                trackpadEnabled = false,
-                accessibilityConnected = true,
-                shizukuReady = true,
-                desktopInForeground = true,
-                setupWizardOpen = false
-            )
-        )
-        assertFalse(
-            OverlayTrackpadPolicy.shouldShowCursorOverlay(
-                overlayGranted = true,
-                trackpadEnabled = true,
-                accessibilityConnected = true,
-                shizukuReady = true,
-                desktopInForeground = true,
-                setupWizardOpen = true
-            )
-        )
-        assertTrue(
             OverlayTrackpadPolicy.shouldShowCursorOverlay(
                 overlayGranted = false,
                 trackpadEnabled = true,
-                accessibilityConnected = true,
-                shizukuReady = false,
+                otgMouseConnected = false,
+                daemonReady = true,
+                desktopInForeground = true,
+                setupWizardOpen = false
+            )
+        )
+        assertFalse(
+            OverlayTrackpadPolicy.shouldShowCursorOverlay(
+                overlayGranted = true,
+                trackpadEnabled = true,
+                otgMouseConnected = false,
+                daemonReady = false,
                 desktopInForeground = false,
                 setupWizardOpen = false
             )
@@ -129,19 +164,9 @@ class OverlayTrackpadPolicyTest {
             OverlayTrackpadPolicy.shouldShowCursorOverlay(
                 overlayGranted = true,
                 trackpadEnabled = true,
-                accessibilityConnected = false,
-                shizukuReady = true,
-                desktopInForeground = false,
-                setupWizardOpen = false
-            )
-        )
-        assertFalse(
-            OverlayTrackpadPolicy.shouldShowCursorOverlay(
-                overlayGranted = true,
-                trackpadEnabled = true,
-                accessibilityConnected = false,
-                shizukuReady = false,
-                desktopInForeground = false,
+                otgMouseConnected = false,
+                daemonReady = false,
+                desktopInForeground = true,
                 setupWizardOpen = false
             )
         )

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -53,12 +54,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droiddesktop.launcher.core.AppContainer
+import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.input.HoverContext
 import com.droiddesktop.launcher.input.OverlayHitTarget
 import com.droiddesktop.launcher.shader.GlassQualityPreset
 import com.droiddesktop.launcher.shader.WallpaperMode
 import com.droiddesktop.launcher.shader.liquidGlass
-import com.droiddesktop.launcher.shizuku.ShizukuConnectionState
 import com.droiddesktop.launcher.tiling.PixelRect
 import com.droiddesktop.launcher.tiling.TilingLayoutMode
 import com.droiddesktop.launcher.ui.theme.GlassPalette
@@ -66,9 +67,10 @@ import kotlin.math.roundToInt
 
 /**
  * Liquid Glass Control Panel anchored bottom-right above the System Tray.
- * Houses the ONLY trigger for the 100% Floating Glass Keyboard, Trackpad/Touch toggle,
- * Glass Quality preset selector, Auto-Tiling layout switcher, Shizuku/Freeform/Null IME
- * health actions, Volume & Brightness sliders, Wallpaper picker, and live RAM monitor.
+ * Houses the ONLY trigger for the 100% Floating Glass Keyboard, CanvaLite Trackpad/OTG/Touch
+ * toggle + gesture hint, Glass Quality preset selector, Auto-Tiling layout switcher, built-in
+ * Wireless Debugging Daemon / Freeform / Null IME controls, Volume & Brightness sliders,
+ * Wallpaper picker, and live RAM monitor.
  */
 @Composable
 fun ControlPanelOverlay(
@@ -79,7 +81,9 @@ fun ControlPanelOverlay(
     val context = LocalContext.current
     val settings by container.settingsStore.settingsFlow.collectAsState()
     val isKeyboardOpen by container.isVirtualKeyboardOpen.collectAsState()
-    val shizukuState by container.shizukuBridge.connectionState.collectAsState()
+    val daemonState by container.daemonBridge.connectionState.collectAsState()
+    val devStatus by container.daemonBridge.developerModeStatus.collectAsState()
+    val otgConnected by container.otgDeviceMonitor.isHardwareMouseConnected.collectAsState()
     val availRamMb by container.memoryGuard.availableRamMb.collectAsState()
     val totalRamMb by container.memoryGuard.totalRamMb.collectAsState()
     val underPressure by container.memoryGuard.isUnderMemoryPressure.collectAsState()
@@ -87,13 +91,26 @@ fun ControlPanelOverlay(
     val brightnessFraction by container.brightnessFraction.collectAsState()
     val displaySize by container.currentDisplaySize.collectAsState()
 
-    val isShizukuConnected = shizukuState == ShizukuConnectionState.CONNECTED
+    val isDaemonConnected = daemonState == DaemonConnectionState.CONNECTED
+    val daemonDotColor = when {
+        isDaemonConnected -> GlassPalette.PrismEmerald
+        devStatus.isFreeformReady -> GlassPalette.PrismCyan
+        else -> GlassPalette.PrismAmber
+    }
+    val daemonStatusLabel = when (daemonState) {
+        DaemonConnectionState.CONNECTED -> "UID 2000 Aktif"
+        DaemonConnectionState.CONNECTING -> "Menghubungkan..."
+        DaemonConnectionState.PAIRING -> "Pairing..."
+        DaemonConnectionState.ERROR -> "Error"
+        DaemonConnectionState.DISCONNECTED ->
+            if (devStatus.isFreeformReady) "Freeform Dev" else "Perlu Pairing"
+    }
     val isNullImeActive = container.isNullImeActive()
     val canWriteBrightness = Settings.System.canWrite(context)
     val panelWidth = ((displaySize.first / context.resources.displayMetrics.density) * 0.84f)
         .coerceIn(296f, 380f).dp
     val maxHeight = ((displaySize.second / context.resources.displayMetrics.density) * 0.72f)
-        .coerceIn(320f, 600f).dp
+        .coerceIn(320f, 620f).dp
 
     DisposableEffect(container) {
         onDispose {
@@ -194,16 +211,68 @@ fun ControlPanelOverlay(
                     onClick = { container.toggleVirtualKeyboard() }
                 )
                 QuickToggleTile(
-                    title = if (settings.trackpadEnabled) "Trackpad XFCE" else "Sentuh Langsung",
-                    subtitle = if (settings.trackpadEnabled) "Kursor aktif" else "Direct touch",
-                    icon = if (settings.trackpadEnabled) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
-                    active = settings.trackpadEnabled,
-                    accent = GlassPalette.PrismViolet,
+                    title = when {
+                        otgConnected -> "Mouse OTG"
+                        settings.trackpadEnabled -> "Trackpad CanvaLite"
+                        else -> "Sentuh Langsung"
+                    },
+                    subtitle = when {
+                        otgConnected -> "Hardware aktif"
+                        settings.trackpadEnabled -> "Kursor aktif"
+                        else -> "Direct touch"
+                    },
+                    icon = if (otgConnected || settings.trackpadEnabled) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                    active = otgConnected || settings.trackpadEnabled,
+                    accent = if (otgConnected) GlassPalette.PrismEmerald else GlassPalette.PrismViolet,
                     hitId = "popup:control:trackpad",
                     container = container,
                     modifier = Modifier.weight(1f),
                     onClick = { container.settingsStore.setTrackpadEnabled(!settings.trackpadEnabled) }
                 )
+            }
+
+            // CanvaLite Gesture Hint & OTG Badge
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.White.copy(alpha = 0.045f))
+                    .border(0.6.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "2 jari = Scroll/Klik Kanan • 3 jari = Panel • Tahan 0.5d = Klik Kanan",
+                    color = GlassPalette.TextSecondary,
+                    fontSize = 9.5.sp,
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f)
+                )
+                if (otgConnected) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(GlassPalette.PrismEmerald.copy(alpha = 0.18f))
+                            .border(0.6.dp, GlassPalette.PrismEmerald.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Usb,
+                            contentDescription = "Mouse OTG",
+                            tint = GlassPalette.PrismEmerald,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = "OTG",
+                            color = GlassPalette.PrismEmerald,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
 
             // Liquid Glass Physics Preset
@@ -374,7 +443,7 @@ fun ControlPanelOverlay(
 
             HorizontalDivider(thickness = 0.5.dp, color = GlassPalette.GlassBorderSubtle)
 
-            // Shizuku & Freeform & Null IME Health Card
+            // Daemon Wireless Debugging & Freeform Card
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -391,19 +460,17 @@ fun ControlPanelOverlay(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
                         Box(
                             modifier = Modifier
                                 .size(8.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    if (isShizukuConnected) GlassPalette.PrismEmerald
-                                    else GlassPalette.PrismAmber
-                                )
+                                .background(daemonDotColor)
                         )
                         Text(
-                            text = "Shizuku: ${shizukuState.name.replace('_', ' ')}",
+                            text = "Daemon: $daemonStatusLabel",
                             color = GlassPalette.TextPrimary,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -412,7 +479,7 @@ fun ControlPanelOverlay(
                         )
                     }
                     Text(
-                        text = if (isNullImeActive) "Null IME" else "Sys IME",
+                        text = if (isNullImeActive) "Silent IME" else "Sys IME",
                         color = if (isNullImeActive) GlassPalette.PrismEmerald else GlassPalette.TextMuted,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold
@@ -424,27 +491,66 @@ fun ControlPanelOverlay(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     HealthChipButton(
-                        label = if (isShizukuConnected) "Enable Freeform" else "Connect Shizuku",
-                        hitId = "popup:control:shizuku",
+                        label = "Pairing Baru",
+                        hitId = "popup:control:pair",
                         container = container,
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            if (isShizukuConnected) {
-                                container.shizukuBridge.enableFreeformSettings()
+                            container.dismissAllPopups()
+                            container.startBuiltInWirelessPairing(context)
+                        }
+                    )
+                    HealthChipButton(
+                        label = "Hubungkan Daemon",
+                        hitId = "popup:control:daemon",
+                        container = container,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            container.daemonBridge.connectAndBootstrapDaemon()
+                        }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    HealthChipButton(
+                        label = "Enable Freeform",
+                        hitId = "popup:control:freeform",
+                        container = container,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            if (isDaemonConnected) {
+                                container.daemonBridge.enableFreeformSettings()
                             } else {
-                                container.shizukuBridge.requestPermission()
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    )
+                                }.onFailure {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Settings.ACTION_SETTINGS).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
+                                }
                             }
                         }
                     )
                     HealthChipButton(
-                        label = if (isNullImeActive) "Restore IME" else "Activate Null IME",
+                        label = if (isNullImeActive) "Restore IME" else "Silent Keyboard",
                         hitId = "popup:control:ime",
                         container = container,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             if (isNullImeActive) {
                                 container.restorePreviousIme()
-                            } else if (isShizukuConnected) {
+                            } else if (isDaemonConnected) {
                                 container.applyNullImeIfPossible()
                             } else {
                                 runCatching {
@@ -463,6 +569,23 @@ fun ControlPanelOverlay(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color.White.copy(alpha = 0.08f))
+                        .onGloballyPositioned { coords ->
+                            val pos = coords.positionOnScreen()
+                            container.hitTestRegistry.register(
+                                OverlayHitTarget(
+                                    id = "popup:control:wizard",
+                                    rect = PixelRect(
+                                        pos.x.roundToInt(),
+                                        pos.y.roundToInt(),
+                                        (pos.x + coords.size.width).roundToInt(),
+                                        (pos.y + coords.size.height).roundToInt()
+                                    ),
+                                    zLayer = AppContainer.Z_POPUP + 2,
+                                    hoverContext = HoverContext.CLICKABLE,
+                                    onClick = { container.openSetupWizard() }
+                                )
+                            )
+                        }
                         .clickable { container.openSetupWizard() }
                         .padding(vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,

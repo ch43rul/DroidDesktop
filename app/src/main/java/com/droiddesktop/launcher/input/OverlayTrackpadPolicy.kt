@@ -1,9 +1,10 @@
 package com.droiddesktop.launcher.input
 
 /**
- * Pure Kotlin policy rules governing the 100% legal zero-Accessibility fallback mode
- * (`SYSTEM_ALERT_WINDOW` + Shizuku). Keeps every decision JVM unit-testable so DroidDesktop
- * never locks out touches on 3rd-party apps or blocks the Setup Wizard.
+ * Pure Kotlin policy rules governing the invisible fullscreen trackpad overlay and cursor
+ * visibility without AccessibilityService. Keeps every decision JVM unit-testable so
+ * DroidDesktop never locks out touches on 3rd-party apps, hardware OTG mice, the Setup
+ * Wizard, or the Wireless ADB pairing overlay.
  */
 object OverlayTrackpadPolicy {
 
@@ -14,15 +15,16 @@ object OverlayTrackpadPolicy {
     fun shouldCaptureOverlayTrackpad(
         overlayGranted: Boolean,
         trackpadEnabled: Boolean,
-        accessibilityConnected: Boolean,
-        shizukuReady: Boolean,
+        otgMouseConnected: Boolean,
+        daemonReady: Boolean,
         desktopInForeground: Boolean,
-        setupWizardOpen: Boolean
+        setupWizardOpen: Boolean,
+        pairingOverlayOpen: Boolean = false
     ): Boolean {
-        if (!overlayGranted || !trackpadEnabled || accessibilityConnected || setupWizardOpen) {
+        if (!overlayGranted || !trackpadEnabled || otgMouseConnected || setupWizardOpen || pairingOverlayOpen) {
             return false
         }
-        return shizukuReady || desktopInForeground
+        return daemonReady || desktopInForeground
     }
 
     /**
@@ -31,18 +33,16 @@ object OverlayTrackpadPolicy {
     fun shouldShowCursorOverlay(
         overlayGranted: Boolean,
         trackpadEnabled: Boolean,
-        accessibilityConnected: Boolean,
-        shizukuReady: Boolean,
+        otgMouseConnected: Boolean,
+        daemonReady: Boolean,
         desktopInForeground: Boolean,
-        setupWizardOpen: Boolean
+        setupWizardOpen: Boolean,
+        pairingOverlayOpen: Boolean = false
     ): Boolean {
-        if (!trackpadEnabled || setupWizardOpen) {
+        if (!overlayGranted || !trackpadEnabled || otgMouseConnected || setupWizardOpen || pairingOverlayOpen) {
             return false
         }
-        if (accessibilityConnected) {
-            return true
-        }
-        return overlayGranted && (shizukuReady || desktopInForeground)
+        return daemonReady || desktopInForeground
     }
 
     /**

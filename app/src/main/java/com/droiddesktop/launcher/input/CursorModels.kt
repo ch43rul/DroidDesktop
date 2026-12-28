@@ -37,20 +37,32 @@ data class CursorUiState(
 )
 
 /**
+ * Active pointer input mode (ported from CanvaLite).
+ */
+enum class InputMode {
+    TOUCH,
+    TRACKPAD,
+    OTG
+}
+
+/**
  * Pure actions emitted by [XfceTrackpadEngine] for [InputInjectionBridge] and
- * [DroidDesktopAccessibilityService] to execute.
+ * [OverlayTrackpadController] to execute.
  */
 sealed class TrackpadAction {
     /** Finger landed inside floating 100% keyboard bounds; delegate native touch directly. */
     data object DelegateDirectTouch : TrackpadAction()
 
-    /** Relative XFCE cursor movement update. */
+    /** Relative XFCE/CanvaLite cursor movement update. */
     data class MoveCursor(val x: Float, val y: Float) : TrackpadAction()
 
-    /** Single tap completed -> primary click (LMB). */
+    /** Single tap completed after double-tap window -> primary click (LMB). */
     data class LeftClick(val x: Float, val y: Float) : TrackpadAction()
 
-    /** Stationary hold reached 500ms -> secondary click (RMB) / context menu. */
+    /** Double tap within 145ms window -> double click. */
+    data class DoubleClick(val x: Float, val y: Float) : TrackpadAction()
+
+    /** Stationary hold reached 500ms OR 2-finger tap -> secondary click (RMB) / context menu. */
     data class RightClick(val x: Float, val y: Float) : TrackpadAction()
 
     /** Progress update [0f..1f] while holding stationary toward 500ms right click. */
@@ -59,15 +71,18 @@ sealed class TrackpadAction {
     /** Clears active right-click hold progress ring. */
     data object CancelHold : TrackpadAction()
 
-    /** Double-tap-hold-drag started; cursor switches to HAND_GRAB or FREE_TRANSFORM. */
+    /** Tap-and-a-half drag started; cursor switches to HAND_GRAB or FREE_TRANSFORM. */
     data class DragStart(val x: Float, val y: Float, val downTimeMs: Long, val shape: CursorShape) : TrackpadAction()
 
     /** Ongoing drag update. */
     data class DragMove(val x: Float, val y: Float, val downTimeMs: Long, val shape: CursorShape) : TrackpadAction()
 
-    /** Drag released; cursor returns to ARROW. */
+    /** Drag released; cursor returns to hover shape / ARROW. */
     data class DragEnd(val x: Float, val y: Float, val downTimeMs: Long) : TrackpadAction()
 
-    /** Invisible right-edge vertical scroll delta injected at current cursor position. */
+    /** 2-finger slide or invisible right-edge vertical scroll delta injected at current cursor position. */
     data class Scroll(val x: Float, val y: Float, val vDelta: Float, val hDelta: Float = 0f) : TrackpadAction()
+
+    /** 3-finger tap -> toggle Control Panel. */
+    data object ThreeFingerTap : TrackpadAction()
 }

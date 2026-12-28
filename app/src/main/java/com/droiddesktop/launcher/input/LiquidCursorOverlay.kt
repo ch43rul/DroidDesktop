@@ -1,8 +1,9 @@
 package com.droiddesktop.launcher.input
 
-import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.graphics.PixelFormat
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.WindowManager
 import androidx.compose.animation.core.Animatable
@@ -30,6 +31,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import com.droiddesktop.launcher.ui.OverlayLifecycleOwner
 import com.droiddesktop.launcher.ui.theme.DroidDesktopTheme
 import com.droiddesktop.launcher.ui.theme.GlassPalette
@@ -39,76 +41,111 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Top-most non-touchable WindowManager overlay that renders the Liquid Glass desktop cursor,
- * 0.5s stationary right-click radial hold progress arc, and click ripple bursts.
+ * Top-most non-touchable `TYPE_APPLICATION_OVERLAY` window that renders the Liquid Glass
+ * desktop cursor, 0.5s stationary right-click radial hold progress arc, and click ripple bursts.
  */
 class LiquidCursorOverlay(
     private val context: Context,
     private val cursorState: StateFlow<CursorUiState>
 ) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(WindowManager::class.java)
     private var composeView: ComposeView? = null
     private var lifecycleOwner: OverlayLifecycleOwner? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
 
     val isShowing: Boolean
         get() = composeView != null
 
     fun show() {
-        if (composeView != null || windowManager == null) return
+        runOnMain {
+            if (composeView != null || windowManager == null) return@runOnMain
 
-        val owner = OverlayLifecycleOwner()
-        val view = ComposeView(context).apply {
-            isClickable = false
-            isFocusable = false
-            isFocusableInTouchMode = false
-            setContent {
-                DroidDesktopTheme {
-                    LiquidCursorSurface(cursorState = cursorState)
+            val owner = OverlayLifecycleOwner()
+            val view = ComposeView(context).apply {
+                isClickable = false
+                isFocusable = false
+                isFocusableInTouchMode = false
+                // Preserve Compose state across removeViewImmediate + addView re-stacking in bringToFront().
+                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+                setContent {
+                    DroidDesktopTheme {
+                        LiquidCursorSurface(cursorState = cursorState)
+                    }
                 }
             }
+            owner.attachTo(view)
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                title = "DroidDesktopCursorOverlay"
+            }
+
+            val added = runCatching {
+                windowManager.addView(view, params)
+                true
+            }.getOrDefault(false)
+
+            if (added) {
+                lifecycleOwner = owner
+                composeView = view
+                layoutParams = params
+            } else {
+                owner.destroy()
+            }
         }
-        owner.attachTo(view)
+    }
 
-        val overlayType = if (context is AccessibilityService) {
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-        } else {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        }
-
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            title = "DroidDesktopCursorOverlay"
-        }
-
-        val added = runCatching {
-            windowManager.addView(view, params)
-            true
-        }.getOrDefault(false)
-
-        if (added) {
-            lifecycleOwner = owner
-            composeView = view
-        } else {
-            owner.destroy()
+    /**
+     * Re-stacks the cursor overlay to the top of `TYPE_APPLICATION_OVERLAY` z-order so it
+     * stays strictly above the taskbar, popups, titlebars, keyboard, genie effects, and pairing card.
+     */
+    fun bringToFront() {
+        runOnMain {
+            val view = composeView ?: return@runOnMain
+            val wm = windowManager ?: return@runOnMain
+            val params = layoutParams ?: return@runOnMain
+            runCatching { wm.removeViewImmediate(view) }
+            val readded = runCatching {
+                wm.addView(view, params)
+                true
+            }.getOrDefault(false)
+            if (!readded) {
+                composeView = null
+                layoutParams = null
+                lifecycleOwner?.destroy()
+                lifecycleOwner = null
+            }
         }
     }
 
     fun hide() {
-        val view = composeView ?: return
-        composeView = null
-        runCatching { windowManager?.removeViewImmediate(view) }
-        lifecycleOwner?.destroy()
-        lifecycleOwner = null
+        runOnMain {
+            val view = composeView ?: return@runOnMain
+            composeView = null
+            layoutParams = null
+            runCatching { windowManager?.removeViewImmediate(view) }
+            lifecycleOwner?.destroy()
+            lifecycleOwner = null
+        }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
     }
 }
 

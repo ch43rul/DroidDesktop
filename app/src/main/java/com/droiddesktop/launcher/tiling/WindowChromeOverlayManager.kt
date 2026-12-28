@@ -107,7 +107,8 @@ class WindowChromeOverlayManager(
     private val onDragMove: (windowId: String, rawX: Float, rawY: Float, dx: Float, dy: Float) -> Unit = { _, _, _, _, _ -> },
     private val onDragEnd: (windowId: String, rawX: Float, rawY: Float) -> Unit = { _, _, _ -> },
     private val iconProvider: (String) -> Bitmap? = { null },
-    private val onHitTargetsUpdated: (targets: List<TitlebarHitTarget>) -> Unit = {}
+    private val onHitTargetsUpdated: (targets: List<TitlebarHitTarget>) -> Unit = {},
+    private val onOverlayShown: () -> Unit = {}
 ) {
 
     private class TitlebarOverlaySlot(
@@ -121,25 +122,22 @@ class WindowChromeOverlayManager(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val slots = ArrayList<TitlebarOverlaySlot>(TilingLayoutEngine.MAX_VISIBLE_TILES)
     private var windowManager: WindowManager? = null
-    private var useAccessibilityOverlay: Boolean = false
+    private var suppressed: Boolean = false
+    private var lastSlots: List<TileSlot> = emptyList()
+    private var lastWindowsById: Map<String, ManagedWindow> = emptyMap()
+    private var lastFocusedWindowId: String? = null
+    private var lastSwapPreviewTargetId: String? = null
+    private var lastQualityPreset: GlassQualityPreset = GlassQualityPreset.BALANCED
 
-    fun attach(windowManager: WindowManager, useAccessibilityOverlay: Boolean) {
+    fun attach(windowManager: WindowManager) {
         runOnMain {
-            if (this.windowManager === windowManager &&
-                this.useAccessibilityOverlay == useAccessibilityOverlay &&
-                slots.isNotEmpty()
-            ) {
+            if (this.windowManager === windowManager && slots.isNotEmpty()) {
                 return@runOnMain
             }
             detachInternal()
             this.windowManager = windowManager
-            this.useAccessibilityOverlay = useAccessibilityOverlay
 
-            val windowType = if (useAccessibilityOverlay) {
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-            } else {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            }
+            val windowType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
             repeat(TilingLayoutEngine.MAX_VISIBLE_TILES) {
                 val owner = OverlayLifecycleOwner()
@@ -172,6 +170,29 @@ class WindowChromeOverlayManager(
         }
     }
 
+    fun setSuppressed(suppressed: Boolean) {
+        runOnMain {
+            if (this.suppressed == suppressed) return@runOnMain
+            this.suppressed = suppressed
+            val wm = windowManager ?: return@runOnMain
+            if (suppressed) {
+                for (slot in this.slots) {
+                    hideSlot(wm, slot)
+                }
+                onHitTargetsUpdated(emptyList())
+            } else {
+                applyChromeInternal(
+                    wm = wm,
+                    slots = lastSlots,
+                    windowsById = lastWindowsById,
+                    focusedWindowId = lastFocusedWindowId,
+                    swapPreviewTargetId = lastSwapPreviewTargetId,
+                    qualityPreset = lastQualityPreset
+                )
+            }
+        }
+    }
+
     fun updateChrome(
         slots: List<TileSlot>,
         windowsById: Map<String, ManagedWindow>,
@@ -180,62 +201,102 @@ class WindowChromeOverlayManager(
         qualityPreset: GlassQualityPreset = GlassQualityPreset.BALANCED
     ) {
         runOnMain {
+            lastSlots = slots
+            lastWindowsById = windowsById
+            lastFocusedWindowId = focusedWindowId
+            lastSwapPreviewTargetId = swapPreviewTargetId
+            lastQualityPreset = qualityPreset
+
             val wm = windowManager ?: return@runOnMain
-            val density = context.resources.displayMetrics.density
-            val capped = slots.take(TilingLayoutEngine.MAX_VISIBLE_TILES)
-            val hitTargets = ArrayList<TitlebarHitTarget>(capped.size)
-
-            for (poolIndex in this.slots.indices) {
-                val overlaySlot = this.slots[poolIndex]
-                val tile = capped.getOrNull(poolIndex)
-                val window = tile?.let { windowsById[it.windowId] }
-
-                if (tile == null || window == null || tile.titlebarRect.isEmpty()) {
-                    hideSlot(wm, overlaySlot)
-                    continue
+            if (suppressed) {
+                for (slot in this.slots) {
+                    hideSlot(wm, slot)
                 }
+                onHitTargetsUpdated(emptyList())
+                return@runOnMain
+            }
+            applyChromeInternal(
+                wm = wm,
+                slots = slots,
+                windowsById = windowsById,
+                focusedWindowId = focusedWindowId,
+                swapPreviewTargetId = swapPreviewTargetId,
+                qualityPreset = qualityPreset
+            )
+        }
+    }
 
-                val metrics = computeButtonMetrics(tile.titlebarRect, density)
-                val rect = tile.titlebarRect
-                overlaySlot.renderState.value = TitlebarRenderState(
-                    visible = true,
-                    windowId = window.id,
-                    packageName = window.packageName,
-                    label = window.label,
-                    isFocused = window.id == focusedWindowId,
-                    isMaximized = window.isMaximized,
-                    isSwapPreviewTarget = window.id == swapPreviewTargetId,
-                    titlebarRect = rect,
-                    qualityPreset = qualityPreset,
-                    horizontalPadPx = metrics.padX,
-                    buttonWidthPx = metrics.buttonWidth,
-                    buttonGapPx = metrics.buttonGap
-                )
+    private fun applyChromeInternal(
+        wm: WindowManager,
+        slots: List<TileSlot>,
+        windowsById: Map<String, ManagedWindow>,
+        focusedWindowId: String?,
+        swapPreviewTargetId: String?,
+        qualityPreset: GlassQualityPreset
+    ) {
+        val density = context.resources.displayMetrics.density
+        val capped = slots.take(TilingLayoutEngine.MAX_VISIBLE_TILES)
+        val hitTargets = ArrayList<TitlebarHitTarget>(capped.size)
+        var anyNewlyShown = false
 
-                val params = overlaySlot.layoutParams
-                params.x = rect.left
-                params.y = rect.top
-                params.width = rect.width.coerceAtLeast(1)
-                params.height = rect.height.coerceAtLeast(1)
-                params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        for (poolIndex in this.slots.indices) {
+            val overlaySlot = this.slots[poolIndex]
+            val tile = capped.getOrNull(poolIndex)
+            val window = tile?.let { windowsById[it.windowId] }
 
-                if (overlaySlot.isAttached) {
-                    overlaySlot.composeView.visibility = View.VISIBLE
-                    overlaySlot.lifecycleOwner.onResume()
-                    runCatching { wm.updateViewLayout(overlaySlot.composeView, params) }
-                } else {
-                    overlaySlot.composeView.visibility = View.VISIBLE
-                    val added = runCatching {
-                        wm.addView(overlaySlot.composeView, params)
-                        true
-                    }.getOrDefault(false)
-                    overlaySlot.isAttached = added
-                }
-
-                hitTargets.add(buildHitTarget(window.id, rect, metrics))
+            if (tile == null || window == null || tile.titlebarRect.isEmpty()) {
+                hideSlot(wm, overlaySlot)
+                continue
             }
 
-            onHitTargetsUpdated(hitTargets)
+            val wasHidden = !overlaySlot.renderState.value.visible ||
+                overlaySlot.composeView.visibility != View.VISIBLE
+            val metrics = computeButtonMetrics(tile.titlebarRect, density)
+            val rect = tile.titlebarRect
+            overlaySlot.renderState.value = TitlebarRenderState(
+                visible = true,
+                windowId = window.id,
+                packageName = window.packageName,
+                label = window.label,
+                isFocused = window.id == focusedWindowId,
+                isMaximized = window.isMaximized,
+                isSwapPreviewTarget = window.id == swapPreviewTargetId,
+                titlebarRect = rect,
+                qualityPreset = qualityPreset,
+                horizontalPadPx = metrics.padX,
+                buttonWidthPx = metrics.buttonWidth,
+                buttonGapPx = metrics.buttonGap
+            )
+
+            val params = overlaySlot.layoutParams
+            params.x = rect.left
+            params.y = rect.top
+            params.width = rect.width.coerceAtLeast(1)
+            params.height = rect.height.coerceAtLeast(1)
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+
+            if (overlaySlot.isAttached) {
+                overlaySlot.composeView.visibility = View.VISIBLE
+                overlaySlot.lifecycleOwner.onResume()
+                runCatching { wm.updateViewLayout(overlaySlot.composeView, params) }
+            } else {
+                overlaySlot.composeView.visibility = View.VISIBLE
+                val added = runCatching {
+                    wm.addView(overlaySlot.composeView, params)
+                    true
+                }.getOrDefault(false)
+                overlaySlot.isAttached = added
+            }
+
+            if (wasHidden && overlaySlot.isAttached) {
+                anyNewlyShown = true
+            }
+            hitTargets.add(buildHitTarget(window.id, rect, metrics))
+        }
+
+        onHitTargetsUpdated(hitTargets)
+        if (anyNewlyShown) {
+            onOverlayShown()
         }
     }
 
@@ -255,6 +316,12 @@ class WindowChromeOverlayManager(
         }
         slots.clear()
         windowManager = null
+        suppressed = false
+        lastSlots = emptyList()
+        lastWindowsById = emptyMap()
+        lastFocusedWindowId = null
+        lastSwapPreviewTargetId = null
+        lastQualityPreset = GlassQualityPreset.BALANCED
         onHitTargetsUpdated(emptyList())
     }
 

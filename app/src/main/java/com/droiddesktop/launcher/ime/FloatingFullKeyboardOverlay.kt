@@ -88,7 +88,7 @@ import kotlin.math.roundToInt
 
 /**
  * Decoupled key/hardware dispatch callback implemented by the host shell so the IME overlay
- * has no direct dependency on Shizuku or system controller internals.
+ * has no direct dependency on the local shell daemon or system controller internals.
  */
 interface KeyboardKeyDispatcher {
     fun injectKeyEvent(keyCode: Int, action: Int, metaState: Int)
@@ -106,7 +106,8 @@ interface KeyboardKeyDispatcher {
 class FloatingFullKeyboardOverlay(
     private val context: Context,
     private val dispatcher: KeyboardKeyDispatcher,
-    private val onBoundsChanged: (PixelRect?) -> Unit
+    private val onBoundsChanged: (PixelRect?) -> Unit,
+    private val onVisibilityChanged: (Boolean) -> Unit = {}
 ) {
 
     private companion object {
@@ -153,8 +154,12 @@ class FloatingFullKeyboardOverlay(
             if (visible == this.visible) return@runOnMain
             if (visible) {
                 attachOverlay()
+                if (this.visible) {
+                    onVisibilityChanged(true)
+                }
             } else {
                 detachOverlay()
+                onVisibilityChanged(false)
             }
         }
     }

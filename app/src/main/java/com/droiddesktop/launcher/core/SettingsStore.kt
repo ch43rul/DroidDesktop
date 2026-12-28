@@ -35,7 +35,7 @@ data class DroidDesktopSettings(
     val glassQualityPreset: GlassQualityPreset = GlassQualityPreset.BALANCED,
     val layoutMode: TilingLayoutMode = TilingLayoutMode.ADAPTIVE_MASTER_STACK,
     val trackpadEnabled: Boolean = true,
-    val pointerSensitivity: Float = 1.35f,
+    val pointerSensitivity: Float = 1.45f,
     val pointerAcceleration: Float = 1.25f,
     val edgeScrollStripDp: Float = 32f,
     val wallpaperMode: WallpaperMode = WallpaperMode.LIQUID_MESH,

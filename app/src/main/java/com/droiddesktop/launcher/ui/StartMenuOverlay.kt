@@ -67,8 +67,8 @@ import com.droiddesktop.launcher.core.AppContainer
 import com.droiddesktop.launcher.core.AppInfo
 import com.droiddesktop.launcher.input.HoverContext
 import com.droiddesktop.launcher.input.OverlayHitTarget
+import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.shader.liquidGlass
-import com.droiddesktop.launcher.shizuku.ShizukuConnectionState
 import com.droiddesktop.launcher.tiling.PixelRect
 import com.droiddesktop.launcher.ui.theme.GlassPalette
 import kotlinx.coroutines.Dispatchers
@@ -79,7 +79,7 @@ import kotlin.math.roundToInt
 /**
  * Windows 11-inspired Liquid Glass Start Menu anchored bottom-left above the Start button.
  * Supports live search (via physical or 100% Floating Glass Keyboard), pinned apps strip,
- * A–Z app grid, Shizuku status badge, Setup Wizard shortcut, and Home Settings exit.
+ * A–Z app grid, Daemon/Freeform status badge, Setup Wizard shortcut, and Home Settings exit.
  */
 @Composable
 fun StartMenuOverlay(
@@ -89,7 +89,8 @@ fun StartMenuOverlay(
     val context = LocalContext.current
     val apps by container.installedAppsRepository.apps.collectAsState()
     val settings by container.settingsStore.settingsFlow.collectAsState()
-    val shizukuState by container.shizukuBridge.connectionState.collectAsState()
+    val daemonState by container.daemonBridge.connectionState.collectAsState()
+    val devStatus by container.daemonBridge.developerModeStatus.collectAsState()
     val displaySize by container.currentDisplaySize.collectAsState()
 
     var searchQuery by remember { mutableStateOf("") }
@@ -108,7 +109,17 @@ fun StartMenuOverlay(
         settings.pinnedPackages.mapNotNull { byPkg[it] }
     }
 
-    val isShizukuConnected = shizukuState == ShizukuConnectionState.CONNECTED
+    val isDaemonConnected = daemonState == DaemonConnectionState.CONNECTED
+    val statusColor = when {
+        isDaemonConnected -> GlassPalette.PrismEmerald
+        devStatus.isFreeformReady -> GlassPalette.PrismCyan
+        else -> GlassPalette.PrismAmber
+    }
+    val statusLabel = when {
+        isDaemonConnected -> "Daemon"
+        devStatus.isFreeformReady -> "Freeform Dev"
+        else -> "Pairing"
+    }
     val maxWidthDp = ((displaySize.first / context.resources.displayMetrics.density) * 0.86f)
         .coerceIn(300f, 440f).dp
     val maxHeightDp = ((displaySize.second / context.resources.displayMetrics.density) * 0.66f)
@@ -287,7 +298,7 @@ fun StartMenuOverlay(
             HorizontalDivider(thickness = 0.5.dp, color = GlassPalette.GlassBorderSubtle)
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Footer bar: Shizuku status pill + Setup Wizard + Keyboard + Home Settings
+            // Footer bar: Daemon status pill + Setup Wizard + Keyboard + Home Settings
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -297,18 +308,14 @@ fun StartMenuOverlay(
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            if (isShizukuConnected) GlassPalette.PrismEmerald.copy(alpha = 0.16f)
-                            else GlassPalette.PrismAmber.copy(alpha = 0.16f)
-                        )
+                        .background(statusColor.copy(alpha = 0.16f))
                         .border(
                             0.75.dp,
-                            if (isShizukuConnected) GlassPalette.PrismEmerald.copy(alpha = 0.55f)
-                            else GlassPalette.PrismAmber.copy(alpha = 0.55f),
+                            statusColor.copy(alpha = 0.55f),
                             RoundedCornerShape(10.dp)
                         )
                         .clickable {
-                            if (!isShizukuConnected) {
+                            if (!isDaemonConnected) {
                                 container.openSetupWizard()
                             } else {
                                 container.toggleControlPanel()
@@ -322,10 +329,10 @@ fun StartMenuOverlay(
                         modifier = Modifier
                             .size(7.dp)
                             .clip(CircleShape)
-                            .background(if (isShizukuConnected) GlassPalette.PrismEmerald else GlassPalette.PrismAmber)
+                            .background(statusColor)
                     )
                     Text(
-                        text = if (isShizukuConnected) "Shizuku" else "Fallback",
+                        text = statusLabel,
                         color = GlassPalette.TextPrimary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold

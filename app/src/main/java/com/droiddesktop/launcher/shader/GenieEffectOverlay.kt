@@ -53,7 +53,8 @@ import kotlin.math.sin
  */
 class GenieEffectOverlay(
     private val context: Context,
-    private val shaderEngine: LiquidGlassShaderEngine
+    private val shaderEngine: LiquidGlassShaderEngine,
+    private val onShown: (() -> Unit)? = null
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val nonceGen = AtomicLong(1L)
@@ -64,7 +65,7 @@ class GenieEffectOverlay(
     private var lifecycleOwner: OverlayLifecycleOwner? = null
     private var isAttached = false
 
-    fun attach(windowManager: WindowManager, useAccessibilityOverlay: Boolean) {
+    fun attach(windowManager: WindowManager) {
         runOnMain {
             if (isAttached) {
                 detachInternal()
@@ -82,15 +83,10 @@ class GenieEffectOverlay(
                     )
                 }
             }
-            val overlayType = if (useAccessibilityOverlay) {
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-            } else {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            }
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
-                overlayType,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -107,17 +103,7 @@ class GenieEffectOverlay(
             val added = runCatching {
                 windowManager.addView(view, params)
                 true
-            }.getOrElse {
-                if (useAccessibilityOverlay) {
-                    params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                    runCatching {
-                        windowManager.addView(view, params)
-                        true
-                    }.getOrDefault(false)
-                } else {
-                    false
-                }
-            }
+            }.getOrDefault(false)
 
             if (added) {
                 lifecycleOwner = owner
@@ -177,7 +163,8 @@ class GenieEffectOverlay(
         onFinished: () -> Unit
     ) {
         runOnMain {
-            if (!isAttached || composeView == null || rect.isEmpty()) {
+            val view = composeView
+            if (!isAttached || view == null || rect.isEmpty()) {
                 onFinished()
                 return@runOnMain
             }
@@ -197,7 +184,11 @@ class GenieEffectOverlay(
                     onFinished = onFinished
                 )
             )
-            composeView?.visibility = View.VISIBLE
+            val wasHidden = view.visibility != View.VISIBLE
+            view.visibility = View.VISIBLE
+            if (wasHidden) {
+                onShown?.invoke()
+            }
         }
     }
 

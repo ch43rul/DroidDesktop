@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.ViewColumn
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
@@ -78,11 +79,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droiddesktop.launcher.core.AppContainer
 import com.droiddesktop.launcher.core.AppInfo
+import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.input.HoverContext
 import com.droiddesktop.launcher.input.OverlayHitTarget
 import com.droiddesktop.launcher.shader.applyCrossWindowBlur
 import com.droiddesktop.launcher.shader.liquidGlass
-import com.droiddesktop.launcher.shizuku.ShizukuConnectionState
 import com.droiddesktop.launcher.tiling.ManagedWindow
 import com.droiddesktop.launcher.tiling.PixelRect
 import com.droiddesktop.launcher.tiling.TilingLayoutMode
@@ -115,7 +116,6 @@ class FloatingTaskbarOverlay(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var windowManager: WindowManager? = null
-    private var useAccessibilityOverlay = false
 
     private var taskbarView: ComposeView? = null
     private var taskbarOwner: OverlayLifecycleOwner? = null
@@ -125,6 +125,10 @@ class FloatingTaskbarOverlay(
     private var popupOwner: OverlayLifecycleOwner? = null
     private var popupParams: WindowManager.LayoutParams? = null
     private var popupObserverJob: Job? = null
+
+    private var isHiddenForWizard = false
+    private var lastPopupVisible = false
+    private var lastPopupFocusable = false
 
     private var lastDisplayWidth = 1080
     private var lastDisplayHeight = 2400
@@ -138,29 +142,21 @@ class FloatingTaskbarOverlay(
     val taskbarReservedBottomPx: Int
         get() = Companion.taskbarReservedBottomPx(context.resources.displayMetrics.density)
 
-    fun attach(windowManager: WindowManager, useAccessibilityOverlay: Boolean) {
+    fun attach(windowManager: WindowManager) {
         runOnMain {
-            if (this.windowManager === windowManager &&
-                this.useAccessibilityOverlay == useAccessibilityOverlay &&
-                taskbarView != null
-            ) {
+            if (this.windowManager === windowManager && taskbarView != null) {
                 return@runOnMain
             }
             detachInternal()
             this.windowManager = windowManager
-            this.useAccessibilityOverlay = useAccessibilityOverlay
 
             val (initW, initH) = container.currentDisplaySize.value
-            lastDisplayWidth = initW
-            lastDisplayHeight = initH
+            lastDisplayWidth = initW.coerceAtLeast(320)
+            lastDisplayHeight = initH.coerceAtLeast(320)
 
-            val overlayType = if (useAccessibilityOverlay) {
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-            } else {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            }
+            val overlayType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
-            // 1) Popup host window (added BEFORE taskbar so taskbar pill stays reachable/above or updated dynamically)
+            // 1) Popup host window (added BEFORE taskbar so taskbar pill stays reachable above scrim)
             val pOwner = OverlayLifecycleOwner()
             val pView = ComposeView(context).apply {
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
@@ -176,17 +172,7 @@ class FloatingTaskbarOverlay(
             val popupAdded = runCatching {
                 windowManager.addView(pView, pParams)
                 true
-            }.getOrElse {
-                if (useAccessibilityOverlay) {
-                    pParams.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                    runCatching {
-                        windowManager.addView(pView, pParams)
-                        true
-                    }.getOrDefault(false)
-                } else {
-                    false
-                }
-            }
+            }.getOrDefault(false)
             if (popupAdded) {
                 popupOwner = pOwner
                 popupView = pView
@@ -199,6 +185,7 @@ class FloatingTaskbarOverlay(
             val owner = OverlayLifecycleOwner()
             val view = ComposeView(context).apply {
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+                visibility = if (isHiddenForWizard) View.GONE else View.VISIBLE
                 setContent {
                     DroidDesktopTheme {
                         TaskbarPillContent(container = container)
@@ -211,26 +198,23 @@ class FloatingTaskbarOverlay(
                 displayWidth = lastDisplayWidth,
                 displayHeight = lastDisplayHeight
             )
+            if (isHiddenForWizard) {
+                params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            }
             val taskbarAdded = runCatching {
                 windowManager.addView(view, params)
                 true
-            }.getOrElse {
-                if (useAccessibilityOverlay) {
-                    params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                    runCatching {
-                        windowManager.addView(view, params)
-                        true
-                    }.getOrDefault(false)
-                } else {
-                    false
-                }
-            }
+            }.getOrDefault(false)
             if (taskbarAdded) {
                 taskbarOwner = owner
                 taskbarView = view
                 taskbarParams = params
+                if (isHiddenForWizard) {
+                    owner.onPause()
+                }
                 _isAttachedFlow.value = true
                 observePopupVisibility()
+                container.bringCursorToFront()
             } else {
                 owner.destroy()
                 if (popupAdded) {
@@ -245,22 +229,69 @@ class FloatingTaskbarOverlay(
         }
     }
 
+    fun setHidden(hidden: Boolean) {
+        runOnMain {
+            if (isHiddenForWizard == hidden) return@runOnMain
+            isHiddenForWizard = hidden
+            val wm = windowManager ?: return@runOnMain
+            val tView = taskbarView
+            val tParams = taskbarParams
+            val tOwner = taskbarOwner
+
+            if (hidden) {
+                if (tView != null && tParams != null) {
+                    tParams.flags = tParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    tView.visibility = View.GONE
+                    tOwner?.onPause()
+                    runCatching { wm.updateViewLayout(tView, tParams) }
+                }
+                updatePopupWindowState(visible = false, focusableForSearch = false)
+                container.hitTestRegistry.unregisterByPrefix("taskbar:")
+                container.hitTestRegistry.unregisterByPrefix("popup:")
+            } else {
+                if (tView != null && tParams != null) {
+                    val density = context.resources.displayMetrics.density
+                    tParams.flags = tParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                    tParams.width = (lastDisplayWidth * TASKBAR_WIDTH_FRACTION).roundToInt().coerceAtLeast(240)
+                    tParams.height = (TASKBAR_HEIGHT_DP * density).roundToInt()
+                    tParams.x = 0
+                    tParams.y = (TASKBAR_BOTTOM_MARGIN_DP * density).roundToInt()
+                    tView.visibility = View.VISIBLE
+                    tOwner?.onResume()
+                    runCatching { wm.updateViewLayout(tView, tParams) }
+                }
+                updatePopupWindowState(lastPopupVisible, lastPopupFocusable)
+                container.bringCursorToFront()
+            }
+        }
+    }
+
     fun updateDisplaySize(widthPx: Int, heightPx: Int) {
         runOnMain {
             lastDisplayWidth = widthPx.coerceAtLeast(320)
             lastDisplayHeight = heightPx.coerceAtLeast(320)
             val wm = windowManager ?: return@runOnMain
-            val view = taskbarView ?: return@runOnMain
-            val params = taskbarParams ?: return@runOnMain
             val density = context.resources.displayMetrics.density
-            val pillWidth = (lastDisplayWidth * TASKBAR_WIDTH_FRACTION).roundToInt().coerceAtLeast(240)
-            val pillHeight = (TASKBAR_HEIGHT_DP * density).roundToInt()
-            val bottomMargin = (TASKBAR_BOTTOM_MARGIN_DP * density).roundToInt()
-            params.width = pillWidth
-            params.height = pillHeight
-            params.x = 0
-            params.y = bottomMargin
-            runCatching { wm.updateViewLayout(view, params) }
+
+            val tView = taskbarView
+            val tParams = taskbarParams
+            if (tView != null && tParams != null) {
+                tParams.width = (lastDisplayWidth * TASKBAR_WIDTH_FRACTION).roundToInt().coerceAtLeast(240)
+                tParams.height = (TASKBAR_HEIGHT_DP * density).roundToInt()
+                tParams.x = 0
+                tParams.y = (TASKBAR_BOTTOM_MARGIN_DP * density).roundToInt()
+                runCatching { wm.updateViewLayout(tView, tParams) }
+            }
+
+            val pView = popupView
+            val pParams = popupParams
+            if (pView != null && pParams != null) {
+                pParams.width = lastDisplayWidth
+                pParams.height = lastDisplayHeight
+                pParams.x = 0
+                pParams.y = 0
+                runCatching { wm.updateViewLayout(pView, pParams) }
+            }
         }
     }
 
@@ -305,7 +336,13 @@ class FloatingTaskbarOverlay(
             ) { startOpen, controlOpen, ctx ->
                 Triple(startOpen || controlOpen || ctx != null, startOpen, ctx != null)
             }.collect { (anyVisible, needsFocus, _) ->
-                updatePopupWindowState(anyVisible, needsFocus)
+                lastPopupVisible = anyVisible
+                lastPopupFocusable = needsFocus
+                if (isHiddenForWizard) {
+                    updatePopupWindowState(visible = false, focusableForSearch = false)
+                } else {
+                    updatePopupWindowState(anyVisible, needsFocus)
+                }
             }
         }
     }
@@ -316,6 +353,7 @@ class FloatingTaskbarOverlay(
         val pParams = popupParams ?: return
         val pOwner = popupOwner ?: return
 
+        val wasVisible = pView.visibility == View.VISIBLE
         if (visible) {
             pParams.flags = pParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
             pParams.flags = if (focusableForSearch) {
@@ -333,6 +371,9 @@ class FloatingTaskbarOverlay(
             container.hitTestRegistry.unregisterByPrefix("popup:")
         }
         runCatching { wm.updateViewLayout(pView, pParams) }
+        if (visible && !wasVisible) {
+            container.bringCursorToFront()
+        }
     }
 
     private fun createTaskbarLayoutParams(
@@ -504,7 +545,9 @@ fun TaskbarPillContent(
     val allWindows by container.tilingCoordinator.allWindows.collectAsState()
     val focusedWindowId by container.tilingCoordinator.focusedWindowId.collectAsState()
     val layoutMode by container.tilingCoordinator.layoutMode.collectAsState()
-    val shizukuState by container.shizukuBridge.connectionState.collectAsState()
+    val daemonState by container.daemonBridge.connectionState.collectAsState()
+    val devStatus by container.daemonBridge.developerModeStatus.collectAsState()
+    val otgConnected by container.otgDeviceMonitor.isHardwareMouseConnected.collectAsState()
     val availRamMb by container.memoryGuard.availableRamMb.collectAsState()
     val underPressure by container.memoryGuard.isUnderMemoryPressure.collectAsState()
     val startOpen by container.isStartMenuOpen.collectAsState()
@@ -549,7 +592,11 @@ fun TaskbarPillContent(
         }
     }
 
-    val isShizukuConnected = shizukuState == ShizukuConnectionState.CONNECTED
+    val daemonStatusColor = when {
+        daemonState == DaemonConnectionState.CONNECTED -> GlassPalette.PrismEmerald
+        devStatus.isFreeformReady -> GlassPalette.PrismCyan
+        else -> GlassPalette.PrismAmber
+    }
 
     DisposableEffect(container) {
         onDispose {
@@ -638,7 +685,7 @@ fun TaskbarPillContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 6.dp)
             ) {
-                // Status tray pill (Shizuku dot, Trackpad/Touch, Wi-Fi, Battery, RAM)
+                // Status tray pill (Daemon dot, OTG indicator, Trackpad/Touch, Wi-Fi, Battery, RAM)
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(14.dp))
@@ -670,15 +717,24 @@ fun TaskbarPillContent(
                         modifier = Modifier
                             .size(7.dp)
                             .clip(CircleShape)
-                            .background(
-                                if (isShizukuConnected) GlassPalette.PrismEmerald
-                                else GlassPalette.PrismAmber
-                            )
+                            .background(daemonStatusColor)
                     )
+                    if (otgConnected) {
+                        Icon(
+                            imageVector = Icons.Rounded.Usb,
+                            contentDescription = "Mouse OTG aktif",
+                            tint = GlassPalette.PrismEmerald,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
                     Icon(
-                        imageVector = if (settings.trackpadEnabled) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                        imageVector = if (otgConnected || settings.trackpadEnabled) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
                         contentDescription = "Mode input",
-                        tint = if (settings.trackpadEnabled) GlassPalette.PrismCyan else GlassPalette.TextSecondary,
+                        tint = when {
+                            otgConnected -> GlassPalette.PrismEmerald
+                            settings.trackpadEnabled -> GlassPalette.PrismCyan
+                            else -> GlassPalette.TextSecondary
+                        },
                         modifier = Modifier.size(14.dp)
                     )
                     if (!isCompact) {

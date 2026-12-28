@@ -1,4 +1,4 @@
-package com.droiddesktop.launcher.shizuku
+package com.droiddesktop.launcher.daemon
 
 import android.app.ActivityOptions
 import android.content.ComponentName
@@ -14,21 +14,54 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.PointerIcon
+import com.droiddesktop.launcher.tiling.PixelRect
 import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.system.exitProcess
 
 /**
- * Privileged Shizuku UserService running in UID 2000 (shell) process.
+ * Privileged standalone daemon executed via:
+ * `app_process /system/bin com.droiddesktop.launcher.daemon.DroidDesktopDaemonMain --port <port> --token <token>`
  *
- * Uses safe lazy reflection on `IActivityTaskManager` and `InputManager`/`InputManagerGlobal`
- * to support Android 13 through Android 17 without crashing on removed hidden APIs
- * (such as `TaskInfo.bounds` or `setTaskWindowingMode(int, int, boolean)`).
+ * Binds exclusively to loopback (`127.0.0.1`) with constant-time 256-bit token authentication,
+ * allowing DroidDesktop to stay fully functional on mobile data or after disconnecting Wireless
+ * Debugging until reboot.
  */
-class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
+object DroidDesktopDaemonMain {
+
+    private const val TAG = "DroidDesktopDaemon"
+    private const val LOOPBACK_HOST = "127.0.0.1"
+    private const val SERVER_BACKLOG = 8
+    private const val AUTH_TIMEOUT_MS = 5000
+    private const val MAX_TASKS = 32
+    private const val INVALID_DISPLAY = -1
+    private const val WINDOWING_MODE_FREEFORM = DaemonTaskInfo.WINDOWING_MODE_FREEFORM
+    private const val ACTIVITY_TYPE_HOME = 2
+    private const val ACTIVITY_TYPE_RECENTS = 3
+    private const val RESIZE_MODE_FORCED = 2
+    private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
+    private const val CLICK_HOLD_MS = 10L
+    private const val DOUBLE_CLICK_GAP_MS = 35L
+    private const val LAUNCH_RESIZE_ATTEMPTS = 5
+    private const val LAUNCH_RESIZE_POLL_MS = 40L
 
     private val reflectionLock = Any()
+    private val inputLock = Any()
+    private val running = AtomicBoolean(true)
+
+    @Volatile
+    private var serverSocketRef: ServerSocket? = null
 
     @Volatile
     private var atmInstance: Any? = null
@@ -64,7 +97,369 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
     @Volatile
     private var setActionButtonMethod: Method? = null
 
-    override fun enableFreeformSettings() {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val config = parseArgs(args)
+        if (config == null) {
+            System.err.println("Usage: DroidDesktopDaemonMain --port <1..65535> --token <token>")
+            exitProcess(2)
+        }
+
+        val (port, token) = config
+        val expectedTokenBytes = token.toByteArray(StandardCharsets.UTF_8)
+        val clientPool = Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "DroidDesktop-DaemonClient").apply { isDaemon = true }
+        }
+
+        val serverSocket = try {
+            ServerSocket(port, SERVER_BACKLOG, InetAddress.getByName(LOOPBACK_HOST)).apply {
+                reuseAddress = true
+            }
+        } catch (err: Throwable) {
+            System.err.println("Failed to bind $LOOPBACK_HOST:$port: ${err.message}")
+            exitProcess(3)
+        }
+        serverSocketRef = serverSocket
+
+        try {
+            while (running.get() && !serverSocket.isClosed) {
+                val client = try {
+                    serverSocket.accept()
+                } catch (_: Throwable) {
+                    if (!running.get() || serverSocket.isClosed) break
+                    continue
+                }
+                clientPool.execute {
+                    handleClient(client, expectedTokenBytes)
+                }
+            }
+        } finally {
+            runCatching { serverSocket.close() }
+            clientPool.shutdownNow()
+        }
+    }
+
+    private fun parseArgs(args: Array<String>): Pair<Int, String>? {
+        var port: Int? = null
+        var token: String? = null
+        var idx = 0
+        while (idx < args.size) {
+            when (args[idx]) {
+                "--port" -> {
+                    if (idx + 1 < args.size) {
+                        port = args[idx + 1].toIntOrNull()
+                        idx += 2
+                    } else {
+                        return null
+                    }
+                }
+                "--token" -> {
+                    if (idx + 1 < args.size) {
+                        token = args[idx + 1]
+                        idx += 2
+                    } else {
+                        return null
+                    }
+                }
+                else -> idx++
+            }
+        }
+        val validPort = port ?: return null
+        val validToken = token?.takeIf { it.isNotBlank() } ?: return null
+        if (validPort !in 1..65535) return null
+        return validPort to validToken
+    }
+
+    private fun handleClient(socket: Socket, expectedTokenBytes: ByteArray) {
+        try {
+            socket.tcpNoDelay = true
+            socket.soTimeout = AUTH_TIMEOUT_MS
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8))
+            val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8))
+
+            val authLine = reader.readLine()
+            val prefix = "${DaemonProtocol.CMD_AUTH} "
+            if (authLine == null || !authLine.startsWith(prefix)) {
+                writeLine(writer, "${DaemonProtocol.RESP_ERR} UNAUTHORIZED")
+                return
+            }
+
+            val providedBytes = authLine.substring(prefix.length).toByteArray(StandardCharsets.UTF_8)
+            if (!MessageDigest.isEqual(expectedTokenBytes, providedBytes)) {
+                writeLine(writer, "${DaemonProtocol.RESP_ERR} UNAUTHORIZED")
+                return
+            }
+
+            socket.soTimeout = 0
+            writeLine(writer, DaemonProtocol.RESP_OK)
+
+            while (running.get() && !socket.isClosed) {
+                val line = reader.readLine() ?: break
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) continue
+                val (response, shouldShutdown) = dispatchCommand(trimmed)
+                writeLine(writer, response)
+                if (shouldShutdown) {
+                    running.set(false)
+                    runCatching { socket.close() }
+                    runCatching { serverSocketRef?.close() }
+                    exitProcess(0)
+                }
+            }
+        } catch (_: Throwable) {
+            // Client disconnected or timed out.
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun writeLine(writer: BufferedWriter, line: String) {
+        writer.write(line)
+        writer.write('\n'.code)
+        writer.flush()
+    }
+
+    private fun dispatchCommand(line: String): Pair<String, Boolean> {
+        val parts = line.split(Regex("\\s+"))
+        val cmd = parts[0]
+        return when (cmd) {
+            DaemonProtocol.CMD_PING -> DaemonProtocol.RESP_PONG to false
+
+            DaemonProtocol.CMD_ENABLE_FREEFORM -> {
+                enableFreeformSettings()
+                DaemonProtocol.RESP_OK to false
+            }
+
+            DaemonProtocol.CMD_GET_VISIBLE_TASKS -> {
+                val encoded = DaemonProtocol.encodeTaskList(getVisibleTasks())
+                "${DaemonProtocol.RESP_OK} $encoded" to false
+            }
+
+            DaemonProtocol.CMD_LAUNCH_FREEFORM -> {
+                if (parts.size < 7) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val l = parts[3].toIntOrNull()
+                    val t = parts[4].toIntOrNull()
+                    val r = parts[5].toIntOrNull()
+                    val b = parts[6].toIntOrNull()
+                    if (l == null || t == null || r == null || b == null) {
+                        "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else {
+                        launchComponentInFreeform(parts[1], parts[2], l, t, r, b)
+                        DaemonProtocol.RESP_OK to false
+                    }
+                }
+            }
+
+            DaemonProtocol.CMD_RESIZE_TASK -> {
+                if (parts.size < 6) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val taskId = parts[1].toIntOrNull()
+                    val l = parts[2].toIntOrNull()
+                    val t = parts[3].toIntOrNull()
+                    val r = parts[4].toIntOrNull()
+                    val b = parts[5].toIntOrNull()
+                    if (taskId == null || l == null || t == null || r == null || b == null) {
+                        "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else {
+                        resizeTask(taskId, l, t, r, b)
+                        DaemonProtocol.RESP_OK to false
+                    }
+                }
+            }
+
+            DaemonProtocol.CMD_SET_WINDOWING_MODE -> {
+                if (parts.size < 3) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val taskId = parts[1].toIntOrNull()
+                    val mode = parts[2].toIntOrNull()
+                    if (taskId == null || mode == null) {
+                        "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else {
+                        setTaskWindowingMode(taskId, mode)
+                        DaemonProtocol.RESP_OK to false
+                    }
+                }
+            }
+
+            DaemonProtocol.CMD_FOCUS_TASK -> {
+                val taskId = parts.getOrNull(1)?.toIntOrNull()
+                if (taskId == null) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    focusTask(taskId)
+                    DaemonProtocol.RESP_OK to false
+                }
+            }
+
+            DaemonProtocol.CMD_MINIMIZE_TASK -> {
+                val taskId = parts.getOrNull(1)?.toIntOrNull()
+                if (taskId == null) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    minimizeTask(taskId)
+                    DaemonProtocol.RESP_OK to false
+                }
+            }
+
+            DaemonProtocol.CMD_CLOSE_TASK -> {
+                val taskId = parts.getOrNull(1)?.toIntOrNull()
+                if (taskId == null) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    closeTask(taskId)
+                    DaemonProtocol.RESP_OK to false
+                }
+            }
+
+            DaemonProtocol.CMD_SET_SYSTEM_CURSOR -> {
+                val flag = parts.getOrNull(1)
+                if (flag != "0" && flag != "1") {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    setSystemCursorVisibility(flag == "1")
+                    DaemonProtocol.RESP_OK to false
+                }
+            }
+
+            DaemonProtocol.CMD_INJECT_HOVER -> {
+                if (parts.size < 4) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val x = parts[1].toFloatOrNull()
+                    val y = parts[2].toFloatOrNull()
+                    val displayId = parts[3].toIntOrNull()
+                    if (x == null || y == null || displayId == null) {
+                        "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else {
+                        injectMouseHover(x, y, displayId)
+                        DaemonProtocol.RESP_OK to false
+                    }
+                }
+            }
+
+            DaemonProtocol.CMD_INJECT_CLICK -> {
+                if (parts.size < 4) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val x = parts[1].toFloatOrNull()
+                    val y = parts[2].toFloatOrNull()
+                    val displayId = parts[3].toIntOrNull()
+                    if (x == null || y == null || displayId == null) {
+                        "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else {
+                        injectPrimaryClick(x, y, displayId)
+                        DaemonProtocol.RESP_OK to false
+                    }
+                }
+            }
+
+            DaemonProtocol.CMD_INJECT_DOUBLE_CLICK -> {
+                if (parts.size < 4) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val x = parts[1].toFloatOrNull()
+                    val y = parts[2].toFloatOrNull()
+                    val displayId = parts[3].toIntOrNull()
+                    if (x == null || y == null || displayId == null) {
+                        "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else {
+                        injectDoubleClick(x, y, displayId)
+                        DaemonProtocol.RESP_OK to false
+                    }
+                }
+            }
+
+            DaemonProtocol.CMD_INJECT_RIGHT_CLICK -> {
+                if (parts.size < 4) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val x = parts[1].toFloatOrNull()
+                    val y = parts[2].toFloatOrNull()
+                    val displayId = parts[3].toIntOrNull()
+                    if (x == null || y == null || displayId == null) {
+                        "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else {
+                        injectSecondaryClick(x, y, displayId)
+                        DaemonProtocol.RESP_OK to false
+                    }
+                }
+            }
+
+            DaemonProtocol.CMD_INJECT_DRAG -> {
+                if (parts.size < 6) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val action = parts[1].toIntOrNull()
+                    val x = parts[2].toFloatOrNull()
+                    val y = parts[3].toFloatOrNull()
+                    val downTime = parts[4].toLongOrNull()
+                    val displayId = parts[5].toIntOrNull()
+                    if (action == null || x == null || y == null || downTime == null || displayId == null) {
+                        "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else {
+                        injectDragEvent(action, x, y, downTime, displayId)
+                        DaemonProtocol.RESP_OK to false
+                    }
+                }
+            }
+
+            DaemonProtocol.CMD_INJECT_SCROLL -> {
+                if (parts.size < 6) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val x = parts[1].toFloatOrNull()
+                    val y = parts[2].toFloatOrNull()
+                    val vDelta = parts[3].toFloatOrNull()
+                    val hDelta = parts[4].toFloatOrNull()
+                    val displayId = parts[5].toIntOrNull()
+                    if (x == null || y == null || vDelta == null || hDelta == null || displayId == null) {
+                        "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else {
+                        injectScroll(x, y, vDelta, hDelta, displayId)
+                        DaemonProtocol.RESP_OK to false
+                    }
+                }
+            }
+
+            DaemonProtocol.CMD_INJECT_KEY -> {
+                if (parts.size < 5) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val keyCode = parts[1].toIntOrNull()
+                    val action = parts[2].toIntOrNull()
+                    val metaState = parts[3].toIntOrNull()
+                    val displayId = parts[4].toIntOrNull()
+                    if (keyCode == null || action == null || metaState == null || displayId == null) {
+                        "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else {
+                        injectKeyEvent(keyCode, action, metaState, displayId)
+                        DaemonProtocol.RESP_OK to false
+                    }
+                }
+            }
+
+            DaemonProtocol.CMD_GET_IME -> {
+                val imeId = getCurrentImeId().orEmpty()
+                "${DaemonProtocol.RESP_OK} $imeId" to false
+            }
+
+            DaemonProtocol.CMD_SET_IME -> {
+                val imeId = line.substringAfter(' ', "").trim()
+                setActiveIme(imeId)
+                DaemonProtocol.RESP_OK to false
+            }
+
+            DaemonProtocol.CMD_SHUTDOWN -> DaemonProtocol.RESP_OK to true
+
+            else -> "${DaemonProtocol.RESP_ERR} UNKNOWN_COMMAND" to false
+        }
+    }
+
+    private fun enableFreeformSettings() {
         val keys = listOf(
             "enable_freeform_support",
             "force_resizable_activities",
@@ -75,48 +470,40 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
         }
     }
 
-    override fun getVisibleTasksRaw(): IntArray {
+    private fun getVisibleTasks(): List<DaemonTaskInfo> {
         val tasks = queryRawTasks(MAX_TASKS)
-        if (tasks.isEmpty()) return IntArray(0)
-
-        val result = ArrayList<Int>(tasks.size * TASK_RECORD_STRIDE)
+        if (tasks.isEmpty()) return emptyList()
+        val result = ArrayList<DaemonTaskInfo>(tasks.size)
         for (task in tasks) {
             if (!task.isVisible || task.isHomeOrRecents) continue
-            result.add(task.taskId)
-            result.add(task.bounds.left)
-            result.add(task.bounds.top)
-            result.add(task.bounds.right)
-            result.add(task.bounds.bottom)
-            result.add(task.windowingMode)
+            val pkg = task.packageName?.takeIf { it.isNotBlank() } ?: continue
+            result.add(
+                DaemonTaskInfo(
+                    taskId = task.taskId,
+                    packageName = pkg,
+                    bounds = PixelRect(
+                        task.bounds.left,
+                        task.bounds.top,
+                        task.bounds.right,
+                        task.bounds.bottom
+                    ),
+                    windowingMode = task.windowingMode
+                )
+            )
         }
-        return result.toIntArray()
+        return result
     }
 
-    override fun getVisibleTaskPackages(): Array<String> {
-        val tasks = queryRawTasks(MAX_TASKS)
-        if (tasks.isEmpty()) return emptyArray()
-
-        val packages = LinkedHashSet<String>()
-        for (task in tasks) {
-            if (!task.isVisible || task.isHomeOrRecents) continue
-            val pkg = task.packageName
-            if (!pkg.isNullOrBlank()) {
-                packages.add(pkg)
-            }
-        }
-        return packages.toTypedArray()
-    }
-
-    override fun launchComponentInFreeform(
-        packageName: String?,
-        className: String?,
+    private fun launchComponentInFreeform(
+        packageName: String,
+        className: String,
         left: Int,
         top: Int,
         right: Int,
         bottom: Int
     ) {
-        val pkg = packageName?.trim().orEmpty()
-        val cls = className?.trim().orEmpty()
+        val pkg = packageName.trim()
+        val cls = className.trim()
         if (pkg.isEmpty() || cls.isEmpty()) return
 
         val component = if (cls.contains('/')) cls else "$pkg/$cls"
@@ -151,11 +538,11 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
         }
     }
 
-    override fun resizeTask(taskId: Int, left: Int, top: Int, right: Int, bottom: Int) {
+    private fun resizeTask(taskId: Int, left: Int, top: Int, right: Int, bottom: Int) {
         if (taskId < 0 || right <= left || bottom <= top) return
-        val atm = ensureActivityTaskManager() ?: return
+        val atm = ensureActivityTaskManager()
         val method = resizeTaskMethod
-        if (method != null) {
+        if (atm != null && method != null) {
             val rect = Rect(left, top, right, bottom)
             val resized = runCatching {
                 method.invoke(atm, taskId, rect, RESIZE_MODE_FORCED)
@@ -178,7 +565,7 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
         )
     }
 
-    override fun setTaskWindowingMode(taskId: Int, windowingMode: Int) {
+    private fun setTaskWindowingMode(taskId: Int, windowingMode: Int) {
         if (taskId < 0) return
         val atm = ensureActivityTaskManager() ?: return
 
@@ -206,7 +593,7 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
         }
     }
 
-    override fun focusTask(taskId: Int) {
+    private fun focusTask(taskId: Int) {
         if (taskId < 0) return
         val atm = ensureActivityTaskManager() ?: return
 
@@ -230,7 +617,7 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
         }
     }
 
-    override fun minimizeTask(taskId: Int) {
+    private fun minimizeTask(taskId: Int) {
         if (taskId < 0) return
         val atm = ensureActivityTaskManager()
 
@@ -273,7 +660,7 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
         )
     }
 
-    override fun closeTask(taskId: Int) {
+    private fun closeTask(taskId: Int) {
         if (taskId < 0) return
         val atm = ensureActivityTaskManager() ?: return
         val method = removeTaskMethod ?: return
@@ -284,7 +671,7 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
         }
     }
 
-    override fun setSystemCursorVisibility(visible: Boolean) {
+    private fun setSystemCursorVisibility(visible: Boolean) {
         val im = ensureInputManager() ?: return
         val method = setPointerIconTypeMethod ?: return
         val iconType = if (visible) PointerIcon.TYPE_ARROW else PointerIcon.TYPE_NULL
@@ -295,23 +682,39 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
         }
     }
 
-    override fun injectMouseHover(x: Float, y: Float, displayId: Int) {
-        val now = SystemClock.uptimeMillis()
-        dispatchMotionEvent(
-            downTime = now,
-            eventTime = now,
-            action = MotionEvent.ACTION_HOVER_MOVE,
-            x = x,
-            y = y,
-            buttonState = 0,
-            pressure = 0f,
-            source = InputDevice.SOURCE_MOUSE,
-            toolType = MotionEvent.TOOL_TYPE_MOUSE,
-            displayId = displayId
-        )
+    private fun injectMouseHover(x: Float, y: Float, displayId: Int) {
+        synchronized(inputLock) {
+            val now = SystemClock.uptimeMillis()
+            dispatchMotionEvent(
+                downTime = now,
+                eventTime = now,
+                action = MotionEvent.ACTION_HOVER_MOVE,
+                x = x,
+                y = y,
+                buttonState = 0,
+                pressure = 0f,
+                source = InputDevice.SOURCE_MOUSE,
+                toolType = MotionEvent.TOOL_TYPE_MOUSE,
+                displayId = displayId
+            )
+        }
     }
 
-    override fun injectPrimaryClick(x: Float, y: Float, displayId: Int) {
+    private fun injectPrimaryClick(x: Float, y: Float, displayId: Int) {
+        synchronized(inputLock) {
+            dispatchPrimaryClickLocked(x, y, displayId)
+        }
+    }
+
+    private fun injectDoubleClick(x: Float, y: Float, displayId: Int) {
+        synchronized(inputLock) {
+            dispatchPrimaryClickLocked(x, y, displayId)
+            SystemClock.sleep(DOUBLE_CLICK_GAP_MS)
+            dispatchPrimaryClickLocked(x, y, displayId)
+        }
+    }
+
+    private fun dispatchPrimaryClickLocked(x: Float, y: Float, displayId: Int) {
         val downTime = SystemClock.uptimeMillis()
         dispatchMotionEvent(
             downTime = downTime,
@@ -341,41 +744,108 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
         )
     }
 
-    override fun injectSecondaryClick(x: Float, y: Float, displayId: Int) {
-        val downTime = SystemClock.uptimeMillis()
-        dispatchMotionEvent(
-            downTime = downTime,
-            eventTime = downTime,
-            action = MotionEvent.ACTION_DOWN,
-            x = x,
-            y = y,
-            buttonState = MotionEvent.BUTTON_SECONDARY,
-            pressure = 1f,
-            source = InputDevice.SOURCE_MOUSE,
-            toolType = MotionEvent.TOOL_TYPE_MOUSE,
-            displayId = displayId
-        )
-        if (setActionButtonMethod != null) {
+    private fun injectSecondaryClick(x: Float, y: Float, displayId: Int) {
+        synchronized(inputLock) {
+            val downTime = SystemClock.uptimeMillis()
             dispatchMotionEvent(
                 downTime = downTime,
-                eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime),
-                action = MotionEvent.ACTION_BUTTON_PRESS,
+                eventTime = downTime,
+                action = MotionEvent.ACTION_DOWN,
                 x = x,
                 y = y,
                 buttonState = MotionEvent.BUTTON_SECONDARY,
                 pressure = 1f,
                 source = InputDevice.SOURCE_MOUSE,
                 toolType = MotionEvent.TOOL_TYPE_MOUSE,
-                displayId = displayId,
-                actionButton = MotionEvent.BUTTON_SECONDARY
+                displayId = displayId
             )
-        }
-        SystemClock.sleep(CLICK_HOLD_MS)
-        if (setActionButtonMethod != null) {
+            if (setActionButtonMethod != null) {
+                dispatchMotionEvent(
+                    downTime = downTime,
+                    eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime),
+                    action = MotionEvent.ACTION_BUTTON_PRESS,
+                    x = x,
+                    y = y,
+                    buttonState = MotionEvent.BUTTON_SECONDARY,
+                    pressure = 1f,
+                    source = InputDevice.SOURCE_MOUSE,
+                    toolType = MotionEvent.TOOL_TYPE_MOUSE,
+                    displayId = displayId,
+                    actionButton = MotionEvent.BUTTON_SECONDARY
+                )
+            }
+            SystemClock.sleep(CLICK_HOLD_MS)
+            if (setActionButtonMethod != null) {
+                dispatchMotionEvent(
+                    downTime = downTime,
+                    eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + 1L),
+                    action = MotionEvent.ACTION_BUTTON_RELEASE,
+                    x = x,
+                    y = y,
+                    buttonState = 0,
+                    pressure = 0f,
+                    source = InputDevice.SOURCE_MOUSE,
+                    toolType = MotionEvent.TOOL_TYPE_MOUSE,
+                    displayId = displayId,
+                    actionButton = MotionEvent.BUTTON_SECONDARY
+                )
+            }
             dispatchMotionEvent(
                 downTime = downTime,
                 eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + 1L),
-                action = MotionEvent.ACTION_BUTTON_RELEASE,
+                action = MotionEvent.ACTION_UP,
+                x = x,
+                y = y,
+                buttonState = 0,
+                pressure = 0f,
+                source = InputDevice.SOURCE_MOUSE,
+                toolType = MotionEvent.TOOL_TYPE_MOUSE,
+                displayId = displayId
+            )
+        }
+    }
+
+    private fun injectDragEvent(
+        action: Int,
+        x: Float,
+        y: Float,
+        downTime: Long,
+        displayId: Int
+    ) {
+        synchronized(inputLock) {
+            val now = SystemClock.uptimeMillis()
+            val effectiveDownTime = if (downTime in 1L..now) downTime else now
+            val isReleased = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
+            val buttonState = if (isReleased) 0 else MotionEvent.BUTTON_PRIMARY
+            val pressure = if (isReleased) 0f else 1f
+            dispatchMotionEvent(
+                downTime = effectiveDownTime,
+                eventTime = now,
+                action = action,
+                x = x,
+                y = y,
+                buttonState = buttonState,
+                pressure = pressure,
+                source = InputDevice.SOURCE_MOUSE,
+                toolType = MotionEvent.TOOL_TYPE_MOUSE,
+                displayId = displayId
+            )
+        }
+    }
+
+    private fun injectScroll(
+        x: Float,
+        y: Float,
+        vDelta: Float,
+        hDelta: Float,
+        displayId: Int
+    ) {
+        synchronized(inputLock) {
+            val now = SystemClock.uptimeMillis()
+            dispatchMotionEvent(
+                downTime = now,
+                eventTime = now,
+                action = MotionEvent.ACTION_SCROLL,
                 x = x,
                 y = y,
                 buttonState = 0,
@@ -383,109 +853,46 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
                 source = InputDevice.SOURCE_MOUSE,
                 toolType = MotionEvent.TOOL_TYPE_MOUSE,
                 displayId = displayId,
-                actionButton = MotionEvent.BUTTON_SECONDARY
+                vScroll = vDelta,
+                hScroll = hDelta
             )
         }
-        dispatchMotionEvent(
-            downTime = downTime,
-            eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + 1L),
-            action = MotionEvent.ACTION_UP,
-            x = x,
-            y = y,
-            buttonState = 0,
-            pressure = 0f,
-            source = InputDevice.SOURCE_MOUSE,
-            toolType = MotionEvent.TOOL_TYPE_MOUSE,
-            displayId = displayId
-        )
     }
 
-    override fun injectDragEvent(
-        action: Int,
-        x: Float,
-        y: Float,
-        downTime: Long,
-        displayId: Int
-    ) {
-        val now = SystemClock.uptimeMillis()
-        val effectiveDownTime = if (downTime in 1L..now) downTime else now
-        val isReleased = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
-        val buttonState = if (isReleased) 0 else MotionEvent.BUTTON_PRIMARY
-        val pressure = if (isReleased) 0f else 1f
-        dispatchMotionEvent(
-            downTime = effectiveDownTime,
-            eventTime = now,
-            action = action,
-            x = x,
-            y = y,
-            buttonState = buttonState,
-            pressure = pressure,
-            source = InputDevice.SOURCE_MOUSE,
-            toolType = MotionEvent.TOOL_TYPE_MOUSE,
-            displayId = displayId
-        )
-    }
-
-    override fun injectScroll(
-        x: Float,
-        y: Float,
-        vDelta: Float,
-        hDelta: Float,
-        displayId: Int
-    ) {
-        val now = SystemClock.uptimeMillis()
-        dispatchMotionEvent(
-            downTime = now,
-            eventTime = now,
-            action = MotionEvent.ACTION_SCROLL,
-            x = x,
-            y = y,
-            buttonState = 0,
-            pressure = 0f,
-            source = InputDevice.SOURCE_MOUSE,
-            toolType = MotionEvent.TOOL_TYPE_MOUSE,
-            displayId = displayId,
-            vScroll = vDelta,
-            hScroll = hDelta
-        )
-    }
-
-    override fun injectKeyEvent(keyCode: Int, action: Int, metaState: Int, displayId: Int) {
-        val now = SystemClock.uptimeMillis()
-        val event = KeyEvent(
-            now,
-            now,
-            action,
-            keyCode,
-            0,
-            metaState,
-            KeyCharacterMap.VIRTUAL_KEYBOARD,
-            0,
-            0,
-            InputDevice.SOURCE_KEYBOARD
-        )
-        val injected = injectInputEvent(event, displayId)
-        if (!injected && action == KeyEvent.ACTION_DOWN) {
-            runCommand(arrayOf("input", "keyevent", keyCode.toString()))
+    private fun injectKeyEvent(keyCode: Int, action: Int, metaState: Int, displayId: Int) {
+        synchronized(inputLock) {
+            val now = SystemClock.uptimeMillis()
+            val event = KeyEvent(
+                now,
+                now,
+                action,
+                keyCode,
+                0,
+                metaState,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0,
+                0,
+                InputDevice.SOURCE_KEYBOARD
+            )
+            val injected = injectInputEvent(event, displayId)
+            if (!injected && action == KeyEvent.ACTION_DOWN) {
+                runCommand(arrayOf("input", "keyevent", keyCode.toString()))
+            }
         }
     }
 
-    override fun getCurrentImeId(): String? {
+    private fun getCurrentImeId(): String? {
         val output = runCommandWithOutput(
             arrayOf("settings", "get", "secure", "default_input_method")
         )?.trim()
         return if (output.isNullOrEmpty() || output == "null") null else output
     }
 
-    override fun setActiveIme(imeId: String?) {
-        val target = imeId?.trim().orEmpty()
+    private fun setActiveIme(imeId: String) {
+        val target = imeId.trim()
         if (target.isEmpty()) return
         runCommand(arrayOf("ime", "enable", target))
         runCommand(arrayOf("ime", "set", target))
-    }
-
-    override fun destroy() {
-        System.exit(0)
     }
 
     private fun queryRawTasks(maxNum: Int): List<TaskSnapshot> {
@@ -509,6 +916,7 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
             val taskId = readIntField(task, "taskId") ?: readIntField(task, "id") ?: continue
             val isVisible = readBooleanField(task, "isVisible") ?: true
             val config = readFieldValue(task, "configuration") as? Configuration
+            // Never read TaskInfo.bounds directly; it was removed on modern Android releases.
             val windowConfig = config?.let { extractWindowConfiguration(it) }
             val bounds = windowConfig?.let { invokeRectMethod(it, "getBounds") } ?: Rect()
             val windowingMode = windowConfig?.let { invokeIntMethod(it, "getWindowingMode") } ?: 0
@@ -866,20 +1274,5 @@ class DroidDesktopShellService : IDroidDesktopShellService.Stub() {
     ) {
         val isHomeOrRecents: Boolean
             get() = activityType == ACTIVITY_TYPE_HOME || activityType == ACTIVITY_TYPE_RECENTS
-    }
-
-    private companion object {
-        const val TAG = "DroidDesktopShellSvc"
-        const val MAX_TASKS = 32
-        const val TASK_RECORD_STRIDE = 6
-        const val INVALID_DISPLAY = -1
-        const val WINDOWING_MODE_FREEFORM = 5
-        const val ACTIVITY_TYPE_HOME = 2
-        const val ACTIVITY_TYPE_RECENTS = 3
-        const val RESIZE_MODE_FORCED = 2
-        const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
-        const val CLICK_HOLD_MS = 10L
-        const val LAUNCH_RESIZE_ATTEMPTS = 5
-        const val LAUNCH_RESIZE_POLL_MS = 40L
     }
 }

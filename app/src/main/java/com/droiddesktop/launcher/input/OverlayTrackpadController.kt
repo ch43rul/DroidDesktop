@@ -6,11 +6,14 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import com.droiddesktop.launcher.tiling.PixelRect
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -18,12 +21,11 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
- * 100% legal invisible fullscreen XFCE trackpad powered solely by `SYSTEM_ALERT_WINDOW`
- * (`TYPE_APPLICATION_OVERLAY`), used when Android's Restricted Settings blocks AccessibilityService
- * or when the user chooses not to enable Accessibility.
+ * Invisible fullscreen trackpad overlay powered solely by `SYSTEM_ALERT_WINDOW`
+ * (`TYPE_APPLICATION_OVERLAY`) with zero AccessibilityService dependency.
  *
  * Attach this view FIRST (lowest overlay z-order) so floating keyboard, taskbar, titlebars,
- * genie effects, and the dynamic cursor overlay always sit above it and receive direct touch.
+ * genie effects, pairing card, and the dynamic cursor overlay always sit above it and receive direct touch.
  */
 class OverlayTrackpadController(
     private val context: Context,
@@ -41,6 +43,10 @@ class OverlayTrackpadController(
     private var holdTickerJob: Job? = null
     private var restorePassThroughRunnable: Runnable? = null
 
+    private var lastTwoFingerCx: Float = 0f
+    private var lastTwoFingerCy: Float = 0f
+    private var twoFingerTrackingActive: Boolean = false
+
     @Volatile
     private var captureDesired: Boolean = false
 
@@ -49,6 +55,9 @@ class OverlayTrackpadController(
 
     @Volatile
     private var edgeScrollActive: Boolean = false
+
+    @Volatile
+    private var scrollBoundsShrunk: Boolean = false
 
     @Volatile
     private var displayWidthPx: Int = 1080
@@ -63,8 +72,9 @@ class OverlayTrackpadController(
         get() = captureView != null
 
     init {
+        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        trackpadEngine.setDensityAndTouchSlop(baseDensity, touchSlop)
         trackpadEngine.setEdgeScrollStripPx(edgeScrollStripPx)
-        trackpadEngine.setTapSlopPx(DEFAULT_TAP_SLOP_DP * baseDensity)
     }
 
     fun attach(windowManager: WindowManager) {
@@ -129,6 +139,8 @@ class OverlayTrackpadController(
         cancelPassThroughRestore()
         passThroughActive = false
         edgeScrollActive = false
+        scrollBoundsShrunk = false
+        twoFingerTrackingActive = false
         trackpadEngine.onPointerCancel()
         val wm = windowManager
         val view = captureView
@@ -145,9 +157,10 @@ class OverlayTrackpadController(
         runOnMain {
             if (!enabled) {
                 cancelHoldTicker()
+                twoFingerTrackingActive = false
                 val actions = trackpadEngine.onPointerCancel()
                 inputBridge.dispatchAll(actions)
-                if (edgeScrollActive) {
+                if (edgeScrollActive || scrollBoundsShrunk) {
                     restoreFullBounds()
                 }
             }
@@ -162,7 +175,7 @@ class OverlayTrackpadController(
         displayHeightPx = safeH
         trackpadEngine.setDisplaySize(safeW, safeH)
         runOnMain {
-            if (!edgeScrollActive) {
+            if (!edgeScrollActive && !scrollBoundsShrunk) {
                 restoreFullBounds()
             }
         }
@@ -187,14 +200,17 @@ class OverlayTrackpadController(
     }
 
     /**
-     * Temporarily switches the capture overlay to `FLAG_NOT_TOUCHABLE` so Shizuku-injected
-     * pointer events hit underlying 3rd-party apps instead of looping back into this overlay.
+     * Temporarily switches the capture overlay to `FLAG_NOT_TOUCHABLE` so daemon-injected
+     * pointer clicks/drags hit underlying 3rd-party apps instead of looping back into this overlay.
+     *
+     * Never call this mid-scroll; active scrolls shrink window bounds instead so Android keeps
+     * delivering active touch pointers without cancelling the gesture.
      */
     fun withPassThrough(durationMs: Long, action: () -> Unit) {
         runOnMain {
             cancelPassThroughRestore()
             passThroughActive = true
-            if (edgeScrollActive) {
+            if (edgeScrollActive || scrollBoundsShrunk) {
                 restoreFullBounds()
             }
             applyTouchableStateLocked()
@@ -223,45 +239,111 @@ class OverlayTrackpadController(
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (rawX >= displayWidthPx - edgeScrollStripPx) {
-                    enterEdgeScrollBounds()
-                }
+                twoFingerTrackingActive = false
                 val actions = trackpadEngine.onPointerDown(rawX, rawY, nowMs, hoverContext)
                 if (actions.any { it === TrackpadAction.DelegateDirectTouch }) {
-                    // Yield briefly so the underlying target can receive direct finger input.
                     restoreFullBounds()
                     return false
                 }
-                inputBridge.dispatchAll(actions)
+                if (trackpadEngine.isEdgeScrolling) {
+                    if (trackpadEngine.cursorX >= displayWidthPx - edgeScrollStripPx) {
+                        enterScrollPassThroughBounds()
+                    } else {
+                        enterEdgeScrollBounds()
+                    }
+                }
+                dispatchWithHaptics(actions)
                 syncHoldTicker()
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val count = event.pointerCount
+                if (count == 2) {
+                    val actions = trackpadEngine.onSecondaryPointerDown(nowMs)
+                    lastTwoFingerCx = (event.getRawX(0) + event.getRawX(1)) * 0.5f
+                    lastTwoFingerCy = (event.getRawY(0) + event.getRawY(1)) * 0.5f
+                    twoFingerTrackingActive = true
+                    dispatchWithHaptics(actions)
+                    syncHoldTicker()
+                } else if (count >= 3) {
+                    twoFingerTrackingActive = false
+                    val actions = trackpadEngine.onThirdPointerDown(nowMs)
+                    dispatchWithHaptics(actions)
+                    syncHoldTicker()
+                }
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount >= 2) {
+                    if (event.pointerCount == 2) {
+                        val cx = (event.getRawX(0) + event.getRawX(1)) * 0.5f
+                        val cy = (event.getRawY(0) + event.getRawY(1)) * 0.5f
+                        if (!twoFingerTrackingActive) {
+                            lastTwoFingerCx = cx
+                            lastTwoFingerCy = cy
+                            twoFingerTrackingActive = true
+                        } else {
+                            val dx = cx - lastTwoFingerCx
+                            val dy = cy - lastTwoFingerCy
+                            lastTwoFingerCx = cx
+                            lastTwoFingerCy = cy
+                            val actions = trackpadEngine.onTwoFingerMove(dx, dy)
+                            if (trackpadEngine.isTwoFingerScrolling && !scrollBoundsShrunk) {
+                                enterScrollPassThroughBounds()
+                            }
+                            dispatchWithHaptics(actions)
+                        }
+                    }
+                    syncHoldTicker()
+                    return true
+                }
+
                 val actions = trackpadEngine.onPointerMove(rawX, rawY, nowMs, hoverContext)
                 if (actions.any { it === TrackpadAction.DelegateDirectTouch }) {
                     return false
                 }
-                inputBridge.dispatchAll(actions)
+                dispatchWithHaptics(actions)
                 syncHoldTicker()
                 return true
             }
 
+            MotionEvent.ACTION_POINTER_UP -> {
+                val count = event.pointerCount
+                if (count >= 3) {
+                    if (count == 3) {
+                        twoFingerTrackingActive = false
+                    }
+                    val actions = trackpadEngine.onThirdPointerUp(nowMs)
+                    dispatchWithHaptics(actions)
+                    syncHoldTicker()
+                } else if (count == 2) {
+                    twoFingerTrackingActive = false
+                    val actions = trackpadEngine.onSecondaryPointerUp(nowMs)
+                    dispatchWithHaptics(actions)
+                    syncHoldTicker()
+                }
+                return true
+            }
+
             MotionEvent.ACTION_UP -> {
+                twoFingerTrackingActive = false
                 val actions = trackpadEngine.onPointerUp(rawX, rawY, nowMs)
-                inputBridge.dispatchAll(actions)
-                cancelHoldTicker()
-                if (edgeScrollActive) {
+                dispatchWithHaptics(actions)
+                syncHoldTicker()
+                if (edgeScrollActive || scrollBoundsShrunk) {
                     restoreFullBounds()
                 }
                 return true
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                twoFingerTrackingActive = false
                 val actions = trackpadEngine.onPointerCancel()
-                inputBridge.dispatchAll(actions)
-                cancelHoldTicker()
-                if (edgeScrollActive) {
+                dispatchWithHaptics(actions)
+                syncHoldTicker()
+                if (edgeScrollActive || scrollBoundsShrunk) {
                     restoreFullBounds()
                 }
                 return true
@@ -270,12 +352,31 @@ class OverlayTrackpadController(
         return false
     }
 
+    private fun dispatchWithHaptics(actions: List<TrackpadAction>) {
+        if (actions.isEmpty()) return
+        for (action in actions) {
+            when (action) {
+                is TrackpadAction.DragStart -> {
+                    captureView?.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                }
+                is TrackpadAction.RightClick -> {
+                    if (trackpadEngine.lastRightClickWasHold) {
+                        captureView?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    }
+                }
+                else -> Unit
+            }
+        }
+        inputBridge.dispatchAll(actions)
+    }
+
     private fun enterEdgeScrollBounds() {
         val wm = windowManager ?: return
         val view = captureView ?: return
         val params = layoutParams ?: return
         val stripW = edgeScrollStripPx.roundToInt().coerceIn(24, displayWidthPx)
         edgeScrollActive = true
+        scrollBoundsShrunk = false
         params.x = (displayWidthPx - stripW).coerceAtLeast(0)
         params.y = 0
         params.width = stripW
@@ -283,8 +384,25 @@ class OverlayTrackpadController(
         runCatching { wm.updateViewLayout(view, params) }
     }
 
+    private fun enterScrollPassThroughBounds() {
+        val wm = windowManager ?: return
+        val view = captureView ?: return
+        val params = layoutParams ?: return
+        // Shrink to a 1x1 anchor away from the active cursor without setting FLAG_NOT_TOUCHABLE
+        // so Android keeps delivering active touch pointers while injected ACTION_SCROLL hits the app.
+        val cursorNearOrigin = trackpadEngine.cursorX < 16f && trackpadEngine.cursorY < 16f
+        params.x = if (cursorNearOrigin) (displayWidthPx - 1).coerceAtLeast(0) else 0
+        params.y = if (cursorNearOrigin) (displayHeightPx - 1).coerceAtLeast(0) else 0
+        params.width = 1
+        params.height = 1
+        edgeScrollActive = false
+        scrollBoundsShrunk = true
+        runCatching { wm.updateViewLayout(view, params) }
+    }
+
     private fun restoreFullBounds() {
         edgeScrollActive = false
+        scrollBoundsShrunk = false
         val wm = windowManager ?: return
         val view = captureView ?: return
         val params = layoutParams ?: return
@@ -316,13 +434,14 @@ class OverlayTrackpadController(
     private fun syncHoldTicker() {
         if (trackpadEngine.needsTick) {
             if (holdTickerJob?.isActive == true) return
-            holdTickerJob = scope.launch {
+            holdTickerJob = scope.launch(Dispatchers.Main.immediate) {
                 while (isActive && trackpadEngine.needsTick && captureDesired && !passThroughActive) {
                     delay(HOLD_TICK_INTERVAL_MS)
+                    if (!trackpadEngine.needsTick || !captureDesired || passThroughActive) break
                     val hover = inputBridge.queryHoverContext(trackpadEngine.cursorX, trackpadEngine.cursorY)
                     val actions = trackpadEngine.tick(SystemClock.uptimeMillis(), hover)
                     if (actions.isNotEmpty()) {
-                        inputBridge.dispatchAll(actions)
+                        dispatchWithHaptics(actions)
                     }
                 }
             }
@@ -351,7 +470,6 @@ class OverlayTrackpadController(
 
     private companion object {
         const val DEFAULT_EDGE_SCROLL_DP = 32f
-        const val DEFAULT_TAP_SLOP_DP = 10f
         const val HOLD_TICK_INTERVAL_MS = 16L
         const val PASS_THROUGH_SETTLE_MS = 15L
     }

@@ -1,14 +1,27 @@
 # DroidDesktop
 
-> Native Android 13+ Windows-style desktop-mode launcher powered by a real-world physical **Liquid Glass** AGSL optics engine — **no Linux environment, no Rust/JNI, 100% pure Kotlin + Jetpack Compose + AGSL**.
+> Native Android 13+ Windows-style desktop-mode launcher powered by a real-world physical **Liquid Glass** AGSL optics engine, **built-in Wireless Debugging ADB daemon (UID 2000)**, and **CanvaLite-class pointer physics** — **zero Shizuku, zero Accessibility Service, zero Restricted Settings, zero Linux/JNI**.
 >
-> *Launcher CyberDesktop Liquid Glass untuk Android 13+ — tanpa root, tanpa Linux, murni Kotlin + Jetpack Compose + AGSL.*
+> *Launcher desktop Liquid Glass untuk Android 13+ — 100% legal tanpa root, tanpa Shizuku, tanpa Aksesibilitas, dan bebas blokir Setelan Terbatas.*
 
 [![Android](https://img.shields.io/badge/Android-13%2B%20(API%2033--35)-5CF2B8?style=flat-square&logo=android&logoColor=white)](https://developer.android.com)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0.21-7AA7FF?style=flat-square&logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![Compose](https://img.shields.io/badge/Jetpack%20Compose-BOM%202024.12.01-72E8FF?style=flat-square&logo=jetpackcompose&logoColor=white)](https://developer.android.com/compose)
 [![AGSL](https://img.shields.io/badge/Shaders-AGSL%20RuntimeShader-A78BFA?style=flat-square)](https://developer.android.com/develop/ui/views/graphics/agsl)
-[![Root](https://img.shields.io/badge/Root-Not%20Required%20(Shizuku)-FFCA6B?style=flat-square)](https://shizuku.rikka.app)
+[![No Root](https://img.shields.io/badge/Zero%20Shizuku-Built--in%20Wireless%20ADB-FFCA6B?style=flat-square)](https://developer.android.com/tools/adb)
+
+---
+
+## What's New in `v0.2.0-alpha`
+
+- **Zero Shizuku & Zero Accessibility Service:** Eliminates external `Shizuku` installation and `AccessibilityService` entirely — sideloaded APKs are **never blocked by Android Restricted Settings**.
+- **Built-in Wireless Debugging ADB + Local UID 2000 Daemon:** Discovers pairing/connect endpoints via mDNS (`WirelessAdbDiscovery`), displays a floating 6-digit pairing card (`FloatingPairingOverlay`) and notification (`AdbPairingNotificationHelper`), pairs using `libadb-android` + Conscrypt TLS, and bootstraps a local UID 2000 shell daemon authenticated over `127.0.0.1` with a random 256-bit hex token (`LocalShellDaemonBridge`).
+- **CanvaLite-Grade Trackpad & OTG Mouse Handling:** Adds 2-finger tap (right click), 2-finger slide (scroll), 3-finger tap (Control Panel), quick double-tap (`DoubleClick`), tap-and-a-half drag, right-edge scroll strip, and automatic OTG hardware mouse detection (`OtgDeviceMonitor`) that cleanly yields touch capture and displays an OTG badge.
+- **4 Real-Device Bug Fixes:**
+  1. **Cursor Always on Top:** `AppContainer.bringCursorToFront()` re-elevates `LiquidCursorOverlay` whenever the taskbar, popups, freeform titlebars, virtual keyboard, Genie animation, or pairing card appear.
+  2. **Zero Setup Wizard ↔ Taskbar Overlap:** Opening the 3-step Setup Wizard automatically hides the floating taskbar and suppresses window chrome, while a sticky bottom CTA button stays pinned outside the scroll container.
+  3. **Live Orientation Rotation Inside 3rd-Party Apps:** `DesktopOverlayForegroundService` registers a `DisplayManager.DisplayListener` and overrides `onConfigurationChanged()` so Portrait ↔ Landscape resizing updates the taskbar, popup host, trackpad, and tiling bounds even while inside Chrome or other apps.
+  4. **Strict Freeform-Only Titlebars:** `WindowChromeOverlayManager` observes `AutoTilingCoordinator.chromeEligibleSlots` (instead of raw `activeSlots`), guaranteeing **zero fake titlebars** over fullscreen Android apps.
 
 ---
 
@@ -16,12 +29,12 @@
 
 DroidDesktop turns any Android 13+ phone or tablet (`minSdk = 33`, `compileSdk = 35`, `targetSdk = 35`, Java 21) into a responsive, no-root desktop environment using native Android freeform windows rather than emulating a separate OS.
 
-- **Zero Linux / Zero VNC / Zero JNI:** All window management, input physics, keyboard handling, and optical glass shaders run natively on Android Runtime (ART) and Skia/AGSL GPU pipelines.
+- **Zero Linux / Zero VNC / Zero JNI:** Window management, pointer physics, keyboard handling, TLS ADB pairing, and optical glass shaders run natively on Android Runtime (ART) and Skia/AGSL GPU pipelines.
 - **Physical Liquid Glass Optics:** UI chrome, titlebars, menus, the floating taskbar, and the on-demand 100% keyboard refract underlying content via Snell's law SDF lenses, chromatic dispersion, Schlick Fresnel rims reacting to both cursor position and gyroscope/gravity tilt, and a curved Bezier Genie warp.
-- **Built for Real Devices:** Designed around non-root APIs (Shizuku UID 2000 IPC, Accessibility Touch Interaction Controller, `InputMethodService`, `SYSTEM_ALERT_WINDOW`, and `specialUse` Foreground Service) with graceful fallbacks when optional privileges are offline.
+- **100% Self-Contained No-Root Stack:** Relies solely on `SYSTEM_ALERT_WINDOW`, built-in Wireless Debugging ADB loopback (`127.0.0.1`), `InputMethodService`, and a `specialUse` Foreground Service.
 
 > [!NOTE]
-> DroidDesktop is currently at `0.1.0-alpha`. Core UI prompts and system service descriptions in the app include concise Indonesian phrasing (*Bahasa Indonesia*) alongside familiar English desktop labels.
+> DroidDesktop is currently at `0.2.0-alpha`. Core UI prompts and system service descriptions include concise Indonesian phrasing (*Bahasa Indonesia*) alongside familiar English desktop labels.
 
 ---
 
@@ -30,8 +43,8 @@ DroidDesktop turns any Android 13+ phone or tablet (`minSdk = 33`, `compileSdk =
 ### Auto-Tiling Window Manager (1→6 Windows)
 - [x] **Up to 6 simultaneous visible windows** with automatic **7th-app LRU auto-minimize** (the oldest `lastFocusedMs` window minimizes gracefully while keeping state intact, never exceeding 6 visible slots).
 - [x] **3 selectable layout modes:** `ADAPTIVE_MASTER_STACK` (*Adaptive Grid*), `EQUAL_COLUMNS` (*Columns*), and `FREEFORM` (cascaded & clamped within the usable area).
-- [x] **Auto-Rotate adaptation:** Recomputes all visible tile slots, titlebar rectangles, and taskbar geometry immediately on Landscape ↔ Portrait configuration changes.
-- [x] **Zero chrome occlusion:** Every `TileSlot` strictly reserves `titlebarHeightPx` above `appContentRect` (`titlebarRect.bottom == appContentRect.top`) and stays strictly above the floating taskbar.
+- [x] **Auto-Rotate adaptation:** Recomputes all visible tile slots, titlebar rectangles, popup dimensions, and taskbar geometry immediately on Landscape ↔ Portrait changes — both on the launcher and inside third-party apps via `DisplayListener` in `DesktopOverlayForegroundService`.
+- [x] **Strict freeform chrome rule:** Titlebars are rendered exclusively for `chromeEligibleSlots` (actual freeform tasks managed with active UID 2000 daemon privilege), never overlaid onto fullscreen apps. Every eligible `TileSlot` reserves `titlebarHeightPx` strictly above `appContentRect` (`titlebarRect.bottom == appContentRect.top`).
 
 | Visible Windows | `ADAPTIVE_MASTER_STACK` (Landscape) | `ADAPTIVE_MASTER_STACK` (Portrait) | `EQUAL_COLUMNS` |
 | :---: | :--- | :--- | :--- |
@@ -45,60 +58,51 @@ DroidDesktop turns any Android 13+ phone or tablet (`minSdk = 33`, `compileSdk =
 *Maximizing any window temporarily overrides the layout to occupy the full usable desktop area.*
 
 ### Fixed-Pool Custom Liquid Glass Titlebars
-- [x] **Reusable max-6 overlay pool** (`WindowChromeOverlayManager`) hosting Liquid Glass titlebars (~`32dp` height) with `FLAG_BLUR_BEHIND` (`blurBehindRadius = 24px`).
+- [x] **Reusable max-6 overlay pool** (`WindowChromeOverlayManager`) hosting Liquid Glass titlebars (~`36dp` height) with `FLAG_BLUR_BEHIND` (`blurBehindRadius = 24px`).
 - [x] **Window controls:** App icon (or monogram fallback), title label, active luminous focus border, drag grip dots, **Minimize (`─`)**, **Maximize/Restore (`□`/`❐`)**, and **Close (`✕`)**.
 - [x] **Drag-to-swap tiles:** Drag a titlebar onto another slot to swap positions with a live swap-preview highlight, or reposition windows freely in `FREEFORM` mode.
 
-### Invisible Fullscreen XFCE Trackpad
-Zero visual trackpad clutter — the entire screen acts as a precision relative pointer surface with libinput/XFCE-style nonlinear sigmoid acceleration and sub-pixel remainder preservation. Switch instantly between **Trackpad XFCE ↔ Sentuh Langsung (Direct Touch)** from the Control Panel.
+### CanvaLite Invisible Fullscreen Trackpad & OTG Mouse Support
+Zero visual trackpad clutter — the overlay trackpad sits at the lowest `TYPE_APPLICATION_OVERLAY` layer while `LiquidCursorOverlay` stays strictly on top (`bringCursorToFront()`). Switch instantly between **Trackpad CanvaLite ↔ Sentuh Langsung (Direct Touch)** from the Control Panel. When a USB/Bluetooth hardware mouse connects, `OtgDeviceMonitor` auto-enables native OTG pass-through and displays an emerald **OTG** indicator on the taskbar and Control Panel.
 
 | Gesture | Timing / Zone | Resulting Action | Cursor Feedback |
 | :--- | :--- | :--- | :--- |
 | **1-finger move** | Distance > `tapSlopPx` | Smooth relative cursor motion (sigmoid accel + sub-pixel remainder) | `ARROW` / `HAND_POINTER` / `TEXT_IBEAM` |
 | **Single tap** | Quick down + up | Primary click (**LMB**) at cursor position | Click ripple burst |
-| **Stationary hold** | `180ms`–`499ms` ring, fires at **`500ms`** | Secondary click (**RMB**) / context menu | Animated Liquid Glass radial progress ring |
-| **Right-edge drag** | Invisible right-edge strip (default `32dp`) | Vertical scroll (`ACTION_SCROLL` / fallback swipe) **without moving cursor** | `SCROLL_BADGE` |
-| **Tap + tap-hold-drag** | 2nd touch within `250ms` (promotes at `120ms` or micro-slop) | Drag & Drop (`DragStart` → `DragMove` → `DragEnd`) | `HAND_GRAB` (or `FREE_TRANSFORM` on handles) |
-| **Quick double tap** | 2nd quick tap within `250ms` | Primary click (**LMB**) | Click ripple burst |
-| **Touch inside OSK** | Inside floating keyboard `PixelRect` | Instant `DelegateDirectTouch` native multi-touch passthrough | Keyboard keycap ripple |
+| **Quick double tap** | 2nd tap within double-tap window | **Double click** (`TrackpadAction.DoubleClick`) | Click ripple burst |
+| **Stationary hold** | Progress ring → fires at **`500ms`** | Secondary click (**RMB**) / context menu | Animated Liquid Glass radial ring |
+| **2-finger tap** | Quick 2-finger down + up | Secondary click (**RMB**) / context menu | Click ripple burst |
+| **2-finger slide** | Vertical / horizontal drag | Smooth scroll (`ACTION_SCROLL`) at cursor position | `SCROLL_BADGE` |
+| **3-finger tap** | Quick 3-finger down + up | Toggle **Control Panel** (`ThreeFingerTap`) | Panel toggle |
+| **Right-edge drag** | Invisible right-edge strip (default `32dp`) | Vertical scroll **without moving cursor** | `SCROLL_BADGE` |
+| **Tap + tap-hold-drag** | 2nd touch held / moved | Drag & Drop (`DragStart` → `DragMove` → `DragEnd`) | `HAND_GRAB` / `FREE_TRANSFORM` |
+| **Touch inside OSK** | Inside floating keyboard `PixelRect` | Instant direct-touch passthrough | Keyboard keycap ripple |
+| **USB / BT Mouse (OTG)** | Hardware pointer connected | Native Android cursor & clicks (trackpad capture pauses) | Emerald **OTG** badge |
 
 ### Null IME + On-Demand Full 100% Liquid Glass Keyboard
-- [x] **No auto-popup system keyboard:** `DroidDesktopNullImeService` overrides `onEvaluateInputViewShown()`, `onShowInputRequested()`, and `onEvaluateFullscreenMode()` to return `false` and zeroes IME insets, while routing text cleanly via `ActiveInputConnectionBridge` (`WeakReference<InputConnection>`).
+- [x] **No auto-popup system keyboard:** `DroidDesktopNullImeService` suppresses automatic soft-keyboard popups and zeroes IME insets while routing text cleanly via `ActiveInputConnectionBridge`.
 - [x] **Opened strictly on demand:** Only the Control Panel toggle (*Virtual Keyboard*) launches the movable, floating Liquid Glass keyboard (`FloatingFullKeyboardOverlay`).
-- [x] **Full 100% ANSI + Multimedia layout:**
-  - **Function & Multimedia Row:** `Esc`, `F1`–`F12`, `PrtSc`, `ScrLk`, `Pause`, plus **8 dedicated Multimedia keys** (`Mute`, `Vol-`, `Vol+`, `Prev`, `Play/Pause`, `Next`, `Bright-`, `Bright+`).
-  - **Main Block:** Full 5-row ANSI 100% (`~`, `1`–`0`, `-`, `=`, `Bksp`, `Tab`, `Q`–`P`, `Caps`, `A`–`L`, `Enter`, `LShift`/`RShift`, `LCtrl`, `Win`, `LAlt`, `Space`, `RAlt`, `Menu`, `RCtrl`).
-  - **Navigation Cluster:** `Ins`, `Home`, `PgUp`, `Del`, `End`, `PgDn`, and inverted-T arrows (`↑`, `←`, `↓`, `→`).
-  - **Full Numpad:** `Num`, `/`, `*`, `-`, `+`, `Enter`, `0`–`9`, `.` with working `NumLock` alternate navigation keycodes.
-- [x] **Direct-touch ergonomics:** Draggable title bar, `Compact` / `Standard` / `Wide` scale presets, active modifier pills, multi-touch chorded/one-shot modifiers, and `420ms` / `55ms` hold-to-repeat.
+- [x] **Full 100% ANSI + Multimedia layout:** `Esc`, `F1`–`F12`, `PrtSc`/`ScrLk`/`Pause`, 8 dedicated multimedia keys (`Mute`, `Vol-`, `Vol+`, `Prev`, `Play/Pause`, `Next`, `Bright-`, `Bright+`), full 5-row ANSI block, navigation cluster + inverted-T arrows, and full numpad with `NumLock`.
+- [x] **Direct-touch ergonomics:** Draggable title bar, `Compact` / `Standard` / `Wide` scale presets, multi-touch chorded/one-shot modifiers, and `420ms` / `55ms` hold-to-repeat.
 
 ### Real-World Physical Liquid Glass Engine
-Pure **AGSL (SkSL)** `RuntimeShader` pipeline (`LiquidGlassShaders.kt`) with zero GLSL incompatibilities:
+Pure **AGSL (SkSL)** `RuntimeShader` pipeline (`LiquidGlassShaders.kt`):
 
 | Preset | Dispersion Bands | Target FPS | Blur Radius | IOR | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`Ultra`** | **7-band spectral** (R/O/Y/G/C/B/P) | `120 FPS` | `26px` | `1.52` | Full Snell lens refraction + Beer-Lambert tint + prism rim |
+| **`Ultra`** | **7-band spectral** | `120 FPS` | `26px` | `1.52` | Full Snell lens refraction + Beer-Lambert tint + prism rim |
 | **`Balanced`** *(default)* | **3-band RGB** | `60 FPS` | `18px` | `1.50` | Fast SDF Snell curvature + 3-channel dispersion |
 | **`Eco`** | `0` (fast frost) | `30 FPS` | `10px` | `1.45` | Automatically forced by `MemoryGuard` under RAM pressure |
 
-- [x] **Schlick Fresnel + Dual Specular:** Rim reflections respond live to both device tilt (`TYPE_GRAVITY` with `TYPE_ACCELEROMETER` fallback) and cursor proximity spotlight.
-- [x] **Liquid Press Ripple:** Damped elastic radial capillary wave radiating from press points.
-- [x] **AGSL Genie Effect (`360ms`):** Non-linear S-Bezier funnel warp (`GENIE_WARP_AGSL`) + caustic edge glow animating apps directly to/from their live taskbar icon center coordinates.
-- [x] **Interactive Liquid Mesh Live Wallpaper:** Domain-warped 3-octave fluid ribbons and caustics reacting to cursor, tilt, and time — **completely paused (0% GPU/CPU)** whenever desktop visibility is occluded by windows. Also supports `Gallery` (downsampled `inSampleSize` decode off main thread) and `System` wallpaper modes.
+- [x] **Schlick Fresnel + Dual Specular:** Rim reflections respond live to gravity/accelerometer tilt and cursor spotlight.
+- [x] **AGSL Genie Effect (`360ms`):** Non-linear S-Bezier funnel warp (`GENIE_WARP_AGSL`) animating apps to/from their live taskbar icon center coordinates.
+- [x] **Interactive Liquid Mesh Live Wallpaper:** Auto-pauses completely (0% GPU/CPU) whenever desktop visibility is occluded by windows. Also supports `Gallery` and `System` wallpaper modes.
 
 ### Floating 95%-Width Rounded Taskbar
-- [x] **Proportions:** Centered horizontally at **95% display width** (leaving **2.5% empty margin** on both left and right sides), floating `8dp` above the bottom edge with **`24dp` rounded capsule ends** and API 31+ cross-window blur.
-- [x] **Classic Left-Aligned Layout:** Start Menu button → Layout Switcher chip (`Adaptive Grid` / `Columns` / `Freeform`) → horizontally scrollable Pinned & Running app icons (glowing active capsule, cyan indicator pill, minimized dot, right-click context menu).
-- [x] **System Tray (Right):** Shizuku/Fallback status dot, Trackpad/Direct-Touch indicator, Wi-Fi, Battery %, live RAM MB/pressure badge → Control Panel → Clock & Date (`HH:mm` / `dd MMM`) → Show Desktop sliver.
-- [x] **Popup Host:** Start Menu, Control Panel, and right-click Context Menu float cleanly above both the desktop canvas and tiled third-party apps.
-
-### 6 Anti-Force-Close & Memory Guardrails
-1. **Zero-Allocation Shader Cache + Wallpaper Auto-Pause:** `LiquidGlassShaderEngine` compiles each `RuntimeShader` once into a `ConcurrentHashMap` and updates only float uniforms per frame; `LiquidMeshWallpaper` exits its frame loop completely when occluded.
-2. **Bounded 16 MB Icon `LruCache` + `onTrimMemory()` Eco Downgrade:** `InstalledAppsRepository` stores downsampled `96×96` icons capped at 16 MB (`sizeOf = bitmap.byteCount`). On `TRIM_MEMORY_RUNNING_LOW` or worse, `MemoryGuard` downgrades rendering to `Eco`, trims the icon cache to 4 MB, and clears cached shaders.
-3. **`specialUse` Foreground Service Protection:** `DesktopOverlayForegroundService` (`foregroundServiceType="specialUse"`) keeps taskbar, cursor, titlebars, and listeners alive against background process kills.
-4. **Fixed Max-6 Titlebar Overlay Pool:** `WindowChromeOverlayManager` pre-bounds and reuses at most 6 `OverlayLifecycleOwner` + `ComposeView` slots — zero unbounded view creation or window token leaks.
-5. **Shizuku UID 2000 Isolation + Single-Thread Sequential Executor:** Privileged shell/window/input operations run inside `DroidDesktopShellService` (calling `System.exit(0)` on `destroy()` to prevent orphan processes), while `ShizukuBridge` serializes all Binder IPC onto one dedicated `ExecutorService` thread to prevent main-thread ANRs and preserve `DOWN → MOVE → UP` event order.
-6. **Android 13–17 Safe Reflection:** Reads `task.configuration.windowConfiguration.getBounds()` / `getWindowingMode()` (avoiding removed `TaskInfo.bounds`), prioritizes `startActivityFromRecents` + `ActivityOptions.setLaunchWindowingMode`, initializes `HiddenApiBypass` on startup, and wraps `WindowManager` layout calls in `runCatching`.
+- [x] **Proportions:** Centered horizontally at **95% display width** (2.5% margin left & right), floating `8dp` above the bottom edge with `24dp` rounded capsule ends and API 31+ cross-window blur.
+- [x] **Left-aligned layout:** Start Menu button → Layout Switcher chip (`Adaptive Grid` / `Columns` / `Freeform`) → horizontally scrollable Pinned & Running app icons.
+- [x] **System tray (Right):** Status dot (**Emerald** = Daemon UID 2000 active, **Cyan** = Developer Freeform ready, **Amber** = Pairing needed), subtle **OTG** USB icon when hardware mouse is connected, Trackpad/Touch icon, Wi-Fi, Battery %, live RAM MB badge → Control Panel → Clock & Date → Show Desktop sliver.
+- [x] **Smart Setup Wizard hiding:** Automatically hides (`View.GONE`, `FLAG_NOT_TOUCHABLE`) while `SetupWizardDialog` is open and restores smoothly on dismissal.
 
 ---
 
@@ -108,14 +112,15 @@ Pure **AGSL (SkSL)** `RuntimeShader` pipeline (`LiquidGlassShaders.kt`) with zer
 flowchart TD
     subgraph UI["Desktop & Overlay Layer (UI Process)"]
         Activity["DesktopActivity (CATEGORY_HOME)"]
-        FGS["DesktopOverlayForegroundService (specialUse)"]
-        Container["AppContainer (DI & Wiring)"]
+        FGS["DesktopOverlayForegroundService (specialUse + DisplayListener)"]
+        Container["AppContainer (DI & Z-Order Orchestration)"]
         Canvas["DesktopCanvas & Popups (Start / Control / Context)"]
-        Taskbar["FloatingTaskbarOverlay (95% Width, 24dp Pill)"]
-        Chrome["WindowChromeOverlayManager (Fixed Pool: Max 6)"]
+        Taskbar["FloatingTaskbarOverlay (95% Width, Auto-Hide for Wizard)"]
+        Chrome["WindowChromeOverlayManager (Max 6, Freeform-Only)"]
         Genie["GenieEffectOverlay (360ms S-Bezier Funnel)"]
-        Cursor["LiquidCursorOverlay (Vector + Hold Ring)"]
+        Cursor["LiquidCursorOverlay (Always On Top)"]
         OSK["FloatingFullKeyboardOverlay (Full 100% + Media)"]
+        PairUI["FloatingPairingOverlay + Pairing Notification"]
     end
 
     subgraph Core["State, Optics & Memory Guardrails"]
@@ -127,9 +132,10 @@ flowchart TD
         Wallpaper["LiquidMeshWallpaper (Auto-Pause When Occluded)"]
     end
 
-    subgraph InputIME["Input & Silent IME Pipeline"]
-        A11y["DroidDesktopAccessibilityService (TouchInteractionController)"]
-        Trackpad["XfceTrackpadEngine + XfcePointerPhysics"]
+    subgraph InputIME["CanvaLite Input & Silent IME Pipeline"]
+        Trackpad["OverlayTrackpadController (TYPE_APPLICATION_OVERLAY)"]
+        Engine["XfceTrackpadEngine + XfcePointerPhysics"]
+        OTG["OtgDeviceMonitor (USB / BT Hardware Mouse)"]
         HitTest["OverlayHitTestRegistry (Z-Layered Hit Targets)"]
         InputBridge["InputInjectionBridge"]
         NullIME["DroidDesktopNullImeService (Zero Soft-Popup)"]
@@ -137,13 +143,14 @@ flowchart TD
     end
 
     subgraph Tiling["Pure-Kotlin Tiling Solver"]
-        Coord["AutoTilingCoordinator"]
+        Coord["AutoTilingCoordinator (chromeEligibleSlots)"]
         Solver["TilingLayoutEngine (1-6 Windows, LRU Evict)"]
     end
 
-    subgraph IPC["Shizuku UID 2000 Process (No Root)"]
-        SBridge["ShizukuBridge (Single-Thread Executor)"]
-        ShellSvc["DroidDesktopShellService (AIDL)"]
+    subgraph Daemon["Built-in Wireless ADB & Local UID 2000 Daemon"]
+        NSD["WirelessAdbDiscovery (mDNS Pairing/Connect)"]
+        Bridge["LocalShellDaemonBridge (libadb-android + Token TCP)"]
+        Main["DroidDesktopDaemonMain (127.0.0.1 Authenticated Shell)"]
         System["IActivityTaskManager / InputManager / Settings"]
     end
 
@@ -156,58 +163,49 @@ flowchart TD
     Container --> Shaders
     Container --> Coord
     Container --> InputBridge
-    Container --> SBridge
+    Container --> Bridge
+    Container --> OTG
+    Container --> PairUI
 
-    Canvas --> Wallpaper
-    Shaders --> Wallpaper
-    Shaders --> Taskbar
-    Shaders --> Chrome
-    Shaders --> Genie
-    Tilt --> Shaders
-    Mem --> Shaders
+    Bridge --> NSD
+    Bridge -->|"Token Auth TCP"| Main
+    Main --> System
 
     Coord --> Solver
     Coord --> Chrome
     Coord --> Genie
-    Coord --> SBridge
+    Coord --> Bridge
 
-    A11y --> Trackpad
-    Trackpad -->|"Inside OSK Bounds"| OSK
-    Trackpad --> InputBridge
+    Trackpad --> Engine
+    Engine -->|"Inside OSK Bounds"| OSK
+    Engine --> InputBridge
     InputBridge --> HitTest
     InputBridge --> Cursor
-    InputBridge -->|"Primary"| SBridge
-    InputBridge -.->|"Fallback: dispatchGesture"| A11y
+    InputBridge --> Bridge
+    OTG -.->|"Auto Pass-Through"| Trackpad
 
     OSK -->|"Printable Text"| ICBridge
     ICBridge --> NullIME
-    OSK -->|"Shortcuts / F1-F12 / Media"| SBridge
-
-    SBridge -->|"One-Way Ordered IPC"| ShellSvc
-    ShellSvc --> System
+    OSK -->|"Shortcuts / F1-F12 / Media"| Bridge
 ```
 
 ---
 
-## No-Root Setup Guide (Android 13+)
+## 3-Step Legal Setup Wizard (Android 13+)
 
-Install the APK and follow the built-in 5-step **Setup Wizard** (accessible anytime from the Start Menu or Control Panel):
+Open DroidDesktop and follow the built-in **3-step Setup Wizard** (no Shizuku app and no Accessibility Service required — zero Restricted Settings prompts):
 
-1. **Overlay Permission (`SYSTEM_ALERT_WINDOW`)** — *Izin Overlay*
-   Allow *Display over other apps* so the floating 95% taskbar, titlebars, Genie funnel, cursor, and on-demand 100% keyboard can float above third-party apps.
-2. **Accessibility Service** — *DroidDesktop Input & Tiling Engine*
-   Enable DroidDesktop in *Settings → Accessibility*. On Android 13–15+ sideloaded APKs, open *App Info → ⋮ → Allow restricted settings* first if the toggle is grayed out. This powers the invisible fullscreen XFCE trackpad, foreground app detection, and gesture fallbacks.
-3. **Shizuku (via Wireless Debugging)** — *Recommended for Full Windowing*
-   - Install **Shizuku** (`moe.shizuku.privileged.api`) and start it via *Developer Options → Wireless Debugging* (no PC or root required after Android 11+).
-   - Tap **Connect Shizuku** in the Setup Wizard or Control Panel and grant permission.
-   - Tap **Enable Freeform** to apply `enable_freeform_support=1`, `force_resizable_activities=1`, and `enable_non_resizable_multi_window=1` via Shizuku UID 2000.
-4. **Built-in Silent Keyboard (Null IME)** — *DroidDesktop Silent Keyboard*
-   Enable and select `DroidDesktop Silent Keyboard` in *Settings → System → Keyboard* (or activate it in one tap via Shizuku) so Android never pops a mobile keyboard unexpectedly. Restore your previous IME anytime from the Control Panel.
-5. **Default Home Launcher** — *Jadikan Home Launcher Default*
-   Set **DroidDesktop** as your default Home app in *Settings → Apps → Default apps → Home app*.
-
-> [!TIP]
-> Granting *Modify system settings* (`WRITE_SETTINGS`) is optional and only needed if you want the Control Panel's **Screen Brightness** slider to control hardware brightness directly.
+1. **Langkah 1 — Izin Overlay (Wajib)** (`SYSTEM_ALERT_WINDOW`)
+   Enables the floating 95% taskbar, CanvaLite cursor & invisible trackpad, 100% Virtual Keyboard, Genie warp, and Floating Pairing Card.
+2. **Langkah 2 — Developer Mode & Wireless Debugging Bawaan**
+   Displays live status chips for **Opsi Pengembang**, **Freeform & Resize**, and **Daemon UID 2000**.
+   - Tap **Pairing Otomatis (Tanpa Shizuku)** to start mDNS discovery, show the Floating Pairing Card + notification, and open *Developer Options*.
+   - Enable *Wireless Debugging → Pair device with pairing code*, then enter the 6-digit code in the floating card.
+   - DroidDesktop pairs internally, bootstraps the local UID 2000 daemon, and applies `enable_freeform_support=1`, `force_resizable_activities=1`, and `enable_non_resizable_multi_window=1`.
+   - Use **Hubungkan Daemon** anytime after a reboot to reconnect without re-pairing.
+3. **Langkah 3 — Silent Keyboard (Null IME) & Home Launcher**
+   - Enable **Silent Keyboard (`DroidDesktopNullImeService`)** (one-tap automatic activation when Daemon UID 2000 is connected, or manual selection in Keyboard Settings) so Android stops popping the mobile keyboard unexpectedly.
+   - Optionally set **DroidDesktop** as your default Home app.
 
 ---
 
@@ -221,7 +219,7 @@ Install the APK and follow the built-in 5-step **Setup Wizard** (accessible anyt
 ### Local Commands
 
 ```bash
-# Run pure JVM unit tests (layout solver, XFCE trackpad, keyboard layout, glass math)
+# Run pure JVM unit tests (layout solver, CanvaLite trackpad, keyboard layout, glass math, daemon codec)
 ./gradlew testDebugUnitTest --stacktrace
 
 # Assemble the installable Debug APK
@@ -240,13 +238,6 @@ Install onto a connected Android 13+ device over ADB:
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-### GitHub Actions CI & Releases
-- Every push and pull request to `main` runs [`.github/workflows/android-ci.yml`](.github/workflows/android-ci.yml) on `ubuntu-latest` with JDK 21:
-  1. `./gradlew testDebugUnitTest --stacktrace`
-  2. `./gradlew assembleDebug --stacktrace`
-  3. Uploads **`DroidDesktop-debug-apk`** (`app/build/outputs/apk/debug/app-debug.apk`, retained for **30 days**).
-- To publish a downloadable build on **GitHub Releases**, attach a compiled APK (or signed release APK built with `./gradlew assembleRelease`) to a version tag such as `v0.1.0-alpha`.
-
 ---
 
 ## Repository Structure
@@ -255,86 +246,75 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 DroidDesktop/
 ├── .github/workflows/
 │   └── android-ci.yml                  # JDK 21 CI: unit tests, assembleDebug, artifact upload
-├── gradle/
-│   ├── libs.versions.toml              # Centralized version catalog (AGP 8.7.3, Kotlin 2.0.21, Compose BOM)
-│   └── wrapper/
-├── build.gradle.kts / settings.gradle.kts
+├── gradle/libs.versions.toml           # AGP 8.7.3, Kotlin 2.0.21, Compose BOM, libadb-android
 └── app/
-    ├── build.gradle.kts                # minSdk 33, compileSdk 35, targetSdk 35, Java 21, AIDL + Compose
-    ├── proguard-rules.pro
+    ├── build.gradle.kts                # v0.2.0-alpha, minSdk 33, compileSdk 35, Java 21, Compose
     └── src/
         ├── main/
-        │   ├── AndroidManifest.xml     # HOME activity, A11y, Null IME, specialUse FGS, Shizuku provider
-        │   ├── aidl/com/droiddesktop/launcher/shizuku/
-        │   │   └── IDroidDesktopShellService.aidl
+        │   ├── AndroidManifest.xml     # HOME activity, Null IME, specialUse FGS (no A11y / Shizuku)
         │   ├── res/
-        │   │   ├── drawable/           # Adaptive launcher icon foreground/background
-        │   │   ├── mipmap-anydpi-v33/  # Adaptive launcher icons
-        │   │   ├── values/             # strings.xml (ID/EN), themes.xml
-        │   │   └── xml/                # accessibility_service_config.xml, null_ime_method.xml
         │   └── java/com/droiddesktop/launcher/
-        │       ├── DroidDesktopApp.kt                  # HiddenApiBypass + onTrimMemory() coordinator
+        │       ├── DroidDesktopApp.kt
         │       ├── core/
-        │       │   ├── AppContainer.kt                 # Manual DI wiring all modules & overlays
-        │       │   ├── AppInfo.kt                      # Launchable app metadata model
-        │       │   ├── InstalledAppsRepository.kt      # LauncherApps loader + 16MB icon LruCache
-        │       │   ├── MemoryGuard.kt                  # RAM monitor + automatic Eco tier downgrade
-        │       │   ├── SensorTiltTracker.kt            # Gravity/accelerometer smoothed tilt feed
-        │       │   └── SettingsStore.kt                # DataStore Preferences state persistence
-        │       ├── shizuku/
-        │       │   ├── DroidDesktopShellService.kt     # UID 2000 AIDL service (Android 13–17 safe)
-        │       │   └── ShizukuBridge.kt                # Backoff binding + single-thread sequential executor
+        │       │   ├── AppContainer.kt                 # DI, bringCursorToFront(), wizard hide, daemon wiring
+        │       │   ├── AppInfo.kt
+        │       │   ├── InstalledAppsRepository.kt      # 16MB icon LruCache
+        │       │   ├── MemoryGuard.kt                  # onTrimMemory -> Eco
+        │       │   ├── SensorTiltTracker.kt            # Gravity / accel tilt feed
+        │       │   └── SettingsStore.kt                # DataStore Preferences
+        │       ├── daemon/
+        │       │   ├── DaemonContract.kt               # State, DeveloperModeStatus, DaemonTaskInfo, codec
+        │       │   ├── WirelessAdbDiscovery.kt         # mDNS pairing & connect endpoint discovery
+        │       │   ├── LocalShellDaemonBridge.kt       # libadb-android pairing + token-auth TCP bridge
+        │       │   ├── AdbPairingNotificationHelper.kt # Wireless Debugging pairing notification
+        │       │   ├── FloatingPairingOverlay.kt       # 6-digit pairing overlay card
+        │       │   └── DroidDesktopDaemonMain.kt       # Local UID 2000 shell daemon
         │       ├── shader/
-        │       │   ├── LiquidGlassConfig.kt            # Presets, optical params & pure Kotlin glass/Genie math
-        │       │   ├── LiquidGlassShaders.kt           # AGSL/SkSL sources (7/3-band, Fresnel, ripple, Genie, mesh)
-        │       │   ├── LiquidGlassShaderEngine.kt      # Zero-allocation RuntimeShader singleton cache
-        │       │   ├── LiquidGlassModifier.kt          # Modifier.liquidGlass() + cross-window blur helper
-        │       │   ├── GenieEffectOverlay.kt           # 360ms curved Bezier Genie funnel overlay
-        │       │   └── LiquidMeshWallpaper.kt          # Interactive fluid wallpaper (auto-paused when occluded)
+        │       │   ├── LiquidGlassConfig.kt
+        │       │   ├── LiquidGlassShaders.kt
+        │       │   ├── LiquidGlassShaderEngine.kt
+        │       │   ├── LiquidGlassModifier.kt
+        │       │   ├── GenieEffectOverlay.kt           # 360ms S-Bezier warp + onShown cursor hook
+        │       │   └── LiquidMeshWallpaper.kt
         │       ├── tiling/
-        │       │   ├── WindowModels.kt                 # TilingLayoutMode, PixelRect, TileSlot, ManagedWindow
-        │       │   ├── TilingLayoutEngine.kt           # Pure Kotlin 1–6 slot solver + LRU eviction
-        │       │   ├── AutoTilingCoordinator.kt        # Thread-safe window lifecycle & swap orchestrator
-        │       │   └── WindowChromeOverlayManager.kt   # Fixed 6-slot reusable Liquid Glass titlebar pool
+        │       │   ├── WindowModels.kt
+        │       │   ├── TilingLayoutEngine.kt
+        │       │   ├── AutoTilingCoordinator.kt        # chromeEligibleSlots + privileged tiling state
+        │       │   └── WindowChromeOverlayManager.kt   # Max-6 pool, freeform-only, suppression support
         │       ├── input/
-        │       │   ├── CursorModels.kt                 # CursorShape, HoverContext, CursorUiState, TrackpadAction
-        │       │   ├── XfcePointerPhysics.kt           # Sigmoid acceleration + sub-pixel remainder
-        │       │   ├── XfceTrackpadEngine.kt           # Pure Kotlin invisible fullscreen trackpad FSM
-        │       │   ├── OverlayHitTestRegistry.kt       # Z-layered chrome hit-test routing
-        │       │   ├── InputInjectionBridge.kt         # Chrome-first routing -> Shizuku / A11y fallback
-        │       │   ├── LiquidCursorOverlay.kt          # Vector glass cursor + 0.5s hold ring + ripple
-        │       │   └── DroidDesktopAccessibilityService.kt # TouchInteractionController + gesture fallback
+        │       │   ├── CursorModels.kt                 # InputMode, DoubleClick, ThreeFingerTap
+        │       │   ├── OtgDeviceMonitor.kt             # USB / Bluetooth hardware mouse detector
+        │       │   ├── XfcePointerPhysics.kt
+        │       │   ├── XfceTrackpadEngine.kt           # CanvaLite gesture FSM
+        │       │   ├── OverlayHitTestRegistry.kt
+        │       │   ├── OverlayTrackpadPolicy.kt        # Pure capture & cursor policy
+        │       │   ├── OverlayTrackpadController.kt    # Lowest z-order TYPE_APPLICATION_OVERLAY pad
+        │       │   ├── InputInjectionBridge.kt         # Daemon-only injection + 3-finger hook
+        │       │   └── LiquidCursorOverlay.kt          # Always-on-top cursor + hold ring
         │       ├── ime/
-        │       │   ├── ActiveInputConnectionBridge.kt  # Thread-safe WeakReference<InputConnection> bridge
-        │       │   ├── DroidDesktopNullImeService.kt   # Zero-popup InputMethodService
-        │       │   ├── FullKeyboardLayoutModel.kt      # Pure Kotlin 100% ANSI + F1–F12 + 8 media + Numpad
-        │       │   └── FloatingFullKeyboardOverlay.kt  # Movable direct-touch Liquid Glass OSK overlay
+        │       │   ├── ActiveInputConnectionBridge.kt
+        │       │   ├── DroidDesktopNullImeService.kt
+        │       │   ├── FullKeyboardLayoutModel.kt
+        │       │   └── FloatingFullKeyboardOverlay.kt  # On-demand 100% OSK + onVisibilityChanged
         │       └── ui/
-        │           ├── theme/DroidDesktopTheme.kt      # GlassPalette colors & typography
-        │           ├── OverlayLifecycleOwner.kt        # Shared Lifecycle/SavedState host for Compose overlays
-        │           ├── DesktopOverlayForegroundService.kt # specialUse FGS protecting live overlays
-        │           ├── FloatingTaskbarOverlay.kt       # 95%-width 24dp pill taskbar + popup host
-        │           ├── StartMenuOverlay.kt             # Pinned apps, A–Z drawer & live search
-        │           ├── ControlPanelOverlay.kt          # OSK, Trackpad toggle, Glass preset, Shizuku, sliders
-        │           ├── DesktopContextMenu.kt           # Clamped Liquid Glass right-click menu
-        │           ├── SetupWizardDialog.kt            # 5-step guided no-root setup
-        │           ├── DesktopCanvas.kt                # Wallpaper, draggable desktop icons & ambient clock
-        │           └── DesktopActivity.kt              # Edge-to-edge HOME entry & Auto-Rotate handler
+        │           ├── theme/DroidDesktopTheme.kt
+        │           ├── OverlayLifecycleOwner.kt
+        │           ├── DesktopOverlayForegroundService.kt # specialUse FGS + DisplayListener rotation
+        │           ├── FloatingTaskbarOverlay.kt       # 95% pill, setHidden(), Daemon/OTG indicators
+        │           ├── StartMenuOverlay.kt             # Daemon/Freeform Dev/Pairing badge
+        │           ├── ControlPanelOverlay.kt          # CanvaLite hint, OTG badge, Daemon card
+        │           ├── DesktopContextMenu.kt
+        │           ├── SetupWizardDialog.kt            # 3-step zero-Shizuku wizard, sticky CTA
+        │           ├── DesktopCanvas.kt
+        │           └── DesktopActivity.kt
         └── test/java/com/droiddesktop/launcher/
-            ├── ime/FullKeyboardLayoutTest.kt           # Layout completeness, modifiers, NumLock tests
-            ├── input/XfceTrackpadEngineTest.kt         # Physics, tap/hold/scroll/drag/delegate/hit-test
-            ├── shader/LiquidGlassMathTest.kt           # Presets, Fresnel, tilt clamp, Genie curve tests
-            └── tiling/TilingLayoutEngineTest.kt        # 1–6 slot solver (L/P), FREEFORM & LRU eviction
 ```
 
 ---
 
 ## Honest Non-Root Limitations
 
-Because DroidDesktop intentionally works **without root**, Android's security model introduces real platform trade-offs:
-
-- **Shizuku restarts after reboot:** On non-root devices, Wireless Debugging stops after a reboot, so you must restart Shizuku to restore privileged task resizing, freeform launches, and `InputManager` mouse/scroll/key injection. Until reconnected, DroidDesktop stays usable via Accessibility gesture fallbacks and `ActivityOptions.setLaunchBounds`.
-- **OEM freeform differences:** Stock AOSP/Pixel, Samsung One UI, Xiaomi HyperOS, ColorOS, and Vivo FunTouch handle freeform task bounds, minimum window sizes, caption bars, and non-resizable apps differently. Some OEMs may ignore or clamp requested tile coordinates or enforce their own top window chrome.
-- **RAM limits for 3rd-party apps:** Keeping 4–6 heavy Android apps visibly alive at once is constrained by device RAM and the OEM's Low Memory Killer (LMK). DroidDesktop minimizes its own footprint (`MemoryGuard` auto-downgrades glass shaders to `Eco` and trims icon caches), but it cannot stop Android from killing third-party background processes on low-RAM hardware.
-- **Android 13–15+ Restricted Settings:** Sideloaded APKs require manually enabling *Allow restricted settings* in App Info before Android lets you enable Accessibility Services.
-- **Cross-window blur & GPU variance:** `FLAG_BLUR_BEHIND` and `RuntimeShader` performance depend on device GPU drivers and OEM window-blur toggles; weaker GPUs should use `Balanced` or `Eco`.
+- **Wireless Debugging resets on reboot:** Android disables Wireless Debugging after a device restart, so tap **Hubungkan Daemon** in the Control Panel or Setup Wizard to reconnect the UID 2000 daemon (no re-pairing required unless keys are revoked).
+- **OEM freeform differences:** Stock AOSP/Pixel, Samsung One UI, Xiaomi HyperOS, ColorOS, and Vivo FunTouch handle freeform task bounds, minimum window sizes, caption bars, and non-resizable apps differently.
+- **RAM limits for simultaneous apps:** Keeping 4–6 heavy Android apps alive at once depends on device RAM and the OEM's Low Memory Killer (LMK); `MemoryGuard` automatically downgrades DroidDesktop shaders to `Eco` and trims its own icon cache under pressure.
+- **Cross-window blur & GPU variance:** `FLAG_BLUR_BEHIND` and `RuntimeShader` performance depend on device GPU drivers; weaker GPUs should select `Balanced` or `Eco`.

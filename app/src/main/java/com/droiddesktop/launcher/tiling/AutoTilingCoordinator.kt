@@ -1,6 +1,7 @@
 package com.droiddesktop.launcher.tiling
 
 import com.droiddesktop.launcher.core.AppInfo
+import com.droiddesktop.launcher.daemon.DaemonTaskInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -8,7 +9,7 @@ import kotlinx.coroutines.flow.update
 import kotlin.math.max
 
 /**
- * Callback boundary decoupling [AutoTilingCoordinator] from Shizuku task management,
+ * Callback boundary decoupling [AutoTilingCoordinator] from UID 2000 daemon task management,
  * Genie animation overlays, and launcher desktop visibility state.
  */
 interface TilingPlatformActions {
@@ -17,7 +18,7 @@ interface TilingPlatformActions {
     fun focusTask(taskId: Int)
     fun minimizeTask(taskId: Int)
     fun closeTask(taskId: Int)
-    fun queryVisibleTasks(onResult: (tasks: List<Triple<Int, String, PixelRect>>) -> Unit)
+    fun queryVisibleTasks(onResult: (tasks: List<DaemonTaskInfo>) -> Unit)
     fun playGenieOpen(targetRect: PixelRect, iconX: Float, iconY: Float, label: String)
     fun playGenieMinimize(sourceRect: PixelRect, iconX: Float, iconY: Float, label: String)
     fun onDesktopVisibilityChanged(isDesktopVisible: Boolean)
@@ -44,6 +45,9 @@ class AutoTilingCoordinator(
     private var windows: List<ManagedWindow> = emptyList()
     private val iconCenters: MutableMap<String, Pair<Float, Float>> = HashMap()
     private var lastTimestampMs: Long = 0L
+    private val confirmedFreeformTaskIds: MutableSet<Int> = HashSet()
+    private val rejectedFullscreenTaskIds: MutableSet<Int> = HashSet()
+    private val pendingDaemonLaunchTimesMs: MutableMap<String, Long> = HashMap()
 
     private val _allWindows = MutableStateFlow<List<ManagedWindow>>(emptyList())
     val allWindows: StateFlow<List<ManagedWindow>> = _allWindows.asStateFlow()
@@ -56,6 +60,12 @@ class AutoTilingCoordinator(
 
     private val _activeSlots = MutableStateFlow<List<TileSlot>>(emptyList())
     val activeSlots: StateFlow<List<TileSlot>> = _activeSlots.asStateFlow()
+
+    private val _isPrivilegedTilingActive = MutableStateFlow(false)
+    val isPrivilegedTilingActive: StateFlow<Boolean> = _isPrivilegedTilingActive.asStateFlow()
+
+    private val _chromeEligibleSlots = MutableStateFlow<List<TileSlot>>(emptyList())
+    val chromeEligibleSlots: StateFlow<List<TileSlot>> = _chromeEligibleSlots.asStateFlow()
 
     private val _focusedWindowId = MutableStateFlow<String?>(null)
     val focusedWindowId: StateFlow<String?> = _focusedWindowId.asStateFlow()
@@ -72,14 +82,31 @@ class AutoTilingCoordinator(
     private val _swapPreviewTargetId = MutableStateFlow<String?>(null)
     val swapPreviewTargetId: StateFlow<String?> = _swapPreviewTargetId.asStateFlow()
 
+    fun setPrivilegedTilingActive(active: Boolean) {
+        synchronized(lock) {
+            if (_isPrivilegedTilingActive.value == active) return
+            _isPrivilegedTilingActive.value = active
+            if (!active) {
+                confirmedFreeformTaskIds.clear()
+                rejectedFullscreenTaskIds.clear()
+                pendingDaemonLaunchTimesMs.clear()
+            }
+            publishLocked()
+        }
+    }
+
     fun updateConstraints(constraints: LayoutConstraints) {
         val actions: List<() -> Unit>
         synchronized(lock) {
             _constraints.value = constraints
             val slots = publishLocked()
-            actions = slots
-                .filter { it.taskId >= 0 }
-                .map { slot -> { platformActions.resizeTask(slot.taskId, slot.appContentRect) } }
+            actions = if (_isPrivilegedTilingActive.value) {
+                slots
+                    .filter { it.taskId >= 0 }
+                    .map { slot -> { platformActions.resizeTask(slot.taskId, slot.appContentRect) } }
+            } else {
+                emptyList()
+            }
         }
         actions.forEach { it() }
     }
@@ -152,6 +179,12 @@ class AutoTilingCoordinator(
                     }
                 }
                 _focusedWindowId.value = existing.id
+                if (_isPrivilegedTilingActive.value &&
+                    targetWindow.taskId !in confirmedFreeformTaskIds &&
+                    targetWindow.taskId !in rejectedFullscreenTaskIds
+                ) {
+                    pendingDaemonLaunchTimesMs[targetWindow.id] = clockMs()
+                }
                 val newSlots = publishLocked()
                 enqueueChangedResizes(prevSlots, newSlots, excludeWindowId = null, actions = actions)
 
@@ -181,6 +214,7 @@ class AutoTilingCoordinator(
                     .toMutableList()
                 if (evicted != null) {
                     minimizedPool.add(evicted.copy(isMinimized = true, isMaximized = false))
+                    clearTaskChromeTrackingLocked(evicted)
                     val evictedSlot = prevSlots[evicted.id]
                     val evictedIcon = iconCenters[evicted.packageName]
                         ?: evicted.taskbarIconCenter
@@ -202,6 +236,12 @@ class AutoTilingCoordinator(
 
                 windows = plan.newVisible + minimizedPool
                 _focusedWindowId.value = targetWindow.id
+                if (_isPrivilegedTilingActive.value &&
+                    targetWindow.taskId !in confirmedFreeformTaskIds &&
+                    targetWindow.taskId !in rejectedFullscreenTaskIds
+                ) {
+                    pendingDaemonLaunchTimesMs[targetWindow.id] = clockMs()
+                }
                 val newSlots = publishLocked()
 
                 enqueueChangedResizes(prevSlots, newSlots, excludeWindowId = targetWindow.id, actions = actions)
@@ -251,6 +291,7 @@ class AutoTilingCoordinator(
             windows = windows.map { w ->
                 if (w.id == windowId) w.copy(isMinimized = true, isMaximized = false) else w
             }
+            clearTaskChromeTrackingLocked(target)
             if (_swapPreviewTargetId.value == windowId) {
                 _swapPreviewTargetId.value = null
             }
@@ -319,6 +360,7 @@ class AutoTilingCoordinator(
                     .toMutableList()
                 if (evicted != null) {
                     minimizedPool.add(evicted.copy(isMinimized = true, isMaximized = false))
+                    clearTaskChromeTrackingLocked(evicted)
                     val evictedSlot = prevSlots[evicted.id]
                     val evictedIcon = iconCenters[evicted.packageName]
                         ?: evicted.taskbarIconCenter
@@ -340,6 +382,12 @@ class AutoTilingCoordinator(
 
                 windows = plan.newVisible + minimizedPool
                 _focusedWindowId.value = windowId
+                if (_isPrivilegedTilingActive.value &&
+                    restored.taskId !in confirmedFreeformTaskIds &&
+                    restored.taskId !in rejectedFullscreenTaskIds
+                ) {
+                    pendingDaemonLaunchTimesMs[restored.id] = clockMs()
+                }
                 val newSlots = publishLocked()
 
                 enqueueChangedResizes(prevSlots, newSlots, excludeWindowId = windowId, actions = actions)
@@ -419,6 +467,7 @@ class AutoTilingCoordinator(
             val prevSlots = _activeSlots.value.associateBy { it.windowId }
 
             windows = windows.filterNot { it.id == windowId }
+            clearTaskChromeTrackingLocked(target)
             if (_swapPreviewTargetId.value == windowId) {
                 _swapPreviewTargetId.value = null
             }
@@ -503,6 +552,9 @@ class AutoTilingCoordinator(
                 }
             }
             windows = windows.map { it.copy(isMinimized = true, isMaximized = false) }
+            confirmedFreeformTaskIds.clear()
+            rejectedFullscreenTaskIds.clear()
+            pendingDaemonLaunchTimesMs.clear()
             _focusedWindowId.value = null
             _swapPreviewTargetId.value = null
             publishLocked()
@@ -636,6 +688,7 @@ class AutoTilingCoordinator(
                         .toMutableList()
                     if (evicted != null) {
                         minimizedPool.add(evicted.copy(isMinimized = true, isMaximized = false))
+                        clearTaskChromeTrackingLocked(evicted)
                         if (evicted.taskId >= 0) {
                             actions.add { platformActions.minimizeTask(evicted.taskId) }
                         }
@@ -672,6 +725,7 @@ class AutoTilingCoordinator(
                 val minimizedPool = windows.filter { it.isMinimized }.toMutableList()
                 if (evicted != null) {
                     minimizedPool.add(evicted.copy(isMinimized = true, isMaximized = false))
+                    clearTaskChromeTrackingLocked(evicted)
                     if (evicted.taskId >= 0) {
                         actions.add { platformActions.minimizeTask(evicted.taskId) }
                     }
@@ -694,23 +748,53 @@ class AutoTilingCoordinator(
         platformActions.queryVisibleTasks { tasks ->
             val actions = ArrayList<() -> Unit>()
             synchronized(lock) {
-                if (tasks.isEmpty()) return@synchronized
+                if (tasks.isEmpty()) {
+                    val hadState = confirmedFreeformTaskIds.isNotEmpty() || rejectedFullscreenTaskIds.isNotEmpty()
+                    confirmedFreeformTaskIds.clear()
+                    rejectedFullscreenTaskIds.clear()
+                    val expiredPending = expirePendingLaunchesLocked()
+                    if (hadState || expiredPending) {
+                        publishLocked()
+                    }
+                    return@synchronized
+                }
                 val prevSlots = _activeSlots.value.associateBy { it.windowId }
                 val seenTaskIds = HashSet<Int>()
+                val c = _constraints.value
                 var changed = false
+                var chromeStateChanged = false
 
-                for ((taskId, pkg, rect) in tasks) {
+                for (info in tasks) {
+                    val taskId = info.taskId
+                    val pkg = info.packageName
+                    val rect = info.bounds
                     if (taskId < 0 || pkg.isBlank() || !seenTaskIds.add(taskId)) continue
+
+                    val looksTiled = !rect.isEmpty() && (
+                        rect.height < (c.displayHeight * 0.96f).toInt() ||
+                            rect.width < (c.displayWidth * 0.96f).toInt()
+                    )
+                    if (info.isFreeform || looksTiled) {
+                        if (confirmedFreeformTaskIds.add(taskId)) chromeStateChanged = true
+                        if (rejectedFullscreenTaskIds.remove(taskId)) chromeStateChanged = true
+                    } else {
+                        if (confirmedFreeformTaskIds.remove(taskId)) chromeStateChanged = true
+                        if (rejectedFullscreenTaskIds.add(taskId)) chromeStateChanged = true
+                    }
+
                     val existing = findMatchingWindowLocked(
                         windowId = null,
                         packageName = pkg,
                         taskId = taskId
                     )
                     if (existing != null) {
+                        if (pendingDaemonLaunchTimesMs.remove(existing.id) != null) {
+                            chromeStateChanged = true
+                        }
                         val nextBounds = if (_layoutMode.value == TilingLayoutMode.FREEFORM && !rect.isEmpty()) {
                             TilingLayoutEngine.clampToUsableArea(
                                 rect,
-                                TilingLayoutEngine.computeUsableArea(_constraints.value)
+                                TilingLayoutEngine.computeUsableArea(c)
                             )
                         } else {
                             existing.freeformBounds
@@ -739,11 +823,15 @@ class AutoTilingCoordinator(
                             freeformBounds = if (!rect.isEmpty()) rect else null,
                             taskbarIconCenter = iconCenters[pkg]
                         )
+                        if (pendingDaemonLaunchTimesMs.remove(newWindow.id) != null) {
+                            chromeStateChanged = true
+                        }
                         val visibleBefore = windows.filterNot { it.isMinimized }
                         val plan = TilingLayoutEngine.planOpenWindow(visibleBefore, newWindow)
                         val minimizedPool = windows.filter { it.isMinimized }.toMutableList()
                         plan.evictedWindow?.let { evicted ->
                             minimizedPool.add(evicted.copy(isMinimized = true, isMaximized = false))
+                            clearTaskChromeTrackingLocked(evicted)
                             if (evicted.taskId >= 0) {
                                 actions.add { platformActions.minimizeTask(evicted.taskId) }
                             }
@@ -753,9 +841,21 @@ class AutoTilingCoordinator(
                     }
                 }
 
+                if (confirmedFreeformTaskIds.retainAll(seenTaskIds)) {
+                    chromeStateChanged = true
+                }
+                if (rejectedFullscreenTaskIds.retainAll(seenTaskIds)) {
+                    chromeStateChanged = true
+                }
+                if (expirePendingLaunchesLocked()) {
+                    chromeStateChanged = true
+                }
+
                 if (changed) {
                     val newSlots = publishLocked()
                     enqueueChangedResizes(prevSlots, newSlots, excludeWindowId = null, actions = actions)
+                } else if (chromeStateChanged) {
+                    publishLocked()
                 }
             }
             actions.forEach { it() }
@@ -793,13 +893,60 @@ class AutoTilingCoordinator(
         val minimized = windows.filter { it.isMinimized }
         val slots = TilingLayoutEngine.computeSlots(visible, _layoutMode.value, _constraints.value)
         val maximizedId = visible.firstOrNull { it.isMaximized }?.id
+        val chromeSlots = computeChromeEligibleSlotsLocked(slots, visible)
 
         _allWindows.value = windows
         _visibleWindows.value = visible
         _minimizedWindows.value = minimized
         _activeSlots.value = slots
+        _chromeEligibleSlots.value = chromeSlots
         _maximizedWindowId.value = maximizedId
         return slots
+    }
+
+    private fun computeChromeEligibleSlotsLocked(
+        slots: List<TileSlot>,
+        visible: List<ManagedWindow>
+    ): List<TileSlot> {
+        if (!_isPrivilegedTilingActive.value) {
+            pendingDaemonLaunchTimesMs.clear()
+            return emptyList()
+        }
+        if (slots.isEmpty()) return emptyList()
+
+        val now = clockMs()
+        val visibleById = visible.associateBy { it.id }
+        return slots.filter { slot ->
+            val win = visibleById[slot.windowId] ?: return@filter false
+            when {
+                win.taskId >= 0 && win.taskId in confirmedFreeformTaskIds -> true
+                win.taskId in rejectedFullscreenTaskIds -> false
+                else -> {
+                    val pendingAt = pendingDaemonLaunchTimesMs[win.id]
+                    val inGrace = pendingAt != null && (now - pendingAt) in 0L..PENDING_CONFIRM_GRACE_MS
+                    if (pendingAt != null && !inGrace) {
+                        pendingDaemonLaunchTimesMs.remove(win.id)
+                    }
+                    inGrace
+                }
+            }
+        }
+    }
+
+    private fun expirePendingLaunchesLocked(): Boolean {
+        if (pendingDaemonLaunchTimesMs.isEmpty()) return false
+        val now = clockMs()
+        return pendingDaemonLaunchTimesMs.entries.removeAll { (_, pendingAt) ->
+            (now - pendingAt) !in 0L..PENDING_CONFIRM_GRACE_MS
+        }
+    }
+
+    private fun clearTaskChromeTrackingLocked(window: ManagedWindow) {
+        pendingDaemonLaunchTimesMs.remove(window.id)
+        if (window.taskId >= 0) {
+            confirmedFreeformTaskIds.remove(window.taskId)
+            rejectedFullscreenTaskIds.remove(window.taskId)
+        }
     }
 
     private fun enqueueChangedResizes(
@@ -831,6 +978,8 @@ class AutoTilingCoordinator(
     }
 
     companion object {
+        const val PENDING_CONFIRM_GRACE_MS = 3000L
+
         fun defaultConstraints(
             displayWidth: Int = 2400,
             displayHeight: Int = 1080,

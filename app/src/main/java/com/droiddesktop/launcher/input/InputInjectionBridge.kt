@@ -4,17 +4,17 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
-import kotlin.math.abs
 
 /**
  * Decoupled backend interface allowing [InputInjectionBridge] to route input through
- * Shizuku (preferred) or Accessibility gesture fallback without circular module dependencies.
+ * the privileged DroidDesktop input daemon without circular module dependencies.
  */
 interface InputBackend {
-    val isShizukuReady: Boolean
+    val isDaemonReady: Boolean
     val requiresOverlayPassThrough: Boolean get() = false
     fun injectHover(x: Float, y: Float)
     fun injectPrimaryClick(x: Float, y: Float)
+    fun injectDoubleClick(x: Float, y: Float)
     fun injectSecondaryClick(x: Float, y: Float)
     fun injectDrag(action: Int, x: Float, y: Float, downTimeMs: Long)
     fun injectScroll(x: Float, y: Float, vDelta: Float, hDelta: Float)
@@ -24,9 +24,6 @@ interface InputBackend {
     fun replayInterpolatedDrag(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) {
         // Optional hook used when overlay pass-through replays a drag on underlying 3rd-party apps.
     }
-    fun fallbackTap(x: Float, y: Float)
-    fun fallbackLongPress(x: Float, y: Float)
-    fun fallbackSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long)
 }
 
 /**
@@ -39,7 +36,8 @@ class InputInjectionBridge(
     private val hitTestRegistry: OverlayHitTestRegistry,
     backend: InputBackend? = null,
     val cursorUiState: MutableStateFlow<CursorUiState> = MutableStateFlow(CursorUiState()),
-    var onCursorMoved: ((Float, Float) -> Unit)? = null
+    var onCursorMoved: ((Float, Float) -> Unit)? = null,
+    var onThreeFingerTap: (() -> Unit)? = null
 ) {
     @Volatile
     private var inputBackend: InputBackend? = backend
@@ -47,10 +45,8 @@ class InputInjectionBridge(
     private var activeDragTarget: OverlayHitTarget? = null
     private var activeDragInjectedToBackend: Boolean = false
     private var activePassThroughDrag: Boolean = false
-    private var fallbackDragStartX: Float? = null
-    private var fallbackDragStartY: Float? = null
-    private var pendingFallbackScrollV: Float = 0f
-    private var lastFallbackScrollMs: Long = 0L
+    private var passThroughDragStartX: Float? = null
+    private var passThroughDragStartY: Float? = null
 
     fun setInputBackend(backend: InputBackend?) {
         inputBackend = backend
@@ -73,7 +69,7 @@ class InputInjectionBridge(
     fun dispatch(action: TrackpadAction) {
         when (action) {
             TrackpadAction.DelegateDirectTouch -> {
-                // Handled directly by DroidDesktopAccessibilityService via requestDelegating().
+                // Handled directly by OverlayTrackpadController returning false for direct touch.
             }
 
             is TrackpadAction.MoveCursor -> {
@@ -90,7 +86,7 @@ class InputInjectionBridge(
                 onCursorMoved?.invoke(action.x, action.y)
                 if (hit == null) {
                     val backend = inputBackend
-                    if (backend != null && backend.isShizukuReady && !backend.requiresOverlayPassThrough) {
+                    if (backend != null && backend.isDaemonReady && !backend.requiresOverlayPassThrough) {
                         backend.injectHover(action.x, action.y)
                     }
                 }
@@ -130,7 +126,7 @@ class InputInjectionBridge(
                     hit.onClick?.invoke()
                 } else {
                     val backend = inputBackend ?: return
-                    if (backend.isShizukuReady) {
+                    if (backend.isDaemonReady) {
                         if (backend.requiresOverlayPassThrough) {
                             backend.performWithPassThrough(PASS_THROUGH_CLICK_MS) {
                                 backend.injectPrimaryClick(action.x, action.y)
@@ -138,8 +134,37 @@ class InputInjectionBridge(
                         } else {
                             backend.injectPrimaryClick(action.x, action.y)
                         }
-                    } else {
-                        backend.fallbackTap(action.x, action.y)
+                    }
+                }
+            }
+
+            is TrackpadAction.DoubleClick -> {
+                val hit = hitTestRegistry.hitTest(action.x, action.y)
+                val shape = shapeForHoverContext(hit?.hoverContext ?: HoverContext.DEFAULT)
+                cursorUiState.update {
+                    it.copy(
+                        x = action.x,
+                        y = action.y,
+                        visible = true,
+                        shape = shape,
+                        rightClickHoldProgress = 0f,
+                        clickRippleNonce = it.clickRippleNonce + 1L
+                    )
+                }
+                onCursorMoved?.invoke(action.x, action.y)
+
+                if (hit != null) {
+                    hit.onClick?.invoke()
+                } else {
+                    val backend = inputBackend ?: return
+                    if (backend.isDaemonReady) {
+                        if (backend.requiresOverlayPassThrough) {
+                            backend.performWithPassThrough(PASS_THROUGH_DOUBLE_CLICK_MS) {
+                                backend.injectDoubleClick(action.x, action.y)
+                            }
+                        } else {
+                            backend.injectDoubleClick(action.x, action.y)
+                        }
                     }
                 }
             }
@@ -163,7 +188,7 @@ class InputInjectionBridge(
                     hit.onRightClick?.invoke(action.x, action.y)
                 } else {
                     val backend = inputBackend ?: return
-                    if (backend.isShizukuReady) {
+                    if (backend.isDaemonReady) {
                         if (backend.requiresOverlayPassThrough) {
                             backend.performWithPassThrough(PASS_THROUGH_CLICK_MS) {
                                 backend.injectSecondaryClick(action.x, action.y)
@@ -171,8 +196,6 @@ class InputInjectionBridge(
                         } else {
                             backend.injectSecondaryClick(action.x, action.y)
                         }
-                    } else {
-                        backend.fallbackLongPress(action.x, action.y)
                     }
                 }
             }
@@ -181,8 +204,8 @@ class InputInjectionBridge(
                 activeDragTarget = null
                 activeDragInjectedToBackend = false
                 activePassThroughDrag = false
-                fallbackDragStartX = null
-                fallbackDragStartY = null
+                passThroughDragStartX = null
+                passThroughDragStartY = null
 
                 cursorUiState.update {
                     it.copy(
@@ -201,18 +224,15 @@ class InputInjectionBridge(
                     hit.onDragStart?.invoke(action.x, action.y)
                 } else if (hit == null) {
                     val backend = inputBackend ?: return
-                    if (backend.isShizukuReady) {
+                    if (backend.isDaemonReady) {
                         if (backend.requiresOverlayPassThrough) {
                             activePassThroughDrag = true
-                            fallbackDragStartX = action.x
-                            fallbackDragStartY = action.y
+                            passThroughDragStartX = action.x
+                            passThroughDragStartY = action.y
                         } else {
                             activeDragInjectedToBackend = true
                             backend.injectDrag(MotionEvent.ACTION_DOWN, action.x, action.y, action.downTimeMs)
                         }
-                    } else {
-                        fallbackDragStartX = action.x
-                        fallbackDragStartY = action.y
                     }
                 }
             }
@@ -257,22 +277,13 @@ class InputInjectionBridge(
                     inputBackend?.injectDrag(MotionEvent.ACTION_UP, action.x, action.y, action.downTimeMs)
                 } else if (activePassThroughDrag) {
                     activePassThroughDrag = false
-                    val startX = fallbackDragStartX
-                    val startY = fallbackDragStartY
-                    fallbackDragStartX = null
-                    fallbackDragStartY = null
+                    val startX = passThroughDragStartX
+                    val startY = passThroughDragStartY
+                    passThroughDragStartX = null
+                    passThroughDragStartY = null
                     if (startX != null && startY != null) {
                         val durationMs = (SystemClock.uptimeMillis() - action.downTimeMs).coerceIn(140L, 650L)
                         inputBackend?.replayInterpolatedDrag(startX, startY, action.x, action.y, durationMs)
-                    }
-                } else {
-                    val startX = fallbackDragStartX
-                    val startY = fallbackDragStartY
-                    fallbackDragStartX = null
-                    fallbackDragStartY = null
-                    if (startX != null && startY != null) {
-                        val durationMs = (SystemClock.uptimeMillis() - action.downTimeMs).coerceIn(120L, 1000L)
-                        inputBackend?.fallbackSwipe(startX, startY, action.x, action.y, durationMs)
                     }
                 }
             }
@@ -287,29 +298,19 @@ class InputInjectionBridge(
                     )
                 }
 
+                val hit = hitTestRegistry.hitTest(action.x, action.y)
                 val backend = inputBackend ?: return
-                if (backend.isShizukuReady) {
+                if (hit == null && backend.isDaemonReady) {
+                    // OverlayTrackpadController shrinks captureView bounds during scroll instead of
+                    // toggling FLAG_NOT_TOUCHABLE mid-gesture.
                     backend.injectScroll(action.x, action.y, action.vDelta, action.hDelta)
-                } else {
-                    dispatchFallbackScroll(backend, action.x, action.y, action.vDelta)
                 }
             }
+
+            TrackpadAction.ThreeFingerTap -> {
+                onThreeFingerTap?.invoke()
+            }
         }
-    }
-
-    private fun dispatchFallbackScroll(backend: InputBackend, x: Float, y: Float, vDelta: Float) {
-        pendingFallbackScrollV += vDelta
-        val nowMs = SystemClock.uptimeMillis()
-        if (abs(pendingFallbackScrollV) < FALLBACK_SCROLL_THRESHOLD) return
-        if (nowMs - lastFallbackScrollMs < FALLBACK_SCROLL_MIN_INTERVAL_MS) return
-
-        val swipeDistance = (pendingFallbackScrollV * FALLBACK_SCROLL_PX_PER_UNIT).coerceIn(-420f, 420f)
-        pendingFallbackScrollV = 0f
-        lastFallbackScrollMs = nowMs
-
-        val startY = y.coerceAtLeast(1f)
-        val endY = (startY + swipeDistance).coerceAtLeast(1f)
-        backend.fallbackSwipe(x.coerceAtLeast(1f), startY, x.coerceAtLeast(1f), endY, FALLBACK_SCROLL_DURATION_MS)
     }
 
     private fun shapeForHoverContext(context: HoverContext): CursorShape = when (context) {
@@ -322,9 +323,6 @@ class InputInjectionBridge(
 
     private companion object {
         const val PASS_THROUGH_CLICK_MS = 110L
-        const val FALLBACK_SCROLL_THRESHOLD = 0.8f
-        const val FALLBACK_SCROLL_MIN_INTERVAL_MS = 90L
-        const val FALLBACK_SCROLL_PX_PER_UNIT = 72f
-        const val FALLBACK_SCROLL_DURATION_MS = 120L
+        const val PASS_THROUGH_DOUBLE_CLICK_MS = 220L
     }
 }

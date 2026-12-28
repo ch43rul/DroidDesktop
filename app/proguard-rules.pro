@@ -1,14 +1,19 @@
-# Keep AIDL interfaces and Shizuku UserService entry points
--keep class com.droiddesktop.launcher.shizuku.** { *; }
--keep class com.droiddesktop.launcher.shizuku.IDroidDesktopShellService { *; }
--keep class com.droiddesktop.launcher.shizuku.IDroidDesktopShellService$Stub { *; }
--keep class com.droiddesktop.launcher.shizuku.IDroidDesktopShellService$Stub$Proxy { *; }
--keep class com.droiddesktop.launcher.shizuku.DroidDesktopShellService { *; }
+# Keep UID 2000 local daemon entry point (loaded by app_process from base.apk)
+-keep class com.droiddesktop.launcher.daemon.** { *; }
 
-# Keep Shizuku & HiddenApiBypass
--keep class rikka.shizuku.** { *; }
--dontwarn rikka.shizuku.**
+# Keep libadb-android, SPAKE2 native JNI, Conscrypt, sun-security-android & HiddenApiBypass
+-keep class io.github.muntashirakon.adb.** { *; }
+-keep class io.github.muntashirakon.crypto.spake2.** { *; }
+-keep class android.sun.security.** { *; }
+-keep class android.sun.misc.** { *; }
+-keep class org.conscrypt.** { *; }
 -keep class org.lsposed.hiddenapibypass.** { *; }
+-dontwarn android.sun.**
+-dontwarn org.apache.harmony.**
+-dontwarn com.android.org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.conscrypt.**
+-dontwarn io.github.muntashirakon.**
 
 # Keep DataStore & Kotlin metadata
 -keep class androidx.datastore.** { *; }
