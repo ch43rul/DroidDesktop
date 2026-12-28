@@ -1,0 +1,45 @@
+name: Build DroidDesktop Android (.apk)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant Execute Permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run Android Unit Tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Build Debug & Release APKs
+        run: ./gradlew assembleDebug assembleRelease --no-daemon
+
+      - name: Prepare APK Artifacts
+        run: |
+          mkdir -p dist-apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist-apk/DroidDesktop-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk dist-apk/DroidDesktop-release.apk
+
+      - name: Upload DroidDesktop Android APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DroidDesktop-Android-APK
+          path: |
+            dist-apk/DroidDesktop-debug.apk
+            dist-apk/DroidDesktop-release.apk

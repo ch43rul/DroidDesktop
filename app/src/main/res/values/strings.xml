@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DroidDesktop</string>
+    <string name="tab_home">Canva Home</string>
+    <string name="mode_trackpad">X11 Pad</string>
+    <string name="mode_otg">OTG Desktop</string>
+    <string name="mode_touch">Sentuh</string>
+    <string name="workspace_canva">Canva Studio</string>
+    <string name="workspace_browser">Desktop Browser</string>
+</resources>
