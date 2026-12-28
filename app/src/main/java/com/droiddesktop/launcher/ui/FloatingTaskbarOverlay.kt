@@ -1,6 +1,7 @@
 package com.droiddesktop.launcher.ui
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.net.ConnectivityManager
@@ -9,7 +10,9 @@ import android.os.BatteryManager
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -18,12 +21,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -103,12 +104,22 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
+private data class PopupUiSnapshot(
+    val startOpen: Boolean = false,
+    val controlOpen: Boolean = false,
+    val contextMenu: ContextMenuRequest? = null
+) {
+    val anyVisible: Boolean
+        get() = startOpen || controlOpen || contextMenu != null
+}
+
 /**
- * Persistent Windows 11-style floating Liquid Glass Taskbar overlay occupying 95% of display
- * width (2.5% empty margin left & right), floating 8dp above the bottom edge.
+ * Compact persistent floating Liquid Glass Taskbar overlay occupying 95% of display width,
+ * positioned strictly above Android's navigation bar using live system bar insets.
  *
- * Also hosts a lightweight on-demand popup overlay window so Start Menu, Control Panel, and
- * right-click Context Menu render cleanly on top of tiled 3rd-party applications.
+ * Also hosts a card-sized (`WRAP_CONTENT`) on-demand popup overlay window using
+ * `FLAG_WATCH_OUTSIDE_TOUCH` so Start Menu, Control Panel, and Context Menu never block
+ * underlying apps or Android's navigation bar.
  */
 class FloatingTaskbarOverlay(
     private val context: Context,
@@ -127,8 +138,7 @@ class FloatingTaskbarOverlay(
     private var popupObserverJob: Job? = null
 
     private var isHiddenForWizard = false
-    private var lastPopupVisible = false
-    private var lastPopupFocusable = false
+    private var lastPopupSnapshot = PopupUiSnapshot()
 
     private var lastDisplayWidth = 1080
     private var lastDisplayHeight = 2400
@@ -140,7 +150,10 @@ class FloatingTaskbarOverlay(
         get() = _isAttachedFlow.value
 
     val taskbarReservedBottomPx: Int
-        get() = Companion.taskbarReservedBottomPx(context.resources.displayMetrics.density)
+        get() = Companion.taskbarReservedBottomPx(
+            context.resources.displayMetrics.density,
+            readSystemNavBarBottomPx(context, windowManager)
+        )
 
     fun attach(windowManager: WindowManager) {
         runOnMain {
@@ -156,11 +169,19 @@ class FloatingTaskbarOverlay(
 
             val overlayType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
-            // 1) Popup host window (added BEFORE taskbar so taskbar pill stays reachable above scrim)
+            // 1) Card-sized popup host window (added BEFORE taskbar so taskbar stays reachable)
             val pOwner = OverlayLifecycleOwner()
             val pView = ComposeView(context).apply {
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
                 visibility = View.GONE
+                setOnTouchListener { _, ev ->
+                    if (ev.action == MotionEvent.ACTION_OUTSIDE) {
+                        container.dismissAllPopups()
+                        true
+                    } else {
+                        false
+                    }
+                }
                 setContent {
                     DroidDesktopTheme {
                         TaskbarPopupHostContent(container = container)
@@ -181,7 +202,7 @@ class FloatingTaskbarOverlay(
                 pOwner.destroy()
             }
 
-            // 2) Main 95% floating taskbar pill window
+            // 2) Main 95% compact floating taskbar pill window
             val owner = OverlayLifecycleOwner()
             val view = ComposeView(context).apply {
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
@@ -196,7 +217,7 @@ class FloatingTaskbarOverlay(
             val params = createTaskbarLayoutParams(
                 windowType = overlayType,
                 displayWidth = lastDisplayWidth,
-                displayHeight = lastDisplayHeight
+                navBarBottomPx = readSystemNavBarBottomPx(context, windowManager)
             )
             if (isHiddenForWizard) {
                 params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -245,22 +266,24 @@ class FloatingTaskbarOverlay(
                     tOwner?.onPause()
                     runCatching { wm.updateViewLayout(tView, tParams) }
                 }
-                updatePopupWindowState(visible = false, focusableForSearch = false)
+                updatePopupWindowState(PopupUiSnapshot())
                 container.hitTestRegistry.unregisterByPrefix("taskbar:")
                 container.hitTestRegistry.unregisterByPrefix("popup:")
+                container.hitTestRegistry.unregisterByPrefix("context:")
             } else {
                 if (tView != null && tParams != null) {
                     val density = context.resources.displayMetrics.density
+                    val navBarBottomPx = readSystemNavBarBottomPx(context, wm)
                     tParams.flags = tParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                     tParams.width = (lastDisplayWidth * TASKBAR_WIDTH_FRACTION).roundToInt().coerceAtLeast(240)
                     tParams.height = (TASKBAR_HEIGHT_DP * density).roundToInt()
                     tParams.x = 0
-                    tParams.y = (TASKBAR_BOTTOM_MARGIN_DP * density).roundToInt()
+                    tParams.y = navBarBottomPx + (TASKBAR_BOTTOM_MARGIN_DP * density).roundToInt()
                     tView.visibility = View.VISIBLE
                     tOwner?.onResume()
                     runCatching { wm.updateViewLayout(tView, tParams) }
                 }
-                updatePopupWindowState(lastPopupVisible, lastPopupFocusable)
+                updatePopupWindowState(lastPopupSnapshot)
                 container.bringCursorToFront()
             }
         }
@@ -272,6 +295,7 @@ class FloatingTaskbarOverlay(
             lastDisplayHeight = heightPx.coerceAtLeast(320)
             val wm = windowManager ?: return@runOnMain
             val density = context.resources.displayMetrics.density
+            val navBarBottomPx = readSystemNavBarBottomPx(context, wm)
 
             val tView = taskbarView
             val tParams = taskbarParams
@@ -279,18 +303,12 @@ class FloatingTaskbarOverlay(
                 tParams.width = (lastDisplayWidth * TASKBAR_WIDTH_FRACTION).roundToInt().coerceAtLeast(240)
                 tParams.height = (TASKBAR_HEIGHT_DP * density).roundToInt()
                 tParams.x = 0
-                tParams.y = (TASKBAR_BOTTOM_MARGIN_DP * density).roundToInt()
+                tParams.y = navBarBottomPx + (TASKBAR_BOTTOM_MARGIN_DP * density).roundToInt()
                 runCatching { wm.updateViewLayout(tView, tParams) }
             }
 
-            val pView = popupView
-            val pParams = popupParams
-            if (pView != null && pParams != null) {
-                pParams.width = lastDisplayWidth
-                pParams.height = lastDisplayHeight
-                pParams.x = 0
-                pParams.y = 0
-                runCatching { wm.updateViewLayout(pView, pParams) }
+            if (!isHiddenForWizard && lastPopupSnapshot.anyVisible) {
+                updatePopupWindowState(lastPopupSnapshot)
             }
         }
     }
@@ -324,6 +342,7 @@ class FloatingTaskbarOverlay(
         _isAttachedFlow.value = false
         container.hitTestRegistry.unregisterByPrefix("taskbar:")
         container.hitTestRegistry.unregisterByPrefix("popup:")
+        container.hitTestRegistry.unregisterByPrefix("context:")
     }
 
     private fun observePopupVisibility() {
@@ -334,27 +353,66 @@ class FloatingTaskbarOverlay(
                 container.isControlPanelOpen,
                 container.contextMenuState
             ) { startOpen, controlOpen, ctx ->
-                Triple(startOpen || controlOpen || ctx != null, startOpen, ctx != null)
-            }.collect { (anyVisible, needsFocus, _) ->
-                lastPopupVisible = anyVisible
-                lastPopupFocusable = needsFocus
+                PopupUiSnapshot(startOpen = startOpen, controlOpen = controlOpen, contextMenu = ctx)
+            }.collect { snapshot ->
+                lastPopupSnapshot = snapshot
                 if (isHiddenForWizard) {
-                    updatePopupWindowState(visible = false, focusableForSearch = false)
+                    updatePopupWindowState(PopupUiSnapshot())
                 } else {
-                    updatePopupWindowState(anyVisible, needsFocus)
+                    updatePopupWindowState(snapshot)
                 }
             }
         }
     }
 
-    private fun updatePopupWindowState(visible: Boolean, focusableForSearch: Boolean) {
+    private fun updatePopupWindowState(snapshot: PopupUiSnapshot) {
         val wm = windowManager ?: return
         val pView = popupView ?: return
         val pParams = popupParams ?: return
         val pOwner = popupOwner ?: return
 
         val wasVisible = pView.visibility == View.VISIBLE
-        if (visible) {
+        if (snapshot.anyVisible) {
+            val density = context.resources.displayMetrics.density
+            val navBarBottomPx = readSystemNavBarBottomPx(context, wm)
+            val sideInsetPx = (lastDisplayWidth * 0.025f).roundToInt().coerceAtLeast((8f * density).roundToInt())
+            val popupBottomOffsetPx = navBarBottomPx +
+                ((TASKBAR_HEIGHT_DP + TASKBAR_BOTTOM_MARGIN_DP + 6f) * density).roundToInt()
+
+            val focusableForSearch: Boolean
+            when {
+                snapshot.contextMenu != null -> {
+                    val bounds = computeContextMenuBounds(
+                        snapshot.contextMenu,
+                        lastDisplayWidth,
+                        lastDisplayHeight,
+                        density
+                    )
+                    pParams.gravity = Gravity.TOP or Gravity.START
+                    pParams.width = bounds.width
+                    pParams.height = WindowManager.LayoutParams.WRAP_CONTENT
+                    pParams.x = bounds.left
+                    pParams.y = bounds.top
+                    focusableForSearch = false
+                }
+                snapshot.startOpen -> {
+                    pParams.gravity = Gravity.BOTTOM or Gravity.START
+                    pParams.width = WindowManager.LayoutParams.WRAP_CONTENT
+                    pParams.height = WindowManager.LayoutParams.WRAP_CONTENT
+                    pParams.x = sideInsetPx
+                    pParams.y = popupBottomOffsetPx
+                    focusableForSearch = true
+                }
+                else -> {
+                    pParams.gravity = Gravity.BOTTOM or Gravity.END
+                    pParams.width = WindowManager.LayoutParams.WRAP_CONTENT
+                    pParams.height = WindowManager.LayoutParams.WRAP_CONTENT
+                    pParams.x = sideInsetPx
+                    pParams.y = popupBottomOffsetPx
+                    focusableForSearch = false
+                }
+            }
+
             pParams.flags = pParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
             pParams.flags = if (focusableForSearch) {
                 pParams.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
@@ -364,14 +422,17 @@ class FloatingTaskbarOverlay(
             pView.visibility = View.VISIBLE
             pOwner.onResume()
         } else {
+            pParams.width = WindowManager.LayoutParams.WRAP_CONTENT
+            pParams.height = WindowManager.LayoutParams.WRAP_CONTENT
             pParams.flags = pParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
             pView.visibility = View.GONE
             pOwner.onPause()
             container.hitTestRegistry.unregisterByPrefix("popup:")
+            container.hitTestRegistry.unregisterByPrefix("context:")
         }
         runCatching { wm.updateViewLayout(pView, pParams) }
-        if (visible && !wasVisible) {
+        if (snapshot.anyVisible && !wasVisible) {
             container.bringCursorToFront()
         }
     }
@@ -379,46 +440,50 @@ class FloatingTaskbarOverlay(
     private fun createTaskbarLayoutParams(
         windowType: Int,
         displayWidth: Int,
-        displayHeight: Int
+        navBarBottomPx: Int
     ): WindowManager.LayoutParams {
         val density = context.resources.displayMetrics.density
         val pillWidth = (displayWidth * TASKBAR_WIDTH_FRACTION).roundToInt().coerceAtLeast(240)
         val pillHeight = (TASKBAR_HEIGHT_DP * density).roundToInt()
-        val bottomMargin = (TASKBAR_BOTTOM_MARGIN_DP * density).roundToInt()
+        val bottomOffset = navBarBottomPx + (TASKBAR_BOTTOM_MARGIN_DP * density).roundToInt()
         val params = WindowManager.LayoutParams(
             pillWidth,
             pillHeight,
             windowType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             x = 0
-            y = bottomMargin
+            y = bottomOffset
+            fitInsetsTypes = 0
+            fitInsetsSides = 0
             layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             title = "DroidDesktopTaskbar"
         }
-        applyCrossWindowBlur(params, 26)
+        applyCrossWindowBlur(params, 22)
         return params
     }
 
     private fun createPopupLayoutParams(windowType: Int): WindowManager.LayoutParams {
         return WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             windowType,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
+            gravity = Gravity.BOTTOM or Gravity.START
+            fitInsetsTypes = 0
+            fitInsetsSides = 0
             layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             title = "DroidDesktopPopups"
@@ -434,13 +499,27 @@ class FloatingTaskbarOverlay(
     }
 
     companion object {
-        const val TASKBAR_HEIGHT_DP = 56f
-        const val TASKBAR_BOTTOM_MARGIN_DP = 8f
-        const val TASKBAR_EXTRA_CLEARANCE_DP = 8f
+        const val TASKBAR_HEIGHT_DP = 40f
+        const val TASKBAR_BOTTOM_MARGIN_DP = 4f
+        const val TASKBAR_EXTRA_CLEARANCE_DP = 4f
+        const val TASKBAR_CORNER_RADIUS_DP = 18f
         const val TASKBAR_WIDTH_FRACTION = 0.95f
 
-        fun taskbarReservedBottomPx(density: Float): Int =
-            ((TASKBAR_HEIGHT_DP + TASKBAR_BOTTOM_MARGIN_DP + TASKBAR_EXTRA_CLEARANCE_DP) * density).roundToInt()
+        fun readSystemNavBarBottomPx(context: Context, windowManager: WindowManager? = null): Int {
+            val wm = windowManager ?: context.getSystemService(WindowManager::class.java)
+            val inset = wm?.let {
+                runCatching {
+                    it.currentWindowMetrics.windowInsets
+                        .getInsets(WindowInsets.Type.navigationBars())
+                        .bottom
+                }.getOrDefault(0)
+            } ?: 0
+            return inset.coerceAtLeast(0)
+        }
+
+        fun taskbarReservedBottomPx(density: Float, navBarBottomPx: Int = 0): Int =
+            navBarBottomPx.coerceAtLeast(0) +
+                ((TASKBAR_HEIGHT_DP + TASKBAR_BOTTOM_MARGIN_DP + TASKBAR_EXTRA_CLEARANCE_DP) * density).roundToInt()
     }
 }
 
@@ -452,70 +531,33 @@ private fun TaskbarPopupHostContent(container: AppContainer) {
     val displaySize by container.currentDisplaySize.collectAsState()
     val context = LocalContext.current
 
-    if (!startOpen && !controlOpen && contextMenu == null) return
-
-    val density = context.resources.displayMetrics.density
-    val sideInsetDp = ((displaySize.first / density) * 0.025f).coerceAtLeast(8f).dp
-    val bottomInsetDp = (FloatingTaskbarOverlay.TASKBAR_HEIGHT_DP +
-        FloatingTaskbarOverlay.TASKBAR_BOTTOM_MARGIN_DP + 10f).dp
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                val rect = PixelRect(
-                    pos.x.roundToInt(),
-                    pos.y.roundToInt(),
-                    (pos.x + coords.size.width).roundToInt(),
-                    (pos.y + coords.size.height).roundToInt()
-                )
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = "popup:scrim",
-                        rect = rect,
-                        zLayer = AppContainer.Z_POPUP - 1,
-                        hoverContext = HoverContext.DEFAULT,
-                        onClick = { container.dismissAllPopups() }
-                    )
-                )
-            }
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { container.dismissAllPopups() }
-    ) {
-        if (startOpen) {
-            StartMenuOverlay(
-                container = container,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = sideInsetDp, bottom = bottomInsetDp)
-            )
-        }
-        if (controlOpen) {
-            ControlPanelOverlay(
-                container = container,
-                onPickGalleryWallpaper = {
-                    container.dismissAllPopups()
-                    val intent = android.content.Intent(context, DesktopActivity::class.java).apply {
-                        action = DesktopActivity.ACTION_PICK_WALLPAPER
-                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    }
-                    runCatching { context.startActivity(intent) }
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = sideInsetDp, bottom = bottomInsetDp)
-            )
-        }
-        contextMenu?.let { req ->
+    when {
+        contextMenu != null -> {
+            val req = contextMenu ?: return
             DesktopContextMenu(
                 request = req,
                 screenWidthPx = displaySize.first,
                 screenHeightPx = displaySize.second,
                 shaderEngine = container.shaderEngine,
-                onDismiss = { container.dismissContextMenu() }
+                onDismiss = { container.dismissContextMenu() },
+                useOwnOffset = false,
+                container = container
+            )
+        }
+        startOpen -> {
+            StartMenuOverlay(container = container)
+        }
+        controlOpen -> {
+            ControlPanelOverlay(
+                container = container,
+                onPickGalleryWallpaper = {
+                    container.dismissAllPopups()
+                    val intent = Intent(context, DesktopActivity::class.java).apply {
+                        action = DesktopActivity.ACTION_PICK_WALLPAPER
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                    runCatching { context.startActivity(intent) }
+                }
             )
         }
     }
@@ -530,7 +572,7 @@ private data class TaskbarAppEntry(
 )
 
 /**
- * Reusable 95%-width floating Liquid Glass Taskbar pill UI.
+ * Reusable compact 95%-width floating Liquid Glass Taskbar pill UI.
  * Used both inside [FloatingTaskbarOverlay]'s system window and as an embedded fallback
  * inside [DesktopCanvas] when overlay permission has not yet been granted.
  */
@@ -604,19 +646,21 @@ fun TaskbarPillContent(
         }
     }
 
+    val cornerRadius = FloatingTaskbarOverlay.TASKBAR_CORNER_RADIUS_DP.dp
+
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(FloatingTaskbarOverlay.TASKBAR_HEIGHT_DP.dp)
             .liquidGlass(
                 shaderEngine = container.shaderEngine,
-                cornerRadius = 24.dp,
+                cornerRadius = cornerRadius,
                 tintColor = GlassPalette.GlassSurfaceElevated,
-                borderWidth = 1.dp,
+                borderWidth = 0.85.dp,
                 elevationShadow = true
             )
-            .clip(RoundedCornerShape(24.dp))
-            .background(GlassPalette.DeepObsidian.copy(alpha = 0.42f))
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(GlassPalette.DeepObsidian.copy(alpha = 0.46f))
             .onGloballyPositioned { coords ->
                 val pos = coords.positionOnScreen()
                 container.hitTestRegistry.register(
@@ -633,12 +677,12 @@ fun TaskbarPillContent(
                     )
                 )
             }
-            .padding(horizontal = 8.dp)
+            .padding(horizontal = 6.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxSize(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             // --- LEFT: Start Button ---
             StartEmblemButton(
@@ -666,7 +710,7 @@ fun TaskbarPillContent(
                     .fillMaxHeight()
                     .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 taskbarEntries.forEach { entry ->
                     val isFocused = entry.window != null &&
@@ -680,17 +724,16 @@ fun TaskbarPillContent(
                 }
             }
 
-            // --- RIGHT: System Tray ---
+            // --- RIGHT: Compact System Tray ---
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 6.dp)
+                horizontalArrangement = Arrangement.spacedBy(if (isCompact) 3.dp else 4.dp)
             ) {
-                // Status tray pill (Daemon dot, OTG indicator, Trackpad/Touch, Wi-Fi, Battery, RAM)
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(RoundedCornerShape(10.dp))
                         .background(Color.White.copy(alpha = 0.06f))
-                        .border(0.5.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(14.dp))
+                        .border(0.5.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(10.dp))
                         .onGloballyPositioned { coords ->
                             val pos = coords.positionOnScreen()
                             container.hitTestRegistry.register(
@@ -709,13 +752,13 @@ fun TaskbarPillContent(
                             )
                         }
                         .clickable { container.toggleControlPanel() }
-                        .padding(horizontal = if (isCompact) 6.dp else 8.dp, vertical = 6.dp),
+                        .padding(horizontal = if (isCompact) 4.dp else 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(if (isCompact) 3.dp else 4.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(7.dp)
+                            .size(6.dp)
                             .clip(CircleShape)
                             .background(daemonStatusColor)
                     )
@@ -724,7 +767,7 @@ fun TaskbarPillContent(
                             imageVector = Icons.Rounded.Usb,
                             contentDescription = "Mouse OTG aktif",
                             tint = GlassPalette.PrismEmerald,
-                            modifier = Modifier.size(13.dp)
+                            modifier = Modifier.size(11.dp)
                         )
                     }
                     Icon(
@@ -735,41 +778,43 @@ fun TaskbarPillContent(
                             settings.trackpadEnabled -> GlassPalette.PrismCyan
                             else -> GlassPalette.TextSecondary
                         },
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier.size(12.dp)
                     )
                     if (!isCompact) {
                         Icon(
                             imageVector = Icons.Rounded.Wifi,
                             contentDescription = "Wi-Fi",
                             tint = if (wifiOn) GlassPalette.TextPrimary else GlassPalette.TextMuted,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(12.dp)
                         )
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        horizontalArrangement = Arrangement.spacedBy(1.5.dp)
                     ) {
                         if (!isCompact) {
                             Icon(
                                 imageVector = Icons.Rounded.BatteryFull,
                                 contentDescription = "Baterai",
                                 tint = if (batteryPct <= 20) GlassPalette.PrismRose else GlassPalette.PrismEmerald,
-                                modifier = Modifier.size(13.dp)
+                                modifier = Modifier.size(11.dp)
                             )
                         }
                         Text(
                             text = "$batteryPct%",
                             color = GlassPalette.TextSecondary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Medium
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
                         )
                     }
                     if (!isCompact) {
                         Text(
                             text = "${availRamMb}M",
                             color = if (underPressure) GlassPalette.PrismAmber else GlassPalette.TextMuted,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
                         )
                     }
                 }
@@ -777,17 +822,17 @@ fun TaskbarPillContent(
                 // Control Panel button
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .size(26.dp)
+                        .clip(RoundedCornerShape(9.dp))
                         .background(
                             if (controlOpen) GlassPalette.PrismCyan.copy(alpha = 0.25f)
                             else Color.White.copy(alpha = 0.08f)
                         )
                         .border(
-                            0.75.dp,
+                            0.65.dp,
                             if (controlOpen) GlassPalette.PrismCyan.copy(alpha = 0.72f)
                             else GlassPalette.GlassBorderSubtle,
-                            RoundedCornerShape(12.dp)
+                            RoundedCornerShape(9.dp)
                         )
                         .onGloballyPositioned { coords ->
                             val pos = coords.positionOnScreen()
@@ -813,29 +858,32 @@ fun TaskbarPillContent(
                         imageVector = Icons.Rounded.Tune,
                         contentDescription = "Control Panel",
                         tint = if (controlOpen) GlassPalette.PrismCyan else GlassPalette.TextPrimary,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(13.dp)
                     )
                 }
 
-                // Clock & Date
+                // Compact Clock & Date
                 Column(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .clickable { container.toggleControlPanel() }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                    horizontalAlignment = Alignment.End
+                        .padding(horizontal = 3.dp, vertical = 1.dp),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy((-1).dp)
                 ) {
                     Text(
                         text = clockText,
                         color = GlassPalette.TextPrimary,
-                        fontSize = 11.5.sp,
+                        fontSize = 9.5.sp,
+                        lineHeight = 10.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1
                     )
                     Text(
                         text = dateText,
                         color = GlassPalette.TextMuted,
-                        fontSize = 9.sp,
+                        fontSize = 7.5.sp,
+                        lineHeight = 8.5.sp,
                         maxLines = 1
                     )
                 }
@@ -843,19 +891,19 @@ fun TaskbarPillContent(
                 // Show Desktop glass sliver
                 Box(
                     modifier = Modifier
-                        .width(10.dp)
-                        .height(34.dp)
-                        .clip(RoundedCornerShape(5.dp))
+                        .width(4.dp)
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(2.dp))
                         .background(
                             Brush.verticalGradient(
                                 listOf(
-                                    GlassPalette.GlassBorderHighlight.copy(alpha = 0.42f),
-                                    GlassPalette.PrismCyan.copy(alpha = 0.18f),
-                                    GlassPalette.GlassBorderSubtle.copy(alpha = 0.25f)
+                                    GlassPalette.GlassBorderHighlight.copy(alpha = 0.48f),
+                                    GlassPalette.PrismCyan.copy(alpha = 0.22f),
+                                    GlassPalette.GlassBorderSubtle.copy(alpha = 0.28f)
                                 )
                             )
                         )
-                        .border(0.5.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(5.dp))
+                        .border(0.5.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(2.dp))
                         .onGloballyPositioned { coords ->
                             val pos = coords.positionOnScreen()
                             container.hitTestRegistry.register(
@@ -888,8 +936,8 @@ private fun StartEmblemButton(
 ) {
     Box(
         modifier = Modifier
-            .size(38.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .size(28.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(
                 if (active) {
                     Brush.linearGradient(
@@ -908,9 +956,9 @@ private fun StartEmblemButton(
                 }
             )
             .border(
-                1.dp,
+                0.85.dp,
                 if (active) GlassPalette.PrismCyan else GlassPalette.GlassBorderHighlight.copy(alpha = 0.55f),
-                RoundedCornerShape(14.dp)
+                RoundedCornerShape(10.dp)
             )
             .onGloballyPositioned { coords ->
                 val pos = coords.positionOnScreen()
@@ -932,33 +980,33 @@ private fun StartEmblemButton(
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        // Minimal 4-pane luminous Liquid Glass desktop emblem
-        Column(verticalArrangement = Arrangement.spacedBy(2.5.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(2.5.dp)) {
+        // Minimal 15dp 4-pane luminous Liquid Glass desktop emblem
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 Box(
                     Modifier
-                        .size(7.dp)
-                        .clip(RoundedCornerShape(2.dp))
+                        .size(6.5.dp)
+                        .clip(RoundedCornerShape(1.5.dp))
                         .background(GlassPalette.PrismCyan)
                 )
                 Box(
                     Modifier
-                        .size(7.dp)
-                        .clip(RoundedCornerShape(2.dp))
+                        .size(6.5.dp)
+                        .clip(RoundedCornerShape(1.5.dp))
                         .background(GlassPalette.PrismBlue)
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(2.5.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 Box(
                     Modifier
-                        .size(7.dp)
-                        .clip(RoundedCornerShape(2.dp))
+                        .size(6.5.dp)
+                        .clip(RoundedCornerShape(1.5.dp))
                         .background(GlassPalette.PrismBlue.copy(alpha = 0.85f))
                 )
                 Box(
                     Modifier
-                        .size(7.dp)
-                        .clip(RoundedCornerShape(2.dp))
+                        .size(6.5.dp)
+                        .clip(RoundedCornerShape(1.5.dp))
                         .background(GlassPalette.PrismViolet)
                 )
             }
@@ -985,10 +1033,10 @@ private fun LayoutSwitcherChip(
     }
     Row(
         modifier = Modifier
-            .height(34.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .height(26.dp)
+            .clip(RoundedCornerShape(9.dp))
             .background(Color.White.copy(alpha = 0.08f))
-            .border(0.75.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(12.dp))
+            .border(0.65.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(9.dp))
             .onGloballyPositioned { coords ->
                 val pos = coords.positionOnScreen()
                 container.hitTestRegistry.register(
@@ -1007,21 +1055,21 @@ private fun LayoutSwitcherChip(
                 )
             }
             .clickable(onClick = onClick)
-            .padding(horizontal = if (compact) 7.dp else 9.dp),
+            .padding(horizontal = if (compact) 5.dp else 7.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = mode.displayName,
             tint = GlassPalette.PrismCyan,
-            modifier = Modifier.size(14.dp)
+            modifier = Modifier.size(12.dp)
         )
         if (!compact) {
             Text(
                 text = shortLabel,
                 color = GlassPalette.TextPrimary,
-                fontSize = 11.sp,
+                fontSize = 9.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -1071,7 +1119,7 @@ private fun TaskbarAppIcon(
         if (win != null) {
             actions.add(
                 ContextMenuAction(
-                    label = if (win.isMaximized) "Restore Ukuran" else "Maximize",
+                    label = if (win.isMaximized) "Restore" else "Maximize",
                     icon = if (win.isMaximized) Icons.Rounded.FilterNone else Icons.Rounded.CropSquare,
                     onClick = { container.tilingCoordinator.toggleMaximizeWindow(win.id) }
                 )
@@ -1088,7 +1136,7 @@ private fun TaskbarAppIcon(
             )
             actions.add(
                 ContextMenuAction(
-                    label = "Tutup Window",
+                    label = "Tutup",
                     icon = Icons.Rounded.Close,
                     isDestructive = true,
                     onClick = { container.tilingCoordinator.closeWindow(win.id) }
@@ -1097,7 +1145,7 @@ private fun TaskbarAppIcon(
         }
         actions.add(
             ContextMenuAction(
-                label = if (entry.isPinned) "Unpin dari Taskbar" else "Pin ke Taskbar",
+                label = if (entry.isPinned) "Unpin" else "Pin Taskbar",
                 icon = Icons.Rounded.PushPin,
                 onClick = { container.settingsStore.togglePinPackage(entry.packageName) }
             )
@@ -1105,7 +1153,7 @@ private fun TaskbarAppIcon(
         container.showContextMenu(
             ContextMenuRequest(
                 x = lastCenter.first,
-                y = lastCenter.second - 160f,
+                y = lastCenter.second - 132f,
                 title = entry.label,
                 actions = actions
             )
@@ -1120,8 +1168,8 @@ private fun TaskbarAppIcon(
 
     Box(
         modifier = Modifier
-            .size(40.dp)
-            .clip(RoundedCornerShape(13.dp))
+            .size(28.dp)
+            .clip(RoundedCornerShape(9.dp))
             .background(
                 when {
                     isFocused -> GlassPalette.PrismCyan.copy(alpha = 0.24f)
@@ -1130,9 +1178,9 @@ private fun TaskbarAppIcon(
                 }
             )
             .border(
-                width = if (isFocused) 1.dp else 0.dp,
+                width = if (isFocused) 0.85.dp else 0.dp,
                 color = if (isFocused) GlassPalette.PrismCyan.copy(alpha = 0.72f) else Color.Transparent,
-                shape = RoundedCornerShape(13.dp)
+                shape = RoundedCornerShape(9.dp)
             )
             .onGloballyPositioned { coords ->
                 val pos = coords.positionOnScreen()
@@ -1143,7 +1191,6 @@ private fun TaskbarAppIcon(
                     (pos.y + coords.size.height).roundToInt()
                 )
                 lastCenter = rect.centerX to rect.centerY
-                // Report live taskbar icon center so Genie Effect warps directly to this icon.
                 container.tilingCoordinator.registerTaskbarIconCenter(
                     entry.packageName,
                     rect.centerX,
@@ -1172,34 +1219,33 @@ private fun TaskbarAppIcon(
                 contentDescription = entry.label,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(26.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .size(20.dp)
+                    .clip(RoundedCornerShape(6.dp))
             )
         } else {
             Box(
                 modifier = Modifier
-                    .size(26.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .size(20.dp)
+                    .clip(RoundedCornerShape(6.dp))
                     .background(GlassPalette.GlassSurfaceElevated),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = entry.label.take(1).uppercase(Locale.ROOT),
                     color = GlassPalette.PrismCyan,
-                    fontSize = 12.sp,
+                    fontSize = 9.5.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
         }
 
-        // Running / Minimized / Active bottom pill indicator
         if (entry.window != null) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 2.dp)
-                    .width(if (isFocused) 16.dp else if (!entry.window.isMinimized) 10.dp else 4.dp)
-                    .height(3.dp)
+                    .padding(bottom = 1.5.dp)
+                    .width(if (isFocused) 10.dp else if (!entry.window.isMinimized) 6.dp else 3.dp)
+                    .height(2.dp)
                     .clip(CircleShape)
                     .background(
                         when {

@@ -1,8 +1,11 @@
 package com.droiddesktop.launcher.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -15,8 +18,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.droiddesktop.launcher.DroidDesktopApp
 import com.droiddesktop.launcher.core.AppContainer
@@ -24,9 +27,9 @@ import com.droiddesktop.launcher.shader.WallpaperMode
 import com.droiddesktop.launcher.ui.theme.DroidDesktopTheme
 
 /**
- * Fullscreen edge-to-edge HOME launcher activity hosting [DesktopCanvas], handling
- * auto-rotate re-tiling immediately via [onConfigurationChanged], and coordinating the
- * gallery wallpaper document picker and [DesktopOverlayForegroundService].
+ * Fullscreen edge-to-edge HOME launcher activity hosting [DesktopCanvas], preserving
+ * Android's system navigation bar (translucent edge-to-edge), requesting notification
+ * permission once for Heads-Up Wireless Debugging pairing, and updating metrics on rotation.
  */
 class DesktopActivity : ComponentActivity() {
 
@@ -47,6 +50,10 @@ class DesktopActivity : ComponentActivity() {
         }
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* SetupWizard status chips refresh automatically on resume / recomposition. */ }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         container = (application as DroidDesktopApp).container
@@ -56,8 +63,7 @@ class DesktopActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
-        hideSystemNavigationBar()
+        configureTranslucentSystemBars()
 
         // Start foreground overlay service, load apps, OTG monitor, and built-in ADB daemon bridge.
         DesktopOverlayForegroundService.start(this)
@@ -66,6 +72,9 @@ class DesktopActivity : ComponentActivity() {
         container.daemonBridge.refreshDeveloperModeStatus()
         container.otgDeviceMonitor.start()
         container.attachOverlaysIfPermitted(getSystemService(WindowManager::class.java))
+
+        // Prompt once smoothly for POST_NOTIFICATIONS on Android 13+ so Heads-Up pairing works.
+        promptNotificationPermissionOnceOnFirstLaunch()
 
         // Open setup wizard automatically on first boot until overlay permission is granted or dismissed.
         val settings = container.settingsStore.settingsFlow.value
@@ -101,7 +110,8 @@ class DesktopActivity : ComponentActivity() {
                 ) {
                     DesktopCanvas(
                         container = container,
-                        onPickGalleryWallpaper = { launchWallpaperPicker() }
+                        onPickGalleryWallpaper = { launchWallpaperPicker() },
+                        onRequestNotificationPermission = { requestNotificationPermissionIfNeeded() }
                     )
                 }
             }
@@ -116,7 +126,7 @@ class DesktopActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        hideSystemNavigationBar()
+        configureTranslucentSystemBars()
         container.setActivityResumed(true)
         container.daemonBridge.start()
         container.daemonBridge.refreshDeveloperModeStatus()
@@ -137,6 +147,30 @@ class DesktopActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         pushCurrentDisplayMetrics()
+    }
+
+    private fun promptNotificationPermissionOnceOnFirstLaunch() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (isNotificationPermissionGranted()) return
+        val prefs = getSharedPreferences(UI_PREFS_NAME, MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_NOTIF_PROMPT_SHOWN, false)) {
+            prefs.edit().putBoolean(KEY_NOTIF_PROMPT_SHOWN, true).apply()
+            requestNotificationPermissionIfNeeded()
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !isNotificationPermissionGranted()) {
+            runCatching {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun isNotificationPermissionGranted(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
     }
 
     private fun handleActionIntent(intent: Intent?) {
@@ -162,14 +196,15 @@ class DesktopActivity : ComponentActivity() {
         }
     }
 
-    private fun hideSystemNavigationBar() {
+    private fun configureTranslucentSystemBars() {
         val controller = WindowInsetsControllerCompat(window, window.decorView)
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.navigationBars())
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
     }
 
     companion object {
         const val ACTION_PICK_WALLPAPER = "com.droiddesktop.launcher.action.PICK_WALLPAPER"
+        private const val UI_PREFS_NAME = "droiddesktop_ui"
+        private const val KEY_NOTIF_PROMPT_SHOWN = "notification_prompt_shown"
     }
 }

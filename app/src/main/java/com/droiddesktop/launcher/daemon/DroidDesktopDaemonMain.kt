@@ -28,6 +28,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 
 /**
@@ -51,7 +52,7 @@ object DroidDesktopDaemonMain {
     private const val ACTIVITY_TYPE_RECENTS = 3
     private const val RESIZE_MODE_FORCED = 2
     private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
-    private const val CLICK_HOLD_MS = 10L
+    private const val CLICK_HOLD_MS = 18L
     private const val DOUBLE_CLICK_GAP_MS = 35L
     private const val LAUNCH_RESIZE_ATTEMPTS = 5
     private const val LAUNCH_RESIZE_POLL_MS = 40L
@@ -716,7 +717,7 @@ object DroidDesktopDaemonMain {
 
     private fun dispatchPrimaryClickLocked(x: Float, y: Float, displayId: Int) {
         val downTime = SystemClock.uptimeMillis()
-        dispatchMotionEvent(
+        val downInjected = dispatchMotionEvent(
             downTime = downTime,
             eventTime = downTime,
             action = MotionEvent.ACTION_DOWN,
@@ -728,9 +729,39 @@ object DroidDesktopDaemonMain {
             toolType = MotionEvent.TOOL_TYPE_MOUSE,
             displayId = displayId
         )
+        if (setActionButtonMethod != null) {
+            dispatchMotionEvent(
+                downTime = downTime,
+                eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime),
+                action = MotionEvent.ACTION_BUTTON_PRESS,
+                x = x,
+                y = y,
+                buttonState = MotionEvent.BUTTON_PRIMARY,
+                pressure = 1f,
+                source = InputDevice.SOURCE_MOUSE,
+                toolType = MotionEvent.TOOL_TYPE_MOUSE,
+                displayId = displayId,
+                actionButton = MotionEvent.BUTTON_PRIMARY
+            )
+        }
         SystemClock.sleep(CLICK_HOLD_MS)
+        if (setActionButtonMethod != null) {
+            dispatchMotionEvent(
+                downTime = downTime,
+                eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + 1L),
+                action = MotionEvent.ACTION_BUTTON_RELEASE,
+                x = x,
+                y = y,
+                buttonState = 0,
+                pressure = 0f,
+                source = InputDevice.SOURCE_MOUSE,
+                toolType = MotionEvent.TOOL_TYPE_MOUSE,
+                displayId = displayId,
+                actionButton = MotionEvent.BUTTON_PRIMARY
+            )
+        }
         val upTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + 1L)
-        dispatchMotionEvent(
+        val upInjected = dispatchMotionEvent(
             downTime = downTime,
             eventTime = upTime,
             action = MotionEvent.ACTION_UP,
@@ -742,6 +773,9 @@ object DroidDesktopDaemonMain {
             toolType = MotionEvent.TOOL_TYPE_MOUSE,
             displayId = displayId
         )
+        if (!downInjected || !upInjected) {
+            runCommand(arrayOf("input", "tap", x.roundToInt().toString(), y.roundToInt().toString()))
+        }
     }
 
     private fun injectSecondaryClick(x: Float, y: Float, displayId: Int) {
@@ -953,7 +987,7 @@ object DroidDesktopDaemonMain {
         actionButton: Int = 0,
         vScroll: Float? = null,
         hScroll: Float? = null
-    ) {
+    ): Boolean {
         val props = arrayOf(
             MotionEvent.PointerProperties().apply {
                 id = 0
@@ -985,14 +1019,14 @@ object DroidDesktopDaemonMain {
             0,
             source,
             0
-        ) ?: return
+        ) ?: return false
         try {
             if (actionButton != 0) {
                 setActionButtonMethod?.let { method ->
                     runCatching { method.invoke(event, actionButton) }
                 }
             }
-            injectInputEvent(event, displayId)
+            return injectInputEvent(event, displayId)
         } finally {
             event.recycle()
         }

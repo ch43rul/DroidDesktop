@@ -32,20 +32,35 @@ class AdbPairingReplyReceiver : BroadcastReceiver() {
             return
         }
 
+        val extraHost = intent.getStringExtra(AdbPairingNotificationHelper.EXTRA_PAIRING_HOST)
+        val extraPort = intent.getIntExtra(AdbPairingNotificationHelper.EXTRA_PAIRING_PORT, -1)
+            .takeIf { it in 1..65535 }
         val discovered = bridge.discovery.pairingEndpoint.value
-        val parsed = AdbPairingNotificationHelper.parsePairingReply(rawReply, discovered?.port)
+        val fallbackPort = discovered?.port ?: extraPort
+        val host = discovered?.host?.takeIf { it.isNotBlank() }
+            ?: extraHost?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_LOOPBACK_HOST
+
+        val parsed = AdbPairingNotificationHelper.parsePairingReply(rawReply, fallbackPort)
         if (parsed == null) {
-            val hint = if (discovered == null) {
-                "Port mDNS belum terdeteksi. Balas dengan format PORT:KODE (contoh 37845:123456)."
+            if (fallbackPort != null) {
+                AdbPairingNotificationHelper.showPairingCodeHeadsUp(
+                    context,
+                    host,
+                    fallbackPort,
+                    errorPrefix = "Kode harus 6 digit (Port $fallbackPort)"
+                )
             } else {
-                "Format tidak valid. Ketik 6 digit kode pairing atau PORT:KODE."
+                AdbPairingNotificationHelper.updatePairingStatus(
+                    context,
+                    "Format kode salah",
+                    "Port mDNS belum terdeteksi. Balas dengan format PORT:KODE (contoh 37845:123456)."
+                )
             }
-            AdbPairingNotificationHelper.updatePairingStatus(context, "Format kode salah", hint)
             return
         }
 
         val (port, code) = parsed
-        val host = discovered?.host ?: DEFAULT_LOOPBACK_HOST
         val pendingResult = goAsync()
         val finished = AtomicBoolean(false)
 
@@ -67,16 +82,20 @@ class AdbPairingReplyReceiver : BroadcastReceiver() {
                 pairingCode = code
             ) { ok, message ->
                 if (ok) {
+                    runCatching {
+                        (context.applicationContext as? DroidDesktopApp)?.container?.onPairingSucceeded()
+                    }
                     AdbPairingNotificationHelper.updatePairingStatus(
                         context,
-                        "Pairing berhasil",
+                        "DroidDesktop Daemon Aktif!",
                         message
                     )
                 } else {
-                    AdbPairingNotificationHelper.updatePairingStatus(
+                    AdbPairingNotificationHelper.showPairingCodeHeadsUp(
                         context,
-                        "Pairing gagal",
-                        message
+                        host,
+                        port,
+                        errorPrefix = "Gagal ($message) — coba lagi"
                     )
                 }
                 finishSafely()

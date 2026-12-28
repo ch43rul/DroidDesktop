@@ -115,10 +115,10 @@ class FloatingFullKeyboardOverlay(
         const val REPEAT_INTERVAL_MS = 55L
         const val BRIGHTNESS_STEP = 0.08f
         const val BLUR_BEHIND_RADIUS_PX = 26
-        const val BOTTOM_TASKBAR_CLEARANCE_DP = 64f
-        const val MIN_HEIGHT_DP = 236f
-        const val MIN_WIDTH_DP = 320f
-        const val MAX_HEIGHT_FRACTION = 0.72f
+        const val BOTTOM_TASKBAR_CLEARANCE_DP = 48f
+        const val MIN_HEIGHT_DP = 186f
+        const val MIN_WIDTH_DP = 280f
+        const val MAX_HEIGHT_FRACTION = 0.62f
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -205,8 +205,10 @@ class FloatingFullKeyboardOverlay(
         val (screenW, screenH) = currentScreenSize()
         val (winW, winH) = computeWindowSize(screenW, screenH, currentScale)
         val density = context.resources.displayMetrics.density
+        val navBarBottomPx = com.droiddesktop.launcher.ui.FloatingTaskbarOverlay
+            .readSystemNavBarBottomPx(context, windowManager)
         val defaultX = ((screenW - winW) / 2).coerceAtLeast(0)
-        val defaultY = (screenH - winH - (BOTTOM_TASKBAR_CLEARANCE_DP * density).roundToInt())
+        val defaultY = (screenH - winH - navBarBottomPx - (BOTTOM_TASKBAR_CLEARANCE_DP * density).roundToInt())
             .coerceAtLeast(0)
         val (startX, startY) = if (hasCustomPosition) {
             clampPosition(savedX, savedY, winW, winH, screenW, screenH)
@@ -528,8 +530,10 @@ class FloatingFullKeyboardOverlay(
         val minW = (MIN_WIDTH_DP * density).roundToInt().coerceAtMost(screenW)
         val minH = (MIN_HEIGHT_DP * density).roundToInt().coerceAtMost(screenH)
         val maxH = (screenH * MAX_HEIGHT_FRACTION).roundToInt().coerceAtLeast(minH)
-        val width = (screenW * scale.widthFraction).roundToInt().coerceIn(minW, screenW)
-        val height = (screenH * scale.heightFraction).roundToInt().coerceIn(minH, maxH)
+        val compactWidthFraction = (scale.widthFraction * 0.94f).coerceIn(0.75f, 0.98f)
+        val compactHeightFraction = (scale.heightFraction * 0.82f).coerceIn(0.20f, 0.40f)
+        val width = (screenW * compactWidthFraction).roundToInt().coerceIn(minW, screenW)
+        val height = (screenH * compactHeightFraction).roundToInt().coerceIn(minH, maxH)
         return width to height
     }
 
@@ -590,11 +594,11 @@ class FloatingFullKeyboardOverlay(
                 .clip(shape)
                 .background(shellBrush)
                 .border(width = 1.dp, brush = borderBrush, shape = shape)
-                .padding(horizontal = 6.dp, vertical = 5.dp)
+                .padding(horizontal = 5.dp, vertical = 4.dp)
         ) {
             Column(
                 modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 KeyboardHeaderBar(
                     scale = scale,
@@ -611,13 +615,13 @@ class FloatingFullKeyboardOverlay(
                 ) {
                     val constraintsMaxWidth = maxWidth
                     val constraintsMaxHeight = maxHeight
-                    val keyGapDp = if (constraintsMaxWidth < 520.dp) 1.5.dp else 2.5.dp
-                    val clusterGapDp = if (constraintsMaxWidth < 520.dp) 3.dp else 6.dp
-                    val rowGapDp = if (constraintsMaxHeight < 220.dp) 2.dp else 3.dp
+                    val keyGapDp = if (constraintsMaxWidth < 520.dp) 1.5.dp else 2.dp
+                    val clusterGapDp = if (constraintsMaxWidth < 520.dp) 2.5.dp else 5.dp
+                    val rowGapDp = if (constraintsMaxHeight < 190.dp) 1.5.dp else 2.5.dp
                     val approxUnitDp = (constraintsMaxWidth - clusterGapDp * 2) / FullKeyboardLayoutModel.TOTAL_KEYBOARD_UNITS
-                    val topRowHeight = ((constraintsMaxHeight - rowGapDp * 5) * 0.145f).coerceIn(18.dp, 38.dp)
-                    val baseFontSp = (approxUnitDp.value * 0.34f).coerceIn(6.2f, 11.5f).sp
-                    val smallFontSp = (approxUnitDp.value * 0.25f).coerceIn(5.4f, 8.8f).sp
+                    val topRowHeight = ((constraintsMaxHeight - rowGapDp * 5) * 0.145f).coerceIn(15.dp, 32.dp)
+                    val baseFontSp = (approxUnitDp.value * 0.32f).coerceIn(5.8f, 10.5f).sp
+                    val smallFontSp = (approxUnitDp.value * 0.24f).coerceIn(5.0f, 8.2f).sp
 
                     Column(
                         modifier = Modifier.fillMaxSize(),
@@ -650,8 +654,8 @@ class FloatingFullKeyboardOverlay(
                         }
 
                         // Lower 5 rows: Main ANSI block + Navigation Cluster + Full Numpad
-                        val bodyHeight = (constraintsMaxHeight - topRowHeight - rowGapDp).coerceAtLeast(80.dp)
-                        val bodyRowHeight = ((bodyHeight - rowGapDp * 4) / 5f).coerceAtLeast(16.dp)
+                        val bodyHeight = (constraintsMaxHeight - topRowHeight - rowGapDp).coerceAtLeast(70.dp)
+                        val bodyRowHeight = ((bodyHeight - rowGapDp * 4) / 5f).coerceAtLeast(13.dp)
 
                         Row(
                             modifier = Modifier
@@ -972,10 +976,10 @@ class FloatingFullKeyboardOverlay(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(30.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .height(22.dp)
+                .clip(RoundedCornerShape(8.dp))
                 .background(Color(0x3D12263F))
-                .border(0.75.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(10.dp))
+                .border(0.65.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(8.dp))
                 .pointerInput(hostView) {
                     val loc = IntArray(2)
                     awaitEachGesture {
@@ -1001,20 +1005,20 @@ class FloatingFullKeyboardOverlay(
                         }
                     }
                 }
-                .padding(horizontal = 8.dp),
+                .padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Icon(
                 imageVector = Icons.Rounded.DragIndicator,
                 contentDescription = "Drag keyboard",
                 tint = GlassPalette.TextMuted,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(13.dp)
             )
             Text(
-                text = "DroidDesktop Full 100% Keyboard",
+                text = "Full 100% Keyboard",
                 color = GlassPalette.TextPrimary,
-                fontSize = 11.sp,
+                fontSize = 9.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1023,7 +1027,7 @@ class FloatingFullKeyboardOverlay(
 
             // Active modifier indicator pills
             Row(
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (modifierState.shiftActive) ModifierPill("SHIFT", GlassPalette.PrismCyan)
@@ -1041,32 +1045,32 @@ class FloatingFullKeyboardOverlay(
             // Scale switcher pills
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(7.dp))
+                    .clip(RoundedCornerShape(6.dp))
                     .background(Color(0x40070C17))
-                    .border(0.6.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(7.dp))
-                    .padding(1.5.dp),
-                horizontalArrangement = Arrangement.spacedBy(1.5.dp),
+                    .border(0.5.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(6.dp))
+                    .padding(1.dp),
+                horizontalArrangement = Arrangement.spacedBy(1.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 KeyboardScale.entries.forEach { preset ->
                     val selected = preset == scale
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(5.5.dp))
+                            .clip(RoundedCornerShape(4.5.dp))
                             .background(if (selected) Color(0x5572E8FF) else Color.Transparent)
                             .border(
-                                width = if (selected) 0.7.dp else 0.dp,
+                                width = if (selected) 0.6.dp else 0.dp,
                                 color = if (selected) GlassPalette.PrismCyan else Color.Transparent,
-                                shape = RoundedCornerShape(5.5.dp)
+                                shape = RoundedCornerShape(4.5.dp)
                             )
                             .clickable { onScaleSelected(preset) }
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = preset.displayName,
                             color = if (selected) GlassPalette.TextPrimary else GlassPalette.TextSecondary,
-                            fontSize = 9.sp,
+                            fontSize = 8.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
                             softWrap = false
@@ -1078,10 +1082,10 @@ class FloatingFullKeyboardOverlay(
             // Close button
             Box(
                 modifier = Modifier
-                    .size(22.dp)
+                    .size(18.dp)
                     .clip(CircleShape)
                     .background(Color(0x44FF6B8A))
-                    .border(0.75.dp, Color(0x88FF6B8A), CircleShape)
+                    .border(0.65.dp, Color(0x88FF6B8A), CircleShape)
                     .clickable(onClick = onClose),
                 contentAlignment = Alignment.Center
             ) {
@@ -1089,7 +1093,7 @@ class FloatingFullKeyboardOverlay(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "Close keyboard",
                     tint = GlassPalette.TextPrimary,
-                    modifier = Modifier.size(13.dp)
+                    modifier = Modifier.size(11.dp)
                 )
             }
         }

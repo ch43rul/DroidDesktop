@@ -47,7 +47,7 @@ class XfceTrackpadEngine(
 
     /**
      * True whenever the caller should drive [tick] to advance the 500ms hold timer,
-     * the 145ms pending single-tap window, or the 135ms tap-and-a-half hold engage timer.
+     * the 125ms pending single-tap window, or the 135ms tap-and-a-half hold engage timer.
      */
     val needsTick: Boolean
         get() = holdActive || waitingSecondTapForDoubleClick || tapAndHalfArmed
@@ -58,11 +58,12 @@ class XfceTrackpadEngine(
     private var cursorInitialized: Boolean = false
     private var floatingKeyboardBounds: PixelRect? = null
     private var edgeScrollStripPx: Float = DEFAULT_EDGE_SCROLL_STRIP_PX
+    private var edgeScrollRightEdgePx: Float? = null
 
     private var density: Float = DEFAULT_DENSITY
     private var touchSlopPx: Float = DEFAULT_TOUCH_SLOP_PX
-    private var tapSlop: Float = maxOf(DEFAULT_TOUCH_SLOP_PX * 1.45f, 11f * DEFAULT_DENSITY)
-    private var quickTapSlop: Float = maxOf(DEFAULT_TOUCH_SLOP_PX * 1.85f, 16f * DEFAULT_DENSITY)
+    private var tapSlop: Float = maxOf(DEFAULT_TOUCH_SLOP_PX * 1.6f, 13f * DEFAULT_DENSITY)
+    private var quickTapSlop: Float = maxOf(DEFAULT_TOUCH_SLOP_PX * 2.0f, 18f * DEFAULT_DENSITY)
     private var moveSlop: Float = DEFAULT_TOUCH_SLOP_PX * 0.7f
     private var tapAndHalfDragSlop: Float = DEFAULT_TOUCH_SLOP_PX * 0.45f
     private var scrollScale: Float = 1f / (12f * DEFAULT_DENSITY)
@@ -106,8 +107,8 @@ class XfceTrackpadEngine(
         val slop = if (touchSlopPx.isFinite()) touchSlopPx.coerceAtLeast(0f) else 0f
         this.density = d
         this.touchSlopPx = slop
-        tapSlop = maxOf(slop * 1.45f, 11f * d)
-        quickTapSlop = maxOf(slop * 1.85f, 16f * d)
+        tapSlop = maxOf(slop * 1.6f, 13f * d)
+        quickTapSlop = maxOf(slop * 2.0f, 18f * d)
         moveSlop = slop * 0.7f
         tapAndHalfDragSlop = slop * 0.45f
         scrollScale = 1f / (12f * d)
@@ -133,6 +134,10 @@ class XfceTrackpadEngine(
 
     fun setEdgeScrollStripPx(px: Float) {
         edgeScrollStripPx = if (px.isFinite()) px.coerceAtLeast(0f) else 0f
+    }
+
+    fun setEdgeScrollRightEdgePx(x: Float?) {
+        edgeScrollRightEdgePx = x?.takeIf { it.isFinite() && it >= 0f }
     }
 
     fun setTapSlopPx(px: Float) {
@@ -205,7 +210,8 @@ class XfceTrackpadEngine(
             return cleanup + TrackpadAction.DelegateDirectTouch
         }
 
-        if (edgeScrollStripPx > 0f && x >= displayWidth - edgeScrollStripPx) {
+        val rightEdge = edgeScrollRightEdgePx ?: displayWidth.toFloat()
+        if (edgeScrollStripPx > 0f && x >= rightEdge - edgeScrollStripPx) {
             clearTapTimers()
             state = GestureState.EDGE_SCROLLING
             return cleanup
@@ -699,7 +705,7 @@ class XfceTrackpadEngine(
     }
 
     companion object {
-        const val SINGLE_TAP_DOUBLE_WINDOW_MS = 145L
+        const val SINGLE_TAP_DOUBLE_WINDOW_MS = 125L
         const val TAP_AND_HALF_ARM_WINDOW_MS = 440L
         const val SINGLE_TAP_MAX_DURATION_MS = 380L
         const val MULTI_TAP_MAX_DURATION_MS = 300L

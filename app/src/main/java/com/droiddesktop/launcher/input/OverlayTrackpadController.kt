@@ -68,6 +68,15 @@ class OverlayTrackpadController(
     @Volatile
     private var edgeScrollStripPx: Float = DEFAULT_EDGE_SCROLL_DP * baseDensity
 
+    @Volatile
+    private var safeTopInsetPx: Int = 0
+
+    @Volatile
+    private var safeBottomInsetPx: Int = 0
+
+    @Volatile
+    private var safeSideInsetPx: Int = (SIDE_GESTURE_INSET_DP * baseDensity).roundToInt()
+
     val isAttached: Boolean
         get() = captureView != null
 
@@ -75,6 +84,7 @@ class OverlayTrackpadController(
         val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
         trackpadEngine.setDensityAndTouchSlop(baseDensity, touchSlop)
         trackpadEngine.setEdgeScrollStripPx(edgeScrollStripPx)
+        trackpadEngine.setEdgeScrollRightEdgePx((displayWidthPx - safeSideInsetPx).toFloat())
     }
 
     fun attach(windowManager: WindowManager) {
@@ -97,19 +107,19 @@ class OverlayTrackpadController(
 
             val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
 
+            val rect = currentSafeRect()
             val params = WindowManager.LayoutParams(
-                displayWidthPx.coerceAtLeast(1),
-                displayHeightPx.coerceAtLeast(1),
+                rect.width.coerceAtLeast(1),
+                rect.height.coerceAtLeast(1),
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 baseFlags,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                x = 0
-                y = 0
+                x = rect.left
+                y = rect.top
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 title = "DroidDesktopOverlayTrackpad"
@@ -174,8 +184,25 @@ class OverlayTrackpadController(
         displayWidthPx = safeW
         displayHeightPx = safeH
         trackpadEngine.setDisplaySize(safeW, safeH)
+        trackpadEngine.setEdgeScrollRightEdgePx((safeW - safeSideInsetPx).toFloat())
         runOnMain {
             if (!edgeScrollActive && !scrollBoundsShrunk) {
+                restoreFullBounds()
+            }
+        }
+    }
+
+    fun updateSafeInsets(
+        topPx: Int,
+        bottomPx: Int,
+        sidePx: Int = (SIDE_GESTURE_INSET_DP * baseDensity).roundToInt()
+    ) {
+        safeTopInsetPx = topPx.coerceAtLeast(0)
+        safeBottomInsetPx = bottomPx.coerceAtLeast(0)
+        safeSideInsetPx = sidePx.coerceAtLeast(0)
+        trackpadEngine.setEdgeScrollRightEdgePx((displayWidthPx - safeSideInsetPx).toFloat())
+        runOnMain {
+            if (isAttached && !edgeScrollActive && !scrollBoundsShrunk) {
                 restoreFullBounds()
             }
         }
@@ -246,7 +273,8 @@ class OverlayTrackpadController(
                     return false
                 }
                 if (trackpadEngine.isEdgeScrolling) {
-                    if (trackpadEngine.cursorX >= displayWidthPx - edgeScrollStripPx) {
+                    val safeRect = currentSafeRect()
+                    if (trackpadEngine.cursorX >= (safeRect.right - edgeScrollStripPx)) {
                         enterScrollPassThroughBounds()
                     } else {
                         enterEdgeScrollBounds()
@@ -374,13 +402,15 @@ class OverlayTrackpadController(
         val wm = windowManager ?: return
         val view = captureView ?: return
         val params = layoutParams ?: return
-        val stripW = edgeScrollStripPx.roundToInt().coerceIn(24, displayWidthPx)
+        val safeRect = currentSafeRect()
+        val safeW = safeRect.width.coerceAtLeast(1)
+        val stripW = edgeScrollStripPx.roundToInt().coerceIn(minOf(24, safeW), safeW)
         edgeScrollActive = true
         scrollBoundsShrunk = false
-        params.x = (displayWidthPx - stripW).coerceAtLeast(0)
-        params.y = 0
+        params.x = (safeRect.right - stripW).coerceAtLeast(safeRect.left)
+        params.y = safeRect.top
         params.width = stripW
-        params.height = displayHeightPx.coerceAtLeast(1)
+        params.height = safeRect.height.coerceAtLeast(1)
         runCatching { wm.updateViewLayout(view, params) }
     }
 
@@ -406,12 +436,21 @@ class OverlayTrackpadController(
         val wm = windowManager ?: return
         val view = captureView ?: return
         val params = layoutParams ?: return
-        params.x = 0
-        params.y = 0
-        params.width = displayWidthPx.coerceAtLeast(1)
-        params.height = displayHeightPx.coerceAtLeast(1)
+        val rect = currentSafeRect()
+        params.x = rect.left
+        params.y = rect.top
+        params.width = rect.width.coerceAtLeast(1)
+        params.height = rect.height.coerceAtLeast(1)
         runCatching { wm.updateViewLayout(view, params) }
     }
+
+    private fun currentSafeRect(): PixelRect = OverlayTrackpadPolicy.computeSafeTrackpadRect(
+        displayWidth = displayWidthPx,
+        displayHeight = displayHeightPx,
+        topInsetPx = safeTopInsetPx,
+        bottomInsetPx = safeBottomInsetPx,
+        sideInsetPx = safeSideInsetPx
+    )
 
     private fun applyTouchableStateLocked() {
         val wm = windowManager ?: return
@@ -469,8 +508,9 @@ class OverlayTrackpadController(
     }
 
     private companion object {
-        const val DEFAULT_EDGE_SCROLL_DP = 32f
+        const val DEFAULT_EDGE_SCROLL_DP = 22f
+        const val SIDE_GESTURE_INSET_DP = 20f
         const val HOLD_TICK_INTERVAL_MS = 16L
-        const val PASS_THROUGH_SETTLE_MS = 15L
+        const val PASS_THROUGH_SETTLE_MS = 40L
     }
 }

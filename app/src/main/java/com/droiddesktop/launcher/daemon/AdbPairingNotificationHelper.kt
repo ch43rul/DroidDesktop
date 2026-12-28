@@ -1,5 +1,6 @@
 package com.droiddesktop.launcher.daemon
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -10,14 +11,18 @@ import androidx.core.app.RemoteInput
 import com.droiddesktop.launcher.R
 
 /**
- * Manages the inline-reply Wireless Debugging pairing notification (`RemoteInput`),
- * allowing users on OEM skins without split-screen popup dialogs to enter the 6-digit
- * pairing code directly from the notification shade.
+ * Manages the inline-reply Wireless Debugging pairing notifications (`RemoteInput`),
+ * using a quiet waiting notification before mDNS discovery and a high-priority heads-up
+ * popup once the pairing port is resolved so users never miss the code prompt.
  */
 object AdbPairingNotificationHelper {
 
-    const val CHANNEL_ID = "droiddesktop_pairing_channel"
+    const val CHANNEL_WAIT_ID = "droiddesktop_pairing_wait"
+    const val CHANNEL_HEADSUP_ID = "droiddesktop_pairing_headsup_v2"
+    const val NOTIFICATION_WAIT_ID = 4201
     const val NOTIFICATION_ID = 4202
+    const val EXTRA_PAIRING_HOST = "extra_pairing_host"
+    const val EXTRA_PAIRING_PORT = "extra_pairing_port"
     const val KEY_TEXT_REPLY = "key_pairing_code_reply"
     const val ACTION_PAIRING_REPLY = "com.droiddesktop.launcher.ACTION_PAIRING_REPLY"
 
@@ -51,17 +56,76 @@ object AdbPairingNotificationHelper {
         return port to cleanCode
     }
 
-    fun showPairingNotification(context: Context) {
+    fun showWaitingNotification(context: Context) {
         val appContext = context.applicationContext
         val nm = appContext.getSystemService(NotificationManager::class.java) ?: return
-        ensureChannel(appContext, nm)
+        ensureWaitChannel(appContext, nm)
+
+        val title = appContext.getString(R.string.pairing_wait_title)
+        val text = appContext.getString(R.string.pairing_wait_text)
 
         val remoteInput = RemoteInput.Builder(KEY_TEXT_REPLY)
-            .setLabel("Balas kode 6 digit / PORT:KODE")
+            .setLabel("Manual PORT:KODE")
             .build()
 
         val replyIntent = Intent(appContext, AdbPairingReplyReceiver::class.java).apply {
             action = ACTION_PAIRING_REPLY
+        }
+        val replyPendingIntent = PendingIntent.getBroadcast(
+            appContext,
+            NOTIFICATION_WAIT_ID,
+            replyIntent,
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val replyAction = NotificationCompat.Action.Builder(
+            0,
+            "Manual PORT:KODE",
+            replyPendingIntent
+        )
+            .addRemoteInput(remoteInput)
+            .setAllowGeneratedReplies(false)
+            .build()
+
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_WAIT_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .addAction(replyAction)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .build()
+
+        runCatching {
+            nm.notify(NOTIFICATION_WAIT_ID, notification)
+        }
+    }
+
+    fun showPairingCodeHeadsUp(
+        context: Context,
+        host: String,
+        port: Int,
+        errorPrefix: String? = null
+    ) {
+        val appContext = context.applicationContext
+        val nm = appContext.getSystemService(NotificationManager::class.java) ?: return
+        runCatching {
+            nm.cancel(NOTIFICATION_WAIT_ID)
+            nm.cancel(NOTIFICATION_ID)
+        }
+        ensureHeadsUpChannel(appContext, nm)
+
+        val title = errorPrefix ?: "Layanan penyandingan ditemukan (Port $port)"
+        val text = "Ketuk 'Masukkan Kode' lalu ketik 6 digit yang tampil di layar"
+
+        val replyIntent = Intent(appContext, AdbPairingReplyReceiver::class.java).apply {
+            action = ACTION_PAIRING_REPLY
+            putExtra(EXTRA_PAIRING_HOST, host)
+            putExtra(EXTRA_PAIRING_PORT, port)
         }
         val replyPendingIntent = PendingIntent.getBroadcast(
             appContext,
@@ -70,28 +134,31 @@ object AdbPairingNotificationHelper {
             PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val remoteInput = RemoteInput.Builder(KEY_TEXT_REPLY)
+            .setLabel("Ketik 6 digit kode pairing")
+            .build()
+
         val replyAction = NotificationCompat.Action.Builder(
             0,
-            "Balas kode 6 digit / PORT:KODE",
+            "Masukkan Kode",
             replyPendingIntent
         )
             .addRemoteInput(remoteInput)
             .setAllowGeneratedReplies(false)
             .build()
 
-        val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_HEADSUP_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(appContext.getString(R.string.pairing_notification_title))
-            .setContentText(appContext.getString(R.string.pairing_notification_text))
-            .setStyle(
-                NotificationCompat.BigTextStyle()
-                    .bigText(appContext.getString(R.string.pairing_notification_text))
-            )
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .addAction(replyAction)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_SOUND)
+            .setOnlyAlertOnce(false)
             .setOngoing(true)
-            .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
 
         runCatching {
@@ -99,12 +166,17 @@ object AdbPairingNotificationHelper {
         }
     }
 
+    fun showPairingNotification(context: Context) = showWaitingNotification(context)
+
     fun updatePairingStatus(context: Context, title: String, message: String) {
         val appContext = context.applicationContext
         val nm = appContext.getSystemService(NotificationManager::class.java) ?: return
-        ensureChannel(appContext, nm)
+        runCatching {
+            nm.cancel(NOTIFICATION_WAIT_ID)
+        }
+        ensureWaitChannel(appContext, nm)
 
-        val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_WAIT_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
             .setContentText(message)
@@ -122,18 +194,35 @@ object AdbPairingNotificationHelper {
     fun dismiss(context: Context) {
         val nm = context.applicationContext.getSystemService(NotificationManager::class.java) ?: return
         runCatching {
+            nm.cancel(NOTIFICATION_WAIT_ID)
             nm.cancel(NOTIFICATION_ID)
         }
     }
 
-    private fun ensureChannel(context: Context, nm: NotificationManager) {
-        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+    private fun ensureWaitChannel(context: Context, nm: NotificationManager) {
+        if (nm.getNotificationChannel(CHANNEL_WAIT_ID) != null) return
         val channel = NotificationChannel(
-            CHANNEL_ID,
-            context.getString(R.string.pairing_channel_name),
+            CHANNEL_WAIT_ID,
+            context.getString(R.string.pairing_wait_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = context.getString(R.string.pairing_channel_description)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun ensureHeadsUpChannel(context: Context, nm: NotificationManager) {
+        if (nm.getNotificationChannel(CHANNEL_HEADSUP_ID) != null) return
+        val channel = NotificationChannel(
+            CHANNEL_HEADSUP_ID,
+            context.getString(R.string.pairing_headsup_channel_name),
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
             description = context.getString(R.string.pairing_channel_description)
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0L, 110L)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             setShowBadge(false)
         }
         nm.createNotificationChannel(channel)

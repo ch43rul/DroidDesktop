@@ -1,7 +1,6 @@
 package com.droiddesktop.launcher.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -20,18 +19,23 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.droiddesktop.launcher.core.AppContainer
+import com.droiddesktop.launcher.input.HoverContext
+import com.droiddesktop.launcher.input.OverlayHitTarget
 import com.droiddesktop.launcher.shader.LiquidGlassShaderEngine
 import com.droiddesktop.launcher.shader.liquidGlass
 import com.droiddesktop.launcher.tiling.PixelRect
@@ -58,9 +62,9 @@ data class ContextMenuRequest(
     val actions: List<ContextMenuAction>
 )
 
-private val ContextMenuWidthDp = 236.dp
-private val ContextMenuRowHeightDp = 40.dp
-private val ContextMenuEdgeMarginDp = 12.dp
+private val ContextMenuWidthDp = 168.dp
+private val ContextMenuRowHeightDp = 30.dp
+private val ContextMenuEdgeMarginDp = 8.dp
 
 /**
  * Computes the clamped screen-space [PixelRect] for a [ContextMenuRequest] so both
@@ -72,11 +76,12 @@ fun computeContextMenuBounds(
     screenHeightPx: Int,
     density: Float
 ): PixelRect {
-    val widthPx = (ContextMenuWidthDp.value * density).roundToInt().coerceAtMost((screenWidthPx - 24).coerceAtLeast(160))
-    val titleHeightPx = if (!request.title.isNullOrBlank()) (34f * density).roundToInt() else 0
+    val widthPx = (ContextMenuWidthDp.value * density).roundToInt()
+        .coerceAtMost((screenWidthPx - 16).coerceAtLeast(132))
+    val titleHeightPx = if (!request.title.isNullOrBlank()) (26f * density).roundToInt() else 0
     val rowsHeightPx = (request.actions.size * ContextMenuRowHeightDp.value * density).roundToInt()
-    val paddingPx = (16f * density).roundToInt()
-    val heightPx = (titleHeightPx + rowsHeightPx + paddingPx).coerceAtLeast((48f * density).roundToInt())
+    val paddingPx = (10f * density).roundToInt()
+    val heightPx = (titleHeightPx + rowsHeightPx + paddingPx).coerceAtLeast((36f * density).roundToInt())
     val marginPx = (ContextMenuEdgeMarginDp.value * density).roundToInt()
 
     val maxLeft = (screenWidthPx - widthPx - marginPx).coerceAtLeast(marginPx)
@@ -87,7 +92,8 @@ fun computeContextMenuBounds(
 }
 
 /**
- * Floating Liquid Glass context menu clamped safely inside screen bounds.
+ * Compact floating Liquid Glass context menu clamped safely inside screen bounds.
+ * When hosted inside a positioned overlay window, pass `useOwnOffset = false`.
  */
 @Composable
 fun DesktopContextMenu(
@@ -96,77 +102,131 @@ fun DesktopContextMenu(
     screenHeightPx: Int,
     shaderEngine: LiquidGlassShaderEngine,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    useOwnOffset: Boolean = true,
+    container: AppContainer? = null
 ) {
     val density = LocalDensity.current
     val bounds = remember(request, screenWidthPx, screenHeightPx, density.density) {
         computeContextMenuBounds(request, screenWidthPx, screenHeightPx, density.density)
     }
-    val shape = remember { RoundedCornerShape(16.dp) }
+    val shape = remember { RoundedCornerShape(12.dp) }
+
+    if (container != null) {
+        DisposableEffect(container, request) {
+            onDispose {
+                container.hitTestRegistry.unregisterByPrefix("context:")
+            }
+        }
+    }
+
+    val positionedModifier = if (useOwnOffset) {
+        modifier.offset { IntOffset(bounds.left, bounds.top) }
+    } else {
+        modifier
+    }
 
     Box(
-        modifier = modifier
-            .offset { IntOffset(bounds.left, bounds.top) }
+        modifier = positionedModifier
             .width(with(density) { bounds.width.toDp() })
             .liquidGlass(
                 shaderEngine = shaderEngine,
-                cornerRadius = 16.dp,
+                cornerRadius = 12.dp,
                 tintColor = GlassPalette.GlassSurfaceElevated,
-                borderWidth = 1.dp,
+                borderWidth = 0.85.dp,
                 elevationShadow = true
             )
             .clip(shape)
-            .background(GlassPalette.DeepObsidian.copy(alpha = 0.56f))
-            .padding(vertical = 6.dp, horizontal = 6.dp)
+            .background(GlassPalette.DeepObsidian.copy(alpha = 0.64f))
+            .onGloballyPositioned { coords ->
+                if (container != null) {
+                    val pos = coords.positionOnScreen()
+                    container.hitTestRegistry.register(
+                        OverlayHitTarget(
+                            id = "context:container",
+                            rect = PixelRect(
+                                pos.x.roundToInt(),
+                                pos.y.roundToInt(),
+                                (pos.x + coords.size.width).roundToInt(),
+                                (pos.y + coords.size.height).roundToInt()
+                            ),
+                            zLayer = AppContainer.Z_CONTEXT_MENU,
+                            hoverContext = HoverContext.DEFAULT
+                        )
+                    )
+                }
+            }
+            .padding(vertical = 4.dp, horizontal = 4.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
             if (!request.title.isNullOrBlank()) {
                 Text(
                     text = request.title,
                     color = GlassPalette.TextMuted,
-                    fontSize = 11.sp,
+                    fontSize = 9.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                 )
                 HorizontalDivider(
                     thickness = 0.5.dp,
                     color = GlassPalette.GlassBorderSubtle
                 )
-                Spacer(modifier = Modifier.height(2.dp))
+                Spacer(modifier = Modifier.height(1.dp))
             }
 
-            request.actions.forEach { action ->
+            request.actions.forEachIndexed { index, action ->
                 val accent = if (action.isDestructive) GlassPalette.PrismRose else GlassPalette.TextPrimary
+                val rowInvoke = {
+                    onDismiss()
+                    action.onClick()
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(ContextMenuRowHeightDp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(8.dp))
+                        .onGloballyPositioned { coords ->
+                            if (container != null) {
+                                val pos = coords.positionOnScreen()
+                                container.hitTestRegistry.register(
+                                    OverlayHitTarget(
+                                        id = "context:action:$index",
+                                        rect = PixelRect(
+                                            pos.x.roundToInt(),
+                                            pos.y.roundToInt(),
+                                            (pos.x + coords.size.width).roundToInt(),
+                                            (pos.y + coords.size.height).roundToInt()
+                                        ),
+                                        zLayer = AppContainer.Z_CONTEXT_MENU + 1,
+                                        hoverContext = HoverContext.CLICKABLE,
+                                        onClick = rowInvoke
+                                    )
+                                )
+                            }
+                        }
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {
-                            onDismiss()
-                            action.onClick()
-                        }
-                        .padding(horizontal = 10.dp),
+                            indication = null,
+                            onClick = rowInvoke
+                        )
+                        .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
                     if (action.icon != null) {
                         Icon(
                             imageVector = action.icon,
                             contentDescription = null,
                             tint = if (action.isDestructive) GlassPalette.PrismRose else GlassPalette.PrismCyan,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(14.dp)
                         )
                     } else {
                         Box(
                             modifier = Modifier
-                                .size(6.dp)
-                                .clip(RoundedCornerShape(3.dp))
+                                .size(5.dp)
+                                .clip(RoundedCornerShape(2.5.dp))
                                 .background(
                                     if (action.isDestructive) {
                                         GlassPalette.PrismRose.copy(alpha = 0.85f)
@@ -179,7 +239,7 @@ fun DesktopContextMenu(
                     Text(
                         text = action.label,
                         color = accent,
-                        fontSize = 13.sp,
+                        fontSize = 10.5.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis

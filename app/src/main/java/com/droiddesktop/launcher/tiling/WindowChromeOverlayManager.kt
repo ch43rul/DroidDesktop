@@ -376,7 +376,7 @@ class WindowChromeOverlayManager(
         val padXDp = with(density) { state.horizontalPadPx.toDp() }
         val btnWidthDp = with(density) { state.buttonWidthPx.toDp() }
         val btnGapDp = with(density) { state.buttonGapPx.toDp() }
-        val shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp, bottomStart = 4.dp, bottomEnd = 4.dp)
+        val shape = RoundedCornerShape(topStart = 9.dp, topEnd = 9.dp, bottomStart = 3.dp, bottomEnd = 3.dp)
 
         val optical = LiquidGlassMath.opticalParamsFor(state.qualityPreset)
         val surfaceBrush = when {
@@ -428,7 +428,7 @@ class WindowChromeOverlayManager(
                 .clip(shape)
                 .background(surfaceBrush)
                 .border(
-                    width = if (state.isFocused || state.isSwapPreviewTarget) 1.25.dp else 0.75.dp,
+                    width = if (state.isFocused || state.isSwapPreviewTarget) 1.dp else 0.65.dp,
                     brush = borderBrush,
                     shape = shape
                 )
@@ -476,7 +476,7 @@ class WindowChromeOverlayManager(
                             )
                         },
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     GripDots(active = state.isFocused || state.isSwapPreviewTarget)
 
@@ -485,14 +485,14 @@ class WindowChromeOverlayManager(
                             bitmap = appIcon.asImageBitmap(),
                             contentDescription = state.label,
                             modifier = Modifier
-                                .size(16.dp)
-                                .clip(RoundedCornerShape(4.dp)),
+                                .size(13.dp)
+                                .clip(RoundedCornerShape(3.5.dp)),
                             contentScale = ContentScale.Crop
                         )
                     } else {
                         Box(
                             modifier = Modifier
-                                .size(16.dp)
+                                .size(13.dp)
                                 .clip(CircleShape)
                                 .background(
                                     if (state.isFocused) GlassPalette.PrismCyan.copy(alpha = 0.25f)
@@ -502,7 +502,7 @@ class WindowChromeOverlayManager(
                         ) {
                             Text(
                                 text = state.label.firstOrNull()?.uppercaseChar()?.toString() ?: "A",
-                                fontSize = 9.sp,
+                                fontSize = 7.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = if (state.isFocused) GlassPalette.PrismCyan else GlassPalette.TextSecondary,
                                 maxLines = 1
@@ -512,7 +512,7 @@ class WindowChromeOverlayManager(
 
                     Text(
                         text = state.label,
-                        fontSize = 11.5.sp,
+                        fontSize = 9.5.sp,
                         fontWeight = if (state.isFocused) FontWeight.SemiBold else FontWeight.Medium,
                         color = if (state.isFocused) GlassPalette.TextPrimary else GlassPalette.TextSecondary,
                         maxLines = 1,
@@ -532,6 +532,7 @@ class WindowChromeOverlayManager(
                         tint = GlassPalette.TextPrimary,
                         accentBg = GlassPalette.PrismAmber.copy(alpha = 0.14f),
                         widthDp = btnWidthDp,
+                        iconSizeDp = 10.dp,
                         onClick = { onMinimize(state.windowId) }
                     )
                     ChromeControlButton(
@@ -540,7 +541,7 @@ class WindowChromeOverlayManager(
                         tint = GlassPalette.TextPrimary,
                         accentBg = GlassPalette.PrismCyan.copy(alpha = 0.14f),
                         widthDp = btnWidthDp,
-                        iconSizeDp = if (state.isMaximized) 11.dp else 12.5.dp,
+                        iconSizeDp = if (state.isMaximized) 9.dp else 10.dp,
                         onClick = { onToggleMaximize(state.windowId) }
                     )
                     ChromeControlButton(
@@ -549,6 +550,7 @@ class WindowChromeOverlayManager(
                         tint = GlassPalette.PrismRose,
                         accentBg = GlassPalette.PrismRose.copy(alpha = 0.16f),
                         widthDp = btnWidthDp,
+                        iconSizeDp = 10.dp,
                         onClick = { onClose(state.windowId) }
                     )
                 }
@@ -563,8 +565,8 @@ class WindowChromeOverlayManager(
         } else {
             GlassPalette.TextMuted.copy(alpha = 0.65f)
         }
-        Canvas(modifier = Modifier.size(width = 8.dp, height = 12.dp)) {
-            val radius = 1.15.dp.toPx()
+        Canvas(modifier = Modifier.size(width = 6.dp, height = 10.dp)) {
+            val radius = 0.95.dp.toPx()
             val xs = listOf(size.width * 0.28f, size.width * 0.72f)
             val ys = listOf(size.height * 0.20f, size.height * 0.50f, size.height * 0.80f)
             for (x in xs) {
@@ -582,7 +584,7 @@ class WindowChromeOverlayManager(
         tint: Color,
         accentBg: Color,
         widthDp: androidx.compose.ui.unit.Dp,
-        iconSizeDp: androidx.compose.ui.unit.Dp = 13.5.dp,
+        iconSizeDp: androidx.compose.ui.unit.Dp = 10.dp,
         onClick: () -> Unit
     ) {
         val interaction = remember { MutableInteractionSource() }
@@ -590,8 +592,8 @@ class WindowChromeOverlayManager(
             modifier = Modifier
                 .width(widthDp)
                 .fillMaxHeight()
-                .padding(vertical = 4.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .padding(vertical = 3.dp)
+                .clip(RoundedCornerShape(5.dp))
                 .background(accentBg)
                 .clickable(
                     interactionSource = interaction,
@@ -616,10 +618,10 @@ class WindowChromeOverlayManager(
     )
 
     private fun computeButtonMetrics(titlebarRect: PixelRect, density: Float): ButtonMetrics {
-        val padX = (8f * density).roundToInt().coerceAtMost((titlebarRect.width / 12).coerceAtLeast(0))
-        val buttonGap = (4f * density).roundToInt().coerceAtLeast(1)
+        val padX = (6f * density).roundToInt().coerceAtMost((titlebarRect.width / 12).coerceAtLeast(0))
+        val buttonGap = (3f * density).roundToInt().coerceAtLeast(1)
         val maxButtonsTotal = (titlebarRect.width - padX * 2 - buttonGap * 2).coerceAtLeast(0)
-        val preferredBtnWidth = (26f * density).roundToInt()
+        val preferredBtnWidth = (20f * density).roundToInt()
         val buttonWidth = preferredBtnWidth
             .coerceAtMost((maxButtonsTotal / 3).coerceAtLeast(0))
             .coerceAtLeast(if (maxButtonsTotal >= 24) 8 else 0)

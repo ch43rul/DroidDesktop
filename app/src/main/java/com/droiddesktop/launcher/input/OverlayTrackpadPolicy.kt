@@ -1,5 +1,7 @@
 package com.droiddesktop.launcher.input
 
+import com.droiddesktop.launcher.tiling.PixelRect
+
 /**
  * Pure Kotlin policy rules governing the invisible fullscreen trackpad overlay and cursor
  * visibility without AccessibilityService. Keeps every decision JVM unit-testable so
@@ -43,6 +45,27 @@ object OverlayTrackpadPolicy {
             return false
         }
         return daemonReady || desktopInForeground
+    }
+
+    /**
+     * Computes the safe touch-capture rectangle for the invisible trackpad overlay so it never
+     * covers the status bar, Android left/right Back-swipe edge gesture zones, or bottom
+     * taskbar and system navigation bar.
+     */
+    fun computeSafeTrackpadRect(
+        displayWidth: Int,
+        displayHeight: Int,
+        topInsetPx: Int,
+        bottomInsetPx: Int,
+        sideInsetPx: Int
+    ): PixelRect {
+        val safeW = displayWidth.coerceAtLeast(1)
+        val safeH = displayHeight.coerceAtLeast(1)
+        val left = sideInsetPx.coerceIn(0, safeW / 3)
+        val right = (safeW - sideInsetPx).coerceIn(left + 1, safeW.coerceAtLeast(left + 1))
+        val top = topInsetPx.coerceIn(0, safeH / 3)
+        val bottom = (safeH - bottomInsetPx).coerceIn(top + 1, safeH.coerceAtLeast(top + 1))
+        return PixelRect(left = left, top = top, right = right, bottom = bottom)
     }
 
     /**

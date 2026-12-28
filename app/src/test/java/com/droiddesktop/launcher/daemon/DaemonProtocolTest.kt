@@ -115,6 +115,11 @@ class DaemonProtocolTest {
     }
 
     @Test
+    fun parsePairingReplyUsesDiscoveredPortForPlainSixDigitCode() {
+        assertEquals(41234 to "654321", AdbPairingNotificationHelper.parsePairingReply("654321", 41234))
+    }
+
+    @Test
     fun parsePairingReplyRejectsMissingPortAndInvalidValues() {
         assertNull(AdbPairingNotificationHelper.parsePairingReply("123456", null))
         assertNull(AdbPairingNotificationHelper.parsePairingReply("", 37845))

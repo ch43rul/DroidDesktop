@@ -37,7 +37,8 @@ class InputInjectionBridge(
     backend: InputBackend? = null,
     val cursorUiState: MutableStateFlow<CursorUiState> = MutableStateFlow(CursorUiState()),
     var onCursorMoved: ((Float, Float) -> Unit)? = null,
-    var onThreeFingerTap: (() -> Unit)? = null
+    var onThreeFingerTap: (() -> Unit)? = null,
+    var onUnroutedClickWithoutDaemon: (() -> Unit)? = null
 ) {
     @Volatile
     private var inputBackend: InputBackend? = backend
@@ -125,8 +126,8 @@ class InputInjectionBridge(
                 if (hit != null) {
                     hit.onClick?.invoke()
                 } else {
-                    val backend = inputBackend ?: return
-                    if (backend.isDaemonReady) {
+                    val backend = inputBackend
+                    if (backend != null && backend.isDaemonReady) {
                         if (backend.requiresOverlayPassThrough) {
                             backend.performWithPassThrough(PASS_THROUGH_CLICK_MS) {
                                 backend.injectPrimaryClick(action.x, action.y)
@@ -134,6 +135,8 @@ class InputInjectionBridge(
                         } else {
                             backend.injectPrimaryClick(action.x, action.y)
                         }
+                    } else {
+                        onUnroutedClickWithoutDaemon?.invoke()
                     }
                 }
             }
@@ -156,8 +159,8 @@ class InputInjectionBridge(
                 if (hit != null) {
                     hit.onClick?.invoke()
                 } else {
-                    val backend = inputBackend ?: return
-                    if (backend.isDaemonReady) {
+                    val backend = inputBackend
+                    if (backend != null && backend.isDaemonReady) {
                         if (backend.requiresOverlayPassThrough) {
                             backend.performWithPassThrough(PASS_THROUGH_DOUBLE_CLICK_MS) {
                                 backend.injectDoubleClick(action.x, action.y)
@@ -165,6 +168,8 @@ class InputInjectionBridge(
                         } else {
                             backend.injectDoubleClick(action.x, action.y)
                         }
+                    } else {
+                        onUnroutedClickWithoutDaemon?.invoke()
                     }
                 }
             }
@@ -187,8 +192,8 @@ class InputInjectionBridge(
                 if (hit != null) {
                     hit.onRightClick?.invoke(action.x, action.y)
                 } else {
-                    val backend = inputBackend ?: return
-                    if (backend.isDaemonReady) {
+                    val backend = inputBackend
+                    if (backend != null && backend.isDaemonReady) {
                         if (backend.requiresOverlayPassThrough) {
                             backend.performWithPassThrough(PASS_THROUGH_CLICK_MS) {
                                 backend.injectSecondaryClick(action.x, action.y)
@@ -196,6 +201,8 @@ class InputInjectionBridge(
                         } else {
                             backend.injectSecondaryClick(action.x, action.y)
                         }
+                    } else {
+                        onUnroutedClickWithoutDaemon?.invoke()
                     }
                 }
             }
@@ -322,7 +329,7 @@ class InputInjectionBridge(
     }
 
     private companion object {
-        const val PASS_THROUGH_CLICK_MS = 110L
-        const val PASS_THROUGH_DOUBLE_CLICK_MS = 220L
+        const val PASS_THROUGH_CLICK_MS = 140L
+        const val PASS_THROUGH_DOUBLE_CLICK_MS = 260L
     }
 }

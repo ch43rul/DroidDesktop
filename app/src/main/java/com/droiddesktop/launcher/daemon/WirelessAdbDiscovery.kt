@@ -3,6 +3,7 @@ package com.droiddesktop.launcher.daemon
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresApi
@@ -23,7 +24,9 @@ class WirelessAdbDiscovery(context: Context) {
 
     private val appContext: Context = context.applicationContext
     private val nsdManager: NsdManager? = appContext.getSystemService(NsdManager::class.java)
+    private val wifiManager: WifiManager? = appContext.getSystemService(WifiManager::class.java)
     private val lock = Any()
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     private val callbackExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "DroidDesktop-NsdCallback").apply { isDaemon = true }
@@ -53,6 +56,21 @@ class WirelessAdbDiscovery(context: Context) {
     fun startDiscovery() {
         val manager = nsdManager ?: return
         synchronized(lock) {
+            if (multicastLock?.isHeld != true) {
+                runCatching {
+                    val lockObj = multicastLock
+                        ?: wifiManager?.createMulticastLock("droiddesktop_mdns")?.apply {
+                            setReferenceCounted(false)
+                        }
+                    if (lockObj != null) {
+                        lockObj.acquire()
+                        multicastLock = lockObj
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "Failed to acquire Wi-Fi MulticastLock for mDNS discovery", err)
+                }
+            }
+
             if (!pairingDiscoveryActive) {
                 val listener = createDiscoveryListener(isPairing = true)
                 pairingDiscoveryListener = listener
@@ -105,12 +123,21 @@ class WirelessAdbDiscovery(context: Context) {
                     runCatching { manager.stopServiceDiscovery(listener) }
                 }
             }
+            multicastLock?.let { lockObj ->
+                runCatching {
+                    if (lockObj.isHeld) lockObj.release()
+                }.onFailure { err ->
+                    Log.w(TAG, "Failed to release Wi-Fi MulticastLock", err)
+                }
+            }
+            multicastLock = null
             pairingDiscoveryListener = null
             connectDiscoveryListener = null
             pairingDiscoveryActive = false
             connectDiscoveryActive = false
             pendingResolves.clear()
             resolveInFlight = false
+            _pairingEndpoint.value = null
             _isDiscovering.value = false
         }
     }

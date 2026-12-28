@@ -149,6 +149,8 @@ class LiquidCursorOverlay(
     }
 }
 
+private const val CURSOR_SCALE_FACTOR = 0.74f
+
 @Composable
 private fun LiquidCursorSurface(cursorState: StateFlow<CursorUiState>) {
     val state by cursorState.collectAsState()
@@ -169,7 +171,7 @@ private fun LiquidCursorSurface(cursorState: StateFlow<CursorUiState>) {
     }
 
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val d = density
+        val d = density * CURSOR_SCALE_FACTOR
         val rp = rippleProgress.value
         if (hasRippled && rp < 1f) {
             drawClickRipple(origin = rippleOrigin, progress = rp, scale = d)

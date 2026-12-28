@@ -65,9 +65,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droiddesktop.launcher.core.AppContainer
 import com.droiddesktop.launcher.core.AppInfo
+import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.input.HoverContext
 import com.droiddesktop.launcher.input.OverlayHitTarget
-import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.shader.liquidGlass
 import com.droiddesktop.launcher.tiling.PixelRect
 import com.droiddesktop.launcher.ui.theme.GlassPalette
@@ -77,7 +77,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Windows 11-inspired Liquid Glass Start Menu anchored bottom-left above the Start button.
+ * Compact Windows 11-inspired Liquid Glass Start Menu anchored bottom-left above the Start button.
  * Supports live search (via physical or 100% Floating Glass Keyboard), pinned apps strip,
  * A–Z app grid, Daemon/Freeform status badge, Setup Wizard shortcut, and Home Settings exit.
  */
@@ -92,6 +92,7 @@ fun StartMenuOverlay(
     val daemonState by container.daemonBridge.connectionState.collectAsState()
     val devStatus by container.daemonBridge.developerModeStatus.collectAsState()
     val displaySize by container.currentDisplaySize.collectAsState()
+    val isKeyboardOpen by container.isVirtualKeyboardOpen.collectAsState()
 
     var searchQuery by remember { mutableStateOf("") }
 
@@ -117,13 +118,14 @@ fun StartMenuOverlay(
     }
     val statusLabel = when {
         isDaemonConnected -> "Daemon"
-        devStatus.isFreeformReady -> "Freeform Dev"
+        devStatus.isFreeformReady -> "Freeform"
         else -> "Pairing"
     }
-    val maxWidthDp = ((displaySize.first / context.resources.displayMetrics.density) * 0.86f)
-        .coerceIn(300f, 440f).dp
-    val maxHeightDp = ((displaySize.second / context.resources.displayMetrics.density) * 0.66f)
-        .coerceIn(340f, 560f).dp
+    val density = context.resources.displayMetrics.density
+    val maxWidthDp = ((displaySize.first / density) * 0.76f)
+        .coerceIn(252f, 340f).dp
+    val maxHeightDp = ((displaySize.second / density) * 0.56f)
+        .coerceIn(260f, 400f).dp
 
     DisposableEffect(container) {
         onDispose {
@@ -137,13 +139,13 @@ fun StartMenuOverlay(
             .height(maxHeightDp)
             .liquidGlass(
                 shaderEngine = container.shaderEngine,
-                cornerRadius = 22.dp,
+                cornerRadius = 16.dp,
                 tintColor = GlassPalette.GlassSurfaceElevated,
-                borderWidth = 1.dp,
+                borderWidth = 0.85.dp,
                 elevationShadow = true
             )
-            .clip(RoundedCornerShape(22.dp))
-            .background(GlassPalette.DeepObsidian.copy(alpha = 0.56f))
+            .clip(RoundedCornerShape(16.dp))
+            .background(GlassPalette.DeepObsidian.copy(alpha = 0.62f))
             .onGloballyPositioned { coords ->
                 val pos = coords.positionOnScreen()
                 val rect = PixelRect(
@@ -161,33 +163,33 @@ fun StartMenuOverlay(
                     )
                 )
             }
-            .padding(14.dp)
+            .padding(10.dp)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Search bar
+            // Compact search bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(40.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .height(30.dp)
+                    .clip(RoundedCornerShape(10.dp))
                     .background(Color.White.copy(alpha = 0.08f))
-                    .border(0.75.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(14.dp))
-                    .padding(horizontal = 12.dp),
+                    .border(0.65.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Search,
                     contentDescription = null,
                     tint = GlassPalette.PrismCyan,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(14.dp)
                 )
                 Box(modifier = Modifier.weight(1f)) {
                     if (searchQuery.isEmpty()) {
                         Text(
                             text = "Cari aplikasi...",
                             color = GlassPalette.TextMuted,
-                            fontSize = 13.sp
+                            fontSize = 11.sp
                         )
                     }
                     BasicTextField(
@@ -196,7 +198,7 @@ fun StartMenuOverlay(
                         singleLine = true,
                         textStyle = TextStyle(
                             color = GlassPalette.TextPrimary,
-                            fontSize = 13.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Medium
                         ),
                         cursorBrush = SolidColor(GlassPalette.PrismCyan),
@@ -209,38 +211,38 @@ fun StartMenuOverlay(
                         contentDescription = "Hapus pencarian",
                         tint = GlassPalette.TextSecondary,
                         modifier = Modifier
-                            .size(16.dp)
+                            .size(13.dp)
                             .clickable { searchQuery = "" }
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            // Pinned apps row
+            // Pinned apps strip
             if (pinnedApps.isNotEmpty() && searchQuery.isBlank()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.PushPin,
                         contentDescription = null,
                         tint = GlassPalette.PrismCyan,
-                        modifier = Modifier.size(13.dp)
+                        modifier = Modifier.size(11.dp)
                     )
                     Text(
-                        text = "Disematkan",
+                        text = "Pin",
                         color = GlassPalette.TextSecondary,
-                        fontSize = 11.5.sp,
+                        fontSize = 9.5.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(vertical = 2.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    contentPadding = PaddingValues(vertical = 1.dp)
                 ) {
                     items(pinnedApps, key = { "pin:${it.componentKey}" }) { app ->
                         StartAppTile(
@@ -248,11 +250,11 @@ fun StartMenuOverlay(
                             container = container,
                             isPinned = true,
                             compact = true,
-                            modifier = Modifier.width(68.dp)
+                            modifier = Modifier.width(52.dp)
                         )
                     }
                 }
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(6.dp))
             }
 
             // All Apps A–Z header
@@ -262,28 +264,28 @@ fun StartMenuOverlay(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = if (searchQuery.isBlank()) "Semua Aplikasi (${filteredApps.size})" else "Hasil (${filteredApps.size})",
+                    text = if (searchQuery.isBlank()) "Aplikasi (${filteredApps.size})" else "Hasil (${filteredApps.size})",
                     color = GlassPalette.TextSecondary,
-                    fontSize = 11.5.sp,
+                    fontSize = 9.5.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "Tahan ikon untuk pin",
+                    text = "Tahan = pin",
                     color = GlassPalette.TextMuted,
-                    fontSize = 10.sp
+                    fontSize = 8.5.sp
                 )
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 72.dp),
+                columns = GridCells.Adaptive(minSize = 54.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(bottom = 8.dp)
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                contentPadding = PaddingValues(bottom = 4.dp)
             ) {
                 items(filteredApps, key = { it.componentKey }) { app ->
                     StartAppTile(
@@ -296,54 +298,72 @@ fun StartMenuOverlay(
             }
 
             HorizontalDivider(thickness = 0.5.dp, color = GlassPalette.GlassBorderSubtle)
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
-            // Footer bar: Daemon status pill + Setup Wizard + Keyboard + Home Settings
+            // Footer bar: status pill + Keyboard + Setup + Home
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Status pill
+                val openStatusAction = {
+                    if (!isDaemonConnected) {
+                        container.openSetupWizard()
+                    } else {
+                        container.toggleControlPanel()
+                    }
+                }
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(8.dp))
                         .background(statusColor.copy(alpha = 0.16f))
                         .border(
-                            0.75.dp,
+                            0.65.dp,
                             statusColor.copy(alpha = 0.55f),
-                            RoundedCornerShape(10.dp)
+                            RoundedCornerShape(8.dp)
                         )
-                        .clickable {
-                            if (!isDaemonConnected) {
-                                container.openSetupWizard()
-                            } else {
-                                container.toggleControlPanel()
-                            }
+                        .onGloballyPositioned { coords ->
+                            val pos = coords.positionOnScreen()
+                            container.hitTestRegistry.register(
+                                OverlayHitTarget(
+                                    id = "popup:start:status",
+                                    rect = PixelRect(
+                                        pos.x.roundToInt(),
+                                        pos.y.roundToInt(),
+                                        (pos.x + coords.size.width).roundToInt(),
+                                        (pos.y + coords.size.height).roundToInt()
+                                    ),
+                                    zLayer = AppContainer.Z_POPUP + 2,
+                                    hoverContext = HoverContext.CLICKABLE,
+                                    onClick = openStatusAction
+                                )
+                            )
                         }
-                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                        .clickable(onClick = openStatusAction)
+                        .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(7.dp)
+                            .size(6.dp)
                             .clip(CircleShape)
                             .background(statusColor)
                     )
                     Text(
                         text = statusLabel,
                         color = GlassPalette.TextPrimary,
-                        fontSize = 11.sp,
+                        fontSize = 9.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     StartFooterIconButton(
                         icon = Icons.Rounded.Keyboard,
                         contentDescription = "Virtual Keyboard",
-                        active = container.isVirtualKeyboardOpen.collectAsState().value,
+                        active = isKeyboardOpen,
                         hitId = "popup:start:kbd",
                         container = container,
                         onClick = { container.toggleVirtualKeyboard() }
@@ -402,12 +422,12 @@ private fun StartAppTile(
                 title = app.label,
                 actions = listOf(
                     ContextMenuAction(
-                        label = "Buka Aplikasi",
+                        label = "Buka",
                         icon = Icons.Rounded.PlayArrow,
                         onClick = { container.openApp(app) }
                     ),
                     ContextMenuAction(
-                        label = if (isPinned) "Unpin dari Taskbar" else "Pin ke Taskbar",
+                        label = if (isPinned) "Unpin" else "Pin Taskbar",
                         icon = Icons.Rounded.PushPin,
                         onClick = { container.settingsStore.togglePinPackage(app.packageName) }
                     )
@@ -424,7 +444,7 @@ private fun StartAppTile(
 
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(Color.White.copy(alpha = 0.04f))
             .onGloballyPositioned { coords ->
                 val pos = coords.positionOnScreen()
@@ -450,14 +470,14 @@ private fun StartAppTile(
                 onClick = { container.openApp(app) },
                 onLongClick = { openContext() }
             )
-            .padding(horizontal = 4.dp, vertical = 8.dp),
+            .padding(horizontal = 3.dp, vertical = 5.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Box(
             modifier = Modifier
-                .size(if (compact) 36.dp else 40.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .size(30.dp)
+                .clip(RoundedCornerShape(9.dp))
                 .background(GlassPalette.GlassSurface),
             contentAlignment = Alignment.Center
         ) {
@@ -466,13 +486,13 @@ private fun StartAppTile(
                     bitmap = iconBitmap!!.asImageBitmap(),
                     contentDescription = app.label,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(if (compact) 36.dp else 40.dp)
+                    modifier = Modifier.size(30.dp)
                 )
             } else {
                 Text(
                     text = app.label.take(1).uppercase(Locale.ROOT),
                     color = GlassPalette.PrismCyan,
-                    fontSize = 15.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -480,7 +500,8 @@ private fun StartAppTile(
         Text(
             text = app.label,
             color = GlassPalette.TextPrimary,
-            fontSize = 10.5.sp,
+            fontSize = 8.5.sp,
+            lineHeight = 10.sp,
             fontWeight = FontWeight.Medium,
             textAlign = TextAlign.Center,
             maxLines = 1,
@@ -504,17 +525,17 @@ private fun StartFooterIconButton(
     }
     Box(
         modifier = Modifier
-            .size(32.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .size(26.dp)
+            .clip(RoundedCornerShape(8.dp))
             .background(
                 if (active) GlassPalette.PrismCyan.copy(alpha = 0.24f)
                 else Color.White.copy(alpha = 0.08f)
             )
             .border(
-                0.75.dp,
+                0.65.dp,
                 if (active) GlassPalette.PrismCyan.copy(alpha = 0.7f)
                 else GlassPalette.GlassBorderSubtle,
-                RoundedCornerShape(10.dp)
+                RoundedCornerShape(8.dp)
             )
             .onGloballyPositioned { coords ->
                 val pos = coords.positionOnScreen()
@@ -541,7 +562,7 @@ private fun StartFooterIconButton(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = if (active) GlassPalette.PrismCyan else GlassPalette.TextPrimary,
-            modifier = Modifier.size(16.dp)
+            modifier = Modifier.size(13.dp)
         )
     }
 }

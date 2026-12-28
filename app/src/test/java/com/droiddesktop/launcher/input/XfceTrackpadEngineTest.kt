@@ -94,19 +94,21 @@ class XfceTrackpadEngineTest {
     }
 
     @Test
-    fun engine_singleTapWaits145msWindowBeforeLeftClick() {
+    fun engine_singleTapWaitsSingleTapWindowBeforeLeftClick() {
         val engine = createEngine()
         assertTrue(engine.onPointerDown(400f, 400f, 100L).isEmpty())
         assertTrue(engine.needsTick)
 
         val upActions = engine.onPointerUp(404f, 402f, 160L)
-        assertTrue("Single tap waits for 145ms double-tap window", upActions.isEmpty())
-        assertTrue("needsTick must stay true during 145ms single-tap window", engine.needsTick)
+        assertTrue("Single tap waits for double-tap window", upActions.isEmpty())
+        assertTrue("needsTick must stay true during single-tap window", engine.needsTick)
 
-        assertTrue(engine.tick(304L).isEmpty())
+        val windowMs = XfceTrackpadEngine.SINGLE_TAP_DOUBLE_WINDOW_MS
+        assertEquals(125L, windowMs)
+        assertTrue(engine.tick(160L + windowMs - 1L).isEmpty())
         assertTrue(engine.needsTick)
 
-        val fired = engine.tick(305L)
+        val fired = engine.tick(160L + windowMs)
         assertEquals(listOf(TrackpadAction.LeftClick(500f, 500f)), fired)
         assertFalse(engine.needsTick)
     }
@@ -114,7 +116,7 @@ class XfceTrackpadEngineTest {
     @Test
     fun engine_quickTapAcceptsLargerQuickTapSlop() {
         val engine = createEngine(density = 2f, touchSlopPx = 16f)
-        // tapSlop = max(23.2, 22) = 23.2f; quickTapSlop = max(29.6, 32) = 32f.
+        // tapSlop = max(25.6, 26) = 26f; quickTapSlop = max(32, 36) = 36f.
         engine.onPointerDown(400f, 400f, 0L)
         engine.onPointerMove(428f, 400f, 40L) // dist = 28f (between tapSlop and quickTapSlop)
         val up = engine.onPointerUp(428f, 400f, 120L) // duration = 120ms <= 160ms
@@ -127,13 +129,13 @@ class XfceTrackpadEngineTest {
     }
 
     @Test
-    fun engine_doubleTapWithin145msEmitsDoubleClickWithoutLeftClick() {
+    fun engine_doubleTapWithinWindowEmitsDoubleClickWithoutLeftClick() {
         val engine = createEngine()
         engine.onPointerDown(400f, 400f, 0L)
         assertTrue(engine.onPointerUp(400f, 400f, 50L).isEmpty())
         assertTrue(engine.needsTick)
 
-        // Second tap lands 90ms after first lift (within 145ms window).
+        // Second tap lands 90ms after first lift (within SINGLE_TAP_DOUBLE_WINDOW_MS = 125ms).
         assertTrue(engine.onPointerDown(402f, 400f, 140L).isEmpty())
         assertTrue("needsTick must be true for tap-and-a-half 135ms engage timer", engine.needsTick)
 
@@ -153,8 +155,11 @@ class XfceTrackpadEngineTest {
         engine.onPointerDown(400f, 400f, 10L)
         engine.onPointerUp(400f, 400f, 60L)
 
-        // 145ms single-tap window fires LeftClick at 205ms.
-        assertEquals(listOf(TrackpadAction.LeftClick(500f, 500f)), engine.tick(205L))
+        // Single-tap window fires LeftClick after SINGLE_TAP_DOUBLE_WINDOW_MS.
+        assertEquals(
+            listOf(TrackpadAction.LeftClick(500f, 500f)),
+            engine.tick(60L + XfceTrackpadEngine.SINGLE_TAP_DOUBLE_WINDOW_MS)
+        )
 
         // Second touch lands at 300ms (240ms after first lift, inside 440ms arm window).
         assertTrue(engine.onPointerDown(400f, 400f, 300L, HoverContext.DRAGGABLE_CONTENT).isEmpty())
@@ -214,7 +219,10 @@ class XfceTrackpadEngineTest {
 
         engine.onPointerDown(400f, 400f, 0L)
         engine.onPointerUp(400f, 400f, 50L)
-        assertEquals(listOf(TrackpadAction.LeftClick(500f, 500f)), engine.tick(195L))
+        assertEquals(
+            listOf(TrackpadAction.LeftClick(500f, 500f)),
+            engine.tick(50L + XfceTrackpadEngine.SINGLE_TAP_DOUBLE_WINDOW_MS)
+        )
 
         // Inside 440ms arm window (250 - 50 = 200ms), lifted before 135ms without dragging -> LeftClick.
         engine.onPointerDown(400f, 400f, 250L)
@@ -275,7 +283,7 @@ class XfceTrackpadEngineTest {
         assertEquals(1, nextMove.size)
         assertTrue(nextMove[0] is TrackpadAction.MoveCursor)
 
-        // Total distance 60.8f > quickTapSlop 32f -> no tap emitted on release.
+        // Total distance 60.8f > quickTapSlop 36f -> no tap emitted on release.
         assertTrue(engine.onPointerUp(360f, 310f, 50L).isEmpty())
     }
 
@@ -383,6 +391,40 @@ class XfceTrackpadEngineTest {
 
         assertTrue(engine.onPointerUp(1890f, 580f, 48L).isEmpty())
         assertFalse(engine.isEdgeScrolling)
+    }
+
+    @Test
+    fun engine_setEdgeScrollRightEdgePxUsesSafeEdgeAndSanitizesInvalidValues() {
+        val engine = createEngine(width = 1920, height = 1080, edgeStripPx = 64f, density = 2f)
+        engine.setCursorPosition(700f, 400f)
+
+        // With safe right edge at 1860f and strip width 64f, edge strip starts at x = 1796f.
+        engine.setEdgeScrollRightEdgePx(1860f)
+
+        assertTrue(engine.onPointerDown(1790f, 500f, 0L).isEmpty())
+        assertFalse("x left of safe strip must not enter edge scrolling", engine.isEdgeScrolling)
+        engine.onPointerUp(1790f, 500f, 20L)
+
+        assertTrue(engine.onPointerDown(1800f, 500f, 40L).isEmpty())
+        assertTrue("x inside safe strip must enter edge scrolling", engine.isEdgeScrolling)
+        val scroll = engine.onPointerMove(1800f, 440f, 56L)
+        assertEquals(1, scroll.size)
+        assertTrue(scroll[0] is TrackpadAction.Scroll)
+        assertEquals(700f, engine.cursorX, 0.001f)
+        assertEquals(400f, engine.cursorY, 0.001f)
+        engine.onPointerUp(1800f, 440f, 72L)
+
+        // Invalid values and null fall back to displayWidth (strip starts at 1856f).
+        for (invalid in listOf(Float.NaN, Float.POSITIVE_INFINITY, -10f, null)) {
+            engine.setEdgeScrollRightEdgePx(invalid)
+            engine.onPointerDown(1800f, 500f, 100L)
+            assertFalse("invalid=$invalid must fall back to displayWidth", engine.isEdgeScrolling)
+            engine.onPointerUp(1800f, 500f, 120L)
+        }
+
+        engine.onPointerDown(1860f, 500f, 140L)
+        assertTrue(engine.isEdgeScrolling)
+        engine.onPointerUp(1860f, 500f, 160L)
     }
 
     @Test

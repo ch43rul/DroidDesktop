@@ -136,6 +136,7 @@ class AppContainer(context: Context) {
     val taskbarAttached: StateFlow<Boolean> = _taskbarAttached.asStateFlow()
 
     private val _isActivityResumed = MutableStateFlow(false)
+    private val _isPairingWatchActive = MutableStateFlow(false)
 
     val floatingPairingOverlay: FloatingPairingOverlay = FloatingPairingOverlay(
         context = appContext,
@@ -155,6 +156,8 @@ class AppContainer(context: Context) {
     private var lastOverlayWindowManager: WindowManager? = null
     private var autoNullImeAttempted = false
     private var daemonTaskPollerJob: Job? = null
+    @Volatile
+    private var lastUnroutedClickToastMs: Long = 0L
 
     val tilingCoordinator: AutoTilingCoordinator = AutoTilingCoordinator(
         platformActions = object : TilingPlatformActions {
@@ -272,6 +275,19 @@ class AppContainer(context: Context) {
 
     init {
         inputBridge.onThreeFingerTap = { toggleControlPanel() }
+        inputBridge.onUnroutedClickWithoutDaemon = {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastUnroutedClickToastMs >= UNROUTED_CLICK_TOAST_THROTTLE_MS) {
+                lastUnroutedClickToastMs = now
+                appScope.launch(Dispatchers.Main.immediate) {
+                    Toast.makeText(
+                        appContext,
+                        "Aktifkan Daemon Wireless Debugging agar klik mouse bekerja di aplikasi lain",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
         inputBridge.setInputBackend(object : InputBackend {
             override val isDaemonReady: Boolean
                 get() = daemonBridge.isReady
@@ -428,6 +444,22 @@ class AppContainer(context: Context) {
         }
 
         appScope.launch {
+            daemonBridge.discovery.pairingEndpoint.collect { endpoint ->
+                if (endpoint != null &&
+                    (_isPairingWatchActive.value || (!daemonBridge.isReady && daemonBridge.discovery.isDiscovering.value))
+                ) {
+                    runCatching {
+                        AdbPairingNotificationHelper.showPairingCodeHeadsUp(
+                            appContext,
+                            endpoint.host,
+                            endpoint.port
+                        )
+                    }
+                }
+            }
+        }
+
+        appScope.launch {
             taskbarOverlay.isAttachedFlow.collect { attached ->
                 _taskbarAttached.value = attached
                 if (attached) {
@@ -447,12 +479,21 @@ class AppContainer(context: Context) {
         cursorOverlay?.bringToFront()
     }
 
+    fun onPairingSucceeded() {
+        _isPairingWatchActive.value = false
+        daemonBridge.discovery.stopDiscovery()
+        floatingPairingOverlay.hide()
+    }
+
     fun startBuiltInWirelessPairing(context: Context) {
-        daemonBridge.discovery.startDiscovery()
-        runCatching { AdbPairingNotificationHelper.showPairingNotification(appContext) }
-        if (isOverlayGranted()) {
-            floatingPairingOverlay.show()
+        if (isNullImeActive()) {
+            restorePreviousIme()
         }
+        _isPairingWatchActive.value = true
+        daemonBridge.discovery.startDiscovery()
+        runCatching { AdbPairingNotificationHelper.showWaitingNotification(appContext) }
+        // Do NOT auto-show floatingPairingOverlay so Android Settings remains unobstructed;
+        // pairing proceeds cleanly via the instant top Heads-Up notification.
         val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -487,6 +528,7 @@ class AppContainer(context: Context) {
         val (w, h) = _currentDisplaySize.value
         val settings = settingsStore.settingsFlow.value
         overlayTrackpadController.updateDisplaySize(w, h)
+        syncTrackpadSafeInsets(appContext, windowManager)
         overlayTrackpadController.setSensitivity(settings.pointerSensitivity)
         overlayTrackpadController.setAcceleration(settings.pointerAcceleration)
         overlayTrackpadController.setEdgeScrollStripDp(settings.edgeScrollStripDp)
@@ -736,9 +778,21 @@ class AppContainer(context: Context) {
         }
         taskbarOverlay.updateDisplaySize(safeW, safeH)
         overlayTrackpadController.updateDisplaySize(safeW, safeH)
+        syncTrackpadSafeInsets(context, context.getSystemService(WindowManager::class.java))
         if (sizeChanged && floatingKeyboardOverlay.isVisible) {
             floatingKeyboardOverlay.updateScale(parseKeyboardScale(settingsStore.settingsFlow.value.keyboardScale))
         }
+    }
+
+    private fun syncTrackpadSafeInsets(context: Context, windowManager: WindowManager?) {
+        val density = context.resources.displayMetrics.density
+        val statusBarInset = readStatusBarInsetPx(context, density)
+        val navBarBottomPx = FloatingTaskbarOverlay.readSystemNavBarBottomPx(context, windowManager)
+        val taskbarReserved = FloatingTaskbarOverlay.taskbarReservedBottomPx(density, navBarBottomPx)
+        overlayTrackpadController.updateSafeInsets(
+            topPx = statusBarInset + (6f * density).roundToInt(),
+            bottomPx = taskbarReserved
+        )
     }
 
     fun getNullImeComponentId(): String =
@@ -1056,6 +1110,7 @@ class AppContainer(context: Context) {
 
         private const val WINDOWING_MODE_FREEFORM = 5
         private const val DAEMON_TASK_POLL_INTERVAL_MS = 1200L
+        private const val UNROUTED_CLICK_TOAST_THROTTLE_MS = 8000L
 
         fun parseKeyboardScale(raw: String): KeyboardScale =
             KeyboardScale.entries.firstOrNull { it.name == raw } ?: KeyboardScale.STANDARD
@@ -1072,17 +1127,26 @@ class AppContainer(context: Context) {
             return dm.widthPixels.coerceAtLeast(1080) to dm.heightPixels.coerceAtLeast(1080)
         }
 
-        private fun buildConstraints(context: Context, widthPx: Int, heightPx: Int): LayoutConstraints {
-            val density = context.resources.displayMetrics.density
+        private fun readStatusBarInsetPx(context: Context, density: Float): Int {
             val statusBarResId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
-            val statusBarInset = if (statusBarResId > 0) {
+            return if (statusBarResId > 0) {
                 context.resources.getDimensionPixelSize(statusBarResId)
             } else {
                 (28f * density).roundToInt()
             }
-            val taskbarReserved = FloatingTaskbarOverlay.taskbarReservedBottomPx(density)
-            val titlebarHeight = (36f * density).roundToInt()
-            val gap = (8f * density).roundToInt()
+        }
+
+        private fun buildConstraints(context: Context, widthPx: Int, heightPx: Int): LayoutConstraints {
+            val density = context.resources.displayMetrics.density
+            val statusBarInset = readStatusBarInsetPx(context, density)
+            val navBarBottomPx = FloatingTaskbarOverlay.readSystemNavBarBottomPx(
+                context,
+                context.getSystemService(WindowManager::class.java)
+            )
+            val taskbarReserved = FloatingTaskbarOverlay.taskbarReservedBottomPx(density, navBarBottomPx)
+            val titlebarHeight = (26f * density).roundToInt()
+            val gap = (5f * density).roundToInt()
+            val sidePadding = (5f * density).roundToInt()
             return LayoutConstraints(
                 displayWidth = widthPx,
                 displayHeight = heightPx,
@@ -1090,7 +1154,7 @@ class AppContainer(context: Context) {
                 taskbarReservedBottomPx = taskbarReserved,
                 titlebarHeightPx = titlebarHeight,
                 gapPx = gap,
-                sidePaddingPx = gap
+                sidePaddingPx = sidePadding
             )
         }
     }

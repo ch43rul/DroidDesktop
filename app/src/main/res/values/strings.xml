@@ -9,6 +9,10 @@
     <string name="fgs_notification_text">Mode desktop Liquid Glass berjalan — ketuk untuk kembali ke Desktop.</string>
     <string name="pairing_channel_name">Wireless Debugging Pairing</string>
     <string name="pairing_channel_description">Notifikasi balas cepat untuk memasukkan kode 6 digit Wireless Debugging tanpa Shizuku.</string>
+    <string name="pairing_wait_channel_name">Wireless Debugging (Menunggu)</string>
+    <string name="pairing_headsup_channel_name">Popup Kode Pairing Wireless Debugging</string>
+    <string name="pairing_wait_title">Menunggu kode pairing...</string>
+    <string name="pairing_wait_text">Buka Debugging Nirkabel → ketuk Sandingkan perangkat dengan kode penyandingan.</string>
     <string name="pairing_notification_title">Pairing Wireless Debugging DroidDesktop</string>
     <string name="pairing_notification_text">Ketuk Balas lalu ketik kode 6 digit (atau PORT:KODE jika port belum terdeteksi).</string>
 </resources>

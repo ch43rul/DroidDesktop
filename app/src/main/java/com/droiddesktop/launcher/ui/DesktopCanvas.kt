@@ -1,6 +1,7 @@
 package com.droiddesktop.launcher.ui
 
 import android.graphics.Bitmap
+import android.view.WindowManager
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -12,11 +13,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,12 +47,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -59,11 +62,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droiddesktop.launcher.core.AppContainer
 import com.droiddesktop.launcher.core.AppInfo
+import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.input.HoverContext
 import com.droiddesktop.launcher.input.OverlayHitTarget
 import com.droiddesktop.launcher.shader.LiquidMeshWallpaper
 import com.droiddesktop.launcher.shader.WallpaperMode
-import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.shader.liquidGlass
 import com.droiddesktop.launcher.tiling.PixelRect
 import com.droiddesktop.launcher.ui.theme.GlassPalette
@@ -78,8 +81,8 @@ import kotlin.math.roundToInt
 /**
  * Full-screen interactive desktop workspace hosting:
  * - Interactive AGSL [LiquidMeshWallpaper] (pauses automatically when windows cover the desktop)
- * - Subtle ambient Liquid Glass clock/status widget
- * - Draggable desktop shortcut icons persisted via [AppContainer.settingsStore]
+ * - Compact ambient Liquid Glass clock/status widget
+ * - Collision-free draggable desktop shortcut icons via [DesktopIconGridLayout]
  * - Right-click (0.5s hold / 2-finger tap / CanvaLite RMB) desktop context menu
  * - Fallback embedded taskbar & popups when system overlay permission is not yet active
  * - [SetupWizardDialog]
@@ -89,8 +92,10 @@ import kotlin.math.roundToInt
 fun DesktopCanvas(
     container: AppContainer,
     onPickGalleryWallpaper: () -> Unit,
+    onRequestNotificationPermission: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val density = LocalDensity.current
     val settings by container.settingsStore.settingsFlow.collectAsState()
     val apps by container.installedAppsRepository.apps.collectAsState()
@@ -104,22 +109,66 @@ fun DesktopCanvas(
     val contextMenu by container.contextMenuState.collectAsState()
     val wizardOpen by container.isSetupWizardOpen.collectAsState()
 
-    val iconCellW = with(density) { 84.dp.toPx() }
-    val iconCellH = with(density) { 96.dp.toPx() }
-    val topMarginPx = with(density) { 108.dp.toPx() }
-    val leftMarginPx = with(density) { 20.dp.toPx() }
-    val reservedBottomPx = with(density) {
-        (FloatingTaskbarOverlay.TASKBAR_HEIGHT_DP +
-            FloatingTaskbarOverlay.TASKBAR_BOTTOM_MARGIN_DP + 16f).dp.toPx()
+    val fallbackStatusBarDp = remember(context, density.density) {
+        val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        if (resId > 0) {
+            (context.resources.getDimensionPixelSize(resId) / density.density).dp
+        } else {
+            24.dp
+        }
+    }
+    val statusBarTopPx = WindowInsets.statusBars.getTop(density)
+    val statusBarDp = if (statusBarTopPx > 0) with(density) { statusBarTopPx.toDp() } else fallbackStatusBarDp
+
+    val navBarBottomPx = remember(context, displaySize) {
+        FloatingTaskbarOverlay.readSystemNavBarBottomPx(
+            context,
+            context.getSystemService(WindowManager::class.java)
+        )
     }
 
-    // Desktop shows pinned apps first followed by installed apps up to a clean desktop cap.
+    val iconCellW = with(density) { 56.dp.toPx() }
+    val iconCellH = with(density) { 64.dp.toPx() }
+    val topMarginPx = with(density) { (statusBarDp + 54.dp).toPx() }
+    val leftMarginPx = with(density) { 10.dp.toPx() }
+    val rightMarginPx = with(density) { 10.dp.toPx() }
+    val reservedBottomPx = FloatingTaskbarOverlay
+        .taskbarReservedBottomPx(density.density, navBarBottomPx)
+        .toFloat()
+
+    // Desktop shows pinned apps first followed by installed apps up to 24 (capped by grid capacity).
     val desktopApps = remember(apps, settings.pinnedPackages) {
         val byPkg = apps.associateBy { it.packageName }
         val pinnedFirst = settings.pinnedPackages.mapNotNull { byPkg[it] }
         val pinnedSet = pinnedFirst.map { it.componentKey }.toHashSet()
         val others = apps.filterNot { pinnedSet.contains(it.componentKey) }
-        (pinnedFirst + others).take(16)
+        (pinnedFirst + others).take(24)
+    }
+    val appsByKey = remember(desktopApps) { desktopApps.associateBy { it.componentKey } }
+
+    val placedIcons = remember(
+        desktopApps,
+        settings.desktopIconPositions,
+        displaySize,
+        leftMarginPx,
+        rightMarginPx,
+        topMarginPx,
+        reservedBottomPx,
+        iconCellW,
+        iconCellH
+    ) {
+        DesktopIconGridLayout.computeLayout(
+            keys = desktopApps.map { it.componentKey },
+            savedPositions = settings.desktopIconPositions,
+            displayWidthPx = displaySize.first,
+            displayHeightPx = displaySize.second,
+            leftMarginPx = leftMarginPx,
+            rightMarginPx = rightMarginPx,
+            topMarginPx = topMarginPx,
+            bottomReservedPx = reservedBottomPx,
+            cellWidthPx = iconCellW,
+            cellHeightPx = iconCellH
+        )
     }
 
     val openDesktopContextMenu: (Float, Float) -> Unit = { x, y ->
@@ -145,12 +194,12 @@ fun DesktopCanvas(
                         }
                     ),
                     ContextMenuAction(
-                        label = "Auto-Arrange Ikon",
+                        label = "Auto-Arrange",
                         icon = Icons.Rounded.GridView,
                         onClick = { container.settingsStore.resetDesktopIconPositions() }
                     ),
                     ContextMenuAction(
-                        label = "Buka Virtual Keyboard",
+                        label = "Virtual Keyboard",
                         icon = Icons.Rounded.Keyboard,
                         onClick = { container.toggleVirtualKeyboard() }
                     ),
@@ -219,7 +268,7 @@ fun DesktopCanvas(
             customWallpaperUri = settings.customWallpaperUri
         )
 
-        // Subtle ambient Liquid Glass clock & status widget (top-left)
+        // Compact ambient Liquid Glass clock & status widget (top-left)
         DesktopAmbientWidget(
             layoutModeLabel = layoutMode.displayName,
             daemonState = daemonState,
@@ -227,31 +276,24 @@ fun DesktopCanvas(
             container = container,
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .padding(start = 20.dp, top = 36.dp)
+                .padding(start = 12.dp, top = statusBarDp + 6.dp)
         )
 
-        // Draggable desktop shortcut icons
-        val maxRows = ((displaySize.second - topMarginPx - reservedBottomPx) / iconCellH)
-            .toInt().coerceAtLeast(1)
-        val maxX = (displaySize.first - iconCellW - 8f).coerceAtLeast(leftMarginPx)
+        // Collision-free draggable desktop shortcut icons
+        val maxX = (displaySize.first - rightMarginPx - iconCellW).coerceAtLeast(leftMarginPx)
         val maxY = (displaySize.second - reservedBottomPx - iconCellH).coerceAtLeast(topMarginPx)
 
-        desktopApps.forEachIndexed { index, app ->
-            val col = index / maxRows
-            val row = index % maxRows
-            val defaultX = (leftMarginPx + col * iconCellW).coerceIn(8f, maxX)
-            val defaultY = (topMarginPx + row * iconCellH).coerceIn(topMarginPx, maxY)
-            val saved = settings.desktopIconPositions[app.componentKey]
-            val posX = (saved?.first ?: defaultX).coerceIn(8f, maxX)
-            val posY = (saved?.second ?: defaultY).coerceIn(topMarginPx, maxY)
-
+        placedIcons.forEach { placed ->
+            val app = appsByKey[placed.key] ?: return@forEach
             DraggableDesktopIcon(
                 app = app,
-                initialX = posX,
-                initialY = posY,
+                placedX = placed.x,
+                placedY = placed.y,
+                displaySize = displaySize,
+                minX = leftMarginPx,
                 maxX = maxX,
-                maxY = maxY,
                 minY = topMarginPx,
+                maxY = maxY,
                 isPinned = settings.pinnedPackages.contains(app.packageName),
                 container = container
             )
@@ -259,9 +301,11 @@ fun DesktopCanvas(
 
         // Embedded fallback taskbar & popups ONLY when system overlay isn't attached yet
         if (!taskbarAttached) {
+            val navBarBottomDp = with(density) { navBarBottomPx.toDp() }
             val sideInsetDp = ((displaySize.first / density.density) * 0.025f).coerceAtLeast(8f).dp
-            val popupBottomDp = (FloatingTaskbarOverlay.TASKBAR_HEIGHT_DP +
-                FloatingTaskbarOverlay.TASKBAR_BOTTOM_MARGIN_DP + 12f).dp
+            val popupBottomDp = navBarBottomDp +
+                (FloatingTaskbarOverlay.TASKBAR_HEIGHT_DP +
+                    FloatingTaskbarOverlay.TASKBAR_BOTTOM_MARGIN_DP + 6f).dp
 
             if (startOpen) {
                 StartMenuOverlay(
@@ -286,7 +330,8 @@ fun DesktopCanvas(
                     screenWidthPx = displaySize.first,
                     screenHeightPx = displaySize.second,
                     shaderEngine = container.shaderEngine,
-                    onDismiss = { container.dismissContextMenu() }
+                    onDismiss = { container.dismissContextMenu() },
+                    container = container
                 )
             }
 
@@ -295,7 +340,7 @@ fun DesktopCanvas(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth(FloatingTaskbarOverlay.TASKBAR_WIDTH_FRACTION)
-                    .padding(bottom = FloatingTaskbarOverlay.TASKBAR_BOTTOM_MARGIN_DP.dp)
+                    .padding(bottom = navBarBottomDp + FloatingTaskbarOverlay.TASKBAR_BOTTOM_MARGIN_DP.dp)
             )
         }
 
@@ -303,7 +348,8 @@ fun DesktopCanvas(
         if (wizardOpen) {
             SetupWizardDialog(
                 container = container,
-                onDismiss = { container.dismissSetupWizard(markDismissed = true) }
+                onDismiss = { container.dismissSetupWizard(markDismissed = true) },
+                onRequestNotificationPermission = onRequestNotificationPermission
             )
         }
     }
@@ -318,7 +364,7 @@ private fun DesktopAmbientWidget(
     modifier: Modifier = Modifier
 ) {
     var clock by remember { mutableStateOf(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())) }
-    var date by remember { mutableStateOf(SimpleDateFormat("EEEE, dd MMMM", Locale.getDefault()).format(Date())) }
+    var date by remember { mutableStateOf(SimpleDateFormat("EEE, dd MMM", Locale.getDefault()).format(Date())) }
 
     val statusColor = when {
         daemonState == DaemonConnectionState.CONNECTED -> GlassPalette.PrismEmerald
@@ -327,14 +373,14 @@ private fun DesktopAmbientWidget(
     }
     val statusLabel = when {
         daemonState == DaemonConnectionState.CONNECTED -> "Daemon"
-        isFreeformReady -> "Freeform Dev"
+        isFreeformReady -> "Freeform"
         else -> "Pairing"
     }
 
     LaunchedEffect(Unit) {
         while (true) {
             clock = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-            date = SimpleDateFormat("EEEE, dd MMMM", Locale.getDefault()).format(Date())
+            date = SimpleDateFormat("EEE, dd MMM", Locale.getDefault()).format(Date())
             delay(15_000L)
         }
     }
@@ -343,37 +389,38 @@ private fun DesktopAmbientWidget(
         modifier = modifier
             .liquidGlass(
                 shaderEngine = container.shaderEngine,
-                cornerRadius = 18.dp,
+                cornerRadius = 14.dp,
                 tintColor = GlassPalette.GlassSurface,
-                borderWidth = 0.75.dp
+                borderWidth = 0.65.dp
             )
-            .clip(RoundedCornerShape(18.dp))
-            .background(GlassPalette.DeepObsidian.copy(alpha = 0.24f))
-            .padding(horizontal = 14.dp, vertical = 9.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .background(GlassPalette.DeepObsidian.copy(alpha = 0.28f))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
             text = clock,
             color = GlassPalette.TextPrimary,
-            fontSize = 24.sp,
+            fontSize = 16.sp,
             fontWeight = FontWeight.SemiBold,
-            letterSpacing = (-0.5).sp
+            letterSpacing = (-0.3).sp
         )
-        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(0.5.dp)) {
             Text(
                 text = date,
                 color = GlassPalette.TextSecondary,
-                fontSize = 11.5.sp,
+                fontSize = 9.sp,
+                lineHeight = 10.sp,
                 fontWeight = FontWeight.Medium
             )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(6.dp)
+                        .size(5.dp)
                         .clip(CircleShape)
                         .background(statusColor)
                 )
@@ -381,12 +428,13 @@ private fun DesktopAmbientWidget(
                     imageVector = Icons.Rounded.AutoAwesome,
                     contentDescription = null,
                     tint = GlassPalette.PrismCyan,
-                    modifier = Modifier.size(11.dp)
+                    modifier = Modifier.size(9.dp)
                 )
                 Text(
                     text = "$layoutModeLabel • $statusLabel",
                     color = GlassPalette.TextMuted,
-                    fontSize = 10.sp,
+                    fontSize = 8.sp,
+                    lineHeight = 9.sp,
                     fontWeight = FontWeight.Medium
                 )
             }
@@ -398,16 +446,18 @@ private fun DesktopAmbientWidget(
 @Composable
 private fun DraggableDesktopIcon(
     app: AppInfo,
-    initialX: Float,
-    initialY: Float,
+    placedX: Float,
+    placedY: Float,
+    displaySize: Pair<Int, Int>,
+    minX: Float,
     maxX: Float,
-    maxY: Float,
     minY: Float,
+    maxY: Float,
     isPinned: Boolean,
     container: AppContainer
 ) {
-    var x by remember(app.componentKey, initialX) { mutableStateOf(initialX) }
-    var y by remember(app.componentKey, initialY) { mutableStateOf(initialY) }
+    var x by remember(app.componentKey, displaySize, placedX, placedY) { mutableStateOf(placedX) }
+    var y by remember(app.componentKey, displaySize, placedX, placedY) { mutableStateOf(placedY) }
 
     val iconBitmap by produceState<Bitmap?>(initialValue = null, key1 = app.componentKey) {
         value = withContext(Dispatchers.IO) {
@@ -418,17 +468,17 @@ private fun DraggableDesktopIcon(
     val openContext = {
         container.showContextMenu(
             ContextMenuRequest(
-                x = x + 60f,
-                y = y + 20f,
+                x = x + 48f,
+                y = y + 16f,
                 title = app.label,
                 actions = listOf(
                     ContextMenuAction(
-                        label = "Buka Aplikasi",
+                        label = "Buka",
                         icon = Icons.Rounded.PlayArrow,
                         onClick = { container.openApp(app) }
                     ),
                     ContextMenuAction(
-                        label = if (isPinned) "Unpin dari Taskbar" else "Pin ke Taskbar",
+                        label = if (isPinned) "Unpin" else "Pin Taskbar",
                         icon = Icons.Rounded.PushPin,
                         onClick = { container.settingsStore.togglePinPackage(app.packageName) }
                     )
@@ -446,8 +496,8 @@ private fun DraggableDesktopIcon(
     Column(
         modifier = Modifier
             .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
-            .width(76.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .width(52.dp)
+            .clip(RoundedCornerShape(10.dp))
             .onGloballyPositioned { coords ->
                 val pos = coords.positionOnScreen()
                 container.hitTestRegistry.register(
@@ -464,7 +514,7 @@ private fun DraggableDesktopIcon(
                         onClick = { container.openApp(app) },
                         onRightClick = { _, _ -> openContext() },
                         onDragMove = { rx, ry ->
-                            x = (rx - coords.size.width * 0.5f).coerceIn(8f, maxX)
+                            x = (rx - coords.size.width * 0.5f).coerceIn(minX, maxX)
                             y = (ry - coords.size.height * 0.5f).coerceIn(minY, maxY)
                         },
                         onDragEnd = { _, _ ->
@@ -473,11 +523,11 @@ private fun DraggableDesktopIcon(
                     )
                 )
             }
-            .pointerInput(app.componentKey, maxX, maxY, minY) {
+            .pointerInput(app.componentKey, minX, maxX, minY, maxY) {
                 detectDragGestures(
                     onDrag = { change, dragAmount ->
                         change.consume()
-                        x = (x + dragAmount.x).coerceIn(8f, maxX)
+                        x = (x + dragAmount.x).coerceIn(minX, maxX)
                         y = (y + dragAmount.y).coerceIn(minY, maxY)
                     },
                     onDragEnd = {
@@ -489,16 +539,16 @@ private fun DraggableDesktopIcon(
                 onClick = { container.openApp(app) },
                 onLongClick = { openContext() }
             )
-            .padding(vertical = 6.dp, horizontal = 4.dp),
+            .padding(vertical = 3.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Box(
             modifier = Modifier
-                .size(46.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
                 .background(GlassPalette.GlassSurface.copy(alpha = 0.55f))
-                .border(0.75.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(14.dp)),
+                .border(0.65.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(10.dp)),
             contentAlignment = Alignment.Center
         ) {
             if (iconBitmap != null) {
@@ -506,13 +556,13 @@ private fun DraggableDesktopIcon(
                     bitmap = iconBitmap!!.asImageBitmap(),
                     contentDescription = app.label,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(46.dp)
+                    modifier = Modifier.size(34.dp)
                 )
             } else {
                 Text(
                     text = app.label.take(1).uppercase(Locale.ROOT),
                     color = GlassPalette.PrismCyan,
-                    fontSize = 18.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -520,7 +570,8 @@ private fun DraggableDesktopIcon(
         Text(
             text = app.label,
             color = GlassPalette.TextPrimary,
-            fontSize = 11.sp,
+            fontSize = 9.sp,
+            lineHeight = 10.5.sp,
             fontWeight = FontWeight.Medium,
             textAlign = TextAlign.Center,
             maxLines = 2,
