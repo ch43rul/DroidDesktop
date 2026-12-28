@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DroidDesktop</string>
+    <string name="accessibility_service_label">DroidDesktop Input &amp; Tiling Engine</string>
+    <string name="accessibility_service_description">Menghadirkan trackpad XFCE invisible layar penuh (gerak kursor, klik kiri, tahan 0.5 detik klik kanan, edge scroll tepi kanan), delegasi sentuhan langsung ke keyboard kaca 100%, deteksi window auto-tiling, dan overlay Liquid Glass.</string>
+    <string name="null_ime_label">DroidDesktop Silent Keyboard</string>
+    <string name="null_ime_subtype_label">DroidDesktop No-Popup IME</string>
+    <string name="fgs_channel_name">DroidDesktop Shell Service</string>
+    <string name="fgs_channel_description">Menjaga taskbar, titlebar, kursor, dan window manager tetap aktif.</string>
+    <string name="fgs_notification_title">DroidDesktop aktif</string>
+    <string name="fgs_notification_text">Mode desktop Liquid Glass berjalan — ketuk untuk kembali ke Desktop.</string>
+</resources>

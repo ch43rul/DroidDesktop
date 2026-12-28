@@ -1,0 +1,1368 @@
+package com.droiddesktop.launcher.ime
+
+import android.content.Context
+import android.graphics.PixelFormat
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
+import androidx.compose.material.icons.automirrored.rounded.KeyboardTab
+import androidx.compose.material.icons.automirrored.rounded.VolumeDown
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.BrightnessHigh
+import androidx.compose.material.icons.rounded.BrightnessLow
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DragIndicator
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.droiddesktop.launcher.tiling.PixelRect
+import com.droiddesktop.launcher.ui.OverlayLifecycleOwner
+import com.droiddesktop.launcher.ui.theme.DroidDesktopTheme
+import com.droiddesktop.launcher.ui.theme.GlassPalette
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+/**
+ * Decoupled key/hardware dispatch callback implemented by the host shell so the IME overlay
+ * has no direct dependency on Shizuku or system controller internals.
+ */
+interface KeyboardKeyDispatcher {
+    fun injectKeyEvent(keyCode: Int, action: Int, metaState: Int)
+    fun adjustVolume(direction: Int) // -1, +1, or 0 for mute toggle
+    fun adjustBrightness(delta: Float)
+}
+
+/**
+ * Draggable, resizable Liquid Glass Full 100% ANSI + Multimedia floating keyboard overlay.
+ *
+ * Shown strictly on demand via [setVisible]. While visible, reports its live screen [PixelRect]
+ * via [onBoundsChanged] so the full-screen trackpad delegates direct finger touches natively
+ * inside the keyboard; reports `null` whenever hidden or destroyed.
+ */
+class FloatingFullKeyboardOverlay(
+    private val context: Context,
+    private val dispatcher: KeyboardKeyDispatcher,
+    private val onBoundsChanged: (PixelRect?) -> Unit
+) {
+
+    private companion object {
+        const val INITIAL_REPEAT_DELAY_MS = 420L
+        const val REPEAT_INTERVAL_MS = 55L
+        const val BRIGHTNESS_STEP = 0.08f
+        const val BLUR_BEHIND_RADIUS_PX = 26
+        const val BOTTOM_TASKBAR_CLEARANCE_DP = 64f
+        const val MIN_HEIGHT_DP = 236f
+        const val MIN_WIDTH_DP = 320f
+        const val MAX_HEIGHT_FRACTION = 0.72f
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
+    private var lifecycleOwner: OverlayLifecycleOwner? = null
+    private var composeView: ComposeView? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
+    private var lastReportedBounds: PixelRect? = null
+    private var lastWidthPx: Int = 0
+    private var lastHeightPx: Int = 0
+
+    private var hasCustomPosition = false
+    private var savedX = 0
+    private var savedY = 0
+
+    private var currentScale by mutableStateOf(KeyboardScale.STANDARD)
+    private var modifierState by mutableStateOf(KeyboardModifierState())
+
+    // Tracks physically pressed modifier key IDs to support both one-shot taps and multi-touch chords.
+    private val heldModifierIds = LinkedHashSet<String>()
+    private val chordUsedModifiers = LinkedHashSet<String>()
+
+    @Volatile
+    private var visible = false
+
+    val isVisible: Boolean
+        get() = visible
+
+    fun setVisible(visible: Boolean) {
+        runOnMain {
+            if (visible == this.visible) return@runOnMain
+            if (visible) {
+                attachOverlay()
+            } else {
+                detachOverlay()
+            }
+        }
+    }
+
+    fun updateScale(scale: KeyboardScale) {
+        runOnMain {
+            if (currentScale == scale && layoutParams == null) return@runOnMain
+            currentScale = scale
+            val params = layoutParams ?: return@runOnMain
+            val view = composeView ?: return@runOnMain
+            val (screenW, screenH) = currentScreenSize()
+            val prevBottom = params.y + params.height
+            val prevCenterX = params.x + params.width / 2
+            val (newW, newH) = computeWindowSize(screenW, screenH, scale)
+            params.width = newW
+            params.height = newH
+            val clamped = clampPosition(
+                x = prevCenterX - newW / 2,
+                y = prevBottom - newH,
+                width = newW,
+                height = newH,
+                screenW = screenW,
+                screenH = screenH
+            )
+            params.x = clamped.first
+            params.y = clamped.second
+            savedX = params.x
+            savedY = params.y
+            lastWidthPx = newW
+            lastHeightPx = newH
+            runCatching { windowManager.updateViewLayout(view, params) }
+            emitBounds(params.x, params.y, newW, newH)
+        }
+    }
+
+    fun destroy() {
+        runOnMain {
+            detachOverlay()
+        }
+    }
+
+    private fun attachOverlay() {
+        val (screenW, screenH) = currentScreenSize()
+        val (winW, winH) = computeWindowSize(screenW, screenH, currentScale)
+        val density = context.resources.displayMetrics.density
+        val defaultX = ((screenW - winW) / 2).coerceAtLeast(0)
+        val defaultY = (screenH - winH - (BOTTOM_TASKBAR_CLEARANCE_DP * density).roundToInt())
+            .coerceAtLeast(0)
+        val (startX, startY) = if (hasCustomPosition) {
+            clampPosition(savedX, savedY, winW, winH, screenW, screenH)
+        } else {
+            defaultX to defaultY
+        }
+
+        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+            } else {
+                0
+            }
+
+        val params = WindowManager.LayoutParams(
+            winW,
+            winH,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            flags,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = startX
+            y = startY
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                blurBehindRadius = BLUR_BEHIND_RADIUS_PX
+            }
+            title = "DroidDesktopFullKeyboard"
+        }
+
+        val owner = OverlayLifecycleOwner()
+        val view = ComposeView(context).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                DroidDesktopTheme {
+                    FullKeyboardOverlayContent(
+                        scale = currentScale,
+                        modifierState = modifierState,
+                        onScaleSelected = ::updateScale,
+                        onClose = { setVisible(false) },
+                        onDragDelta = { dx, dy -> moveBy(dx, dy) },
+                        onKeyDown = ::handleKeyDown,
+                        onKeyRepeat = ::handleKeyRepeat,
+                        onKeyUp = ::handleKeyUp,
+                        onLayoutSizeChanged = { widthPx, heightPx ->
+                            val currentParams = this@FloatingFullKeyboardOverlay.layoutParams ?: return@FullKeyboardOverlayContent
+                            lastWidthPx = widthPx
+                            lastHeightPx = heightPx
+                            emitBounds(currentParams.x, currentParams.y, widthPx, heightPx)
+                        }
+                    )
+                }
+            }
+        }
+
+        owner.attachTo(view)
+        val added = runCatching {
+            windowManager.addView(view, params)
+            true
+        }.getOrDefault(false)
+
+        if (!added) {
+            owner.destroy()
+            emitNullBounds()
+            return
+        }
+
+        lifecycleOwner = owner
+        composeView = view
+        layoutParams = params
+        lastWidthPx = winW
+        lastHeightPx = winH
+        savedX = startX
+        savedY = startY
+        visible = true
+        emitBounds(startX, startY, winW, winH)
+    }
+
+    private fun detachOverlay() {
+        visible = false
+        heldModifierIds.clear()
+        chordUsedModifiers.clear()
+        modifierState = modifierState.consumeOneShotModifiers()
+
+        val view = composeView
+        val owner = lifecycleOwner
+        composeView = null
+        lifecycleOwner = null
+        layoutParams = null
+
+        emitNullBounds()
+
+        if (view != null) {
+            runCatching { windowManager.removeViewImmediate(view) }
+        }
+        owner?.destroy()
+    }
+
+    private fun moveBy(dx: Float, dy: Float) {
+        val params = layoutParams ?: return
+        val view = composeView ?: return
+        val (screenW, screenH) = currentScreenSize()
+        val width = if (lastWidthPx > 0) lastWidthPx else params.width
+        val height = if (lastHeightPx > 0) lastHeightPx else params.height
+        val (clampedX, clampedY) = clampPosition(
+            x = (params.x + dx).roundToInt(),
+            y = (params.y + dy).roundToInt(),
+            width = width,
+            height = height,
+            screenW = screenW,
+            screenH = screenH
+        )
+        if (clampedX == params.x && clampedY == params.y) return
+        params.x = clampedX
+        params.y = clampedY
+        savedX = clampedX
+        savedY = clampedY
+        hasCustomPosition = true
+        runCatching { windowManager.updateViewLayout(view, params) }
+        emitBounds(clampedX, clampedY, width, height)
+    }
+
+    private fun handleKeyDown(spec: KeySpec) {
+        if (spec.isModifier) {
+            handleModifierDown(spec)
+            return
+        }
+        dispatchNonModifierKey(spec, consumeOneShot = false)
+        if (heldModifierIds.isNotEmpty()) {
+            chordUsedModifiers.addAll(heldModifierIds)
+        }
+    }
+
+    private fun handleKeyRepeat(spec: KeySpec) {
+        if (spec.isModifier) return
+        dispatchNonModifierKey(spec, consumeOneShot = false)
+    }
+
+    private fun handleKeyUp(spec: KeySpec) {
+        if (spec.isModifier) {
+            handleModifierUp(spec)
+            return
+        }
+        if (spec.category != KeyCategory.MULTIMEDIA && heldModifierIds.isEmpty()) {
+            modifierState = modifierState.consumeOneShotModifiers()
+        }
+    }
+
+    private fun handleModifierDown(spec: KeySpec) {
+        when (spec.keyCode) {
+            KeyEvent.KEYCODE_CAPS_LOCK -> {
+                modifierState = modifierState.copy(capsLock = !modifierState.capsLock)
+            }
+            KeyEvent.KEYCODE_NUM_LOCK -> {
+                modifierState = modifierState.copy(numLock = !modifierState.numLock)
+            }
+            KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> {
+                heldModifierIds.add(spec.id)
+                chordUsedModifiers.remove(spec.id)
+                modifierState = modifierState.copy(shiftActive = !modifierState.shiftActive)
+            }
+            KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> {
+                heldModifierIds.add(spec.id)
+                chordUsedModifiers.remove(spec.id)
+                modifierState = modifierState.copy(ctrlActive = !modifierState.ctrlActive)
+            }
+            KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> {
+                heldModifierIds.add(spec.id)
+                chordUsedModifiers.remove(spec.id)
+                modifierState = modifierState.copy(altActive = !modifierState.altActive)
+            }
+            KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT -> {
+                heldModifierIds.add(spec.id)
+                chordUsedModifiers.remove(spec.id)
+                modifierState = modifierState.copy(metaActive = !modifierState.metaActive)
+            }
+        }
+    }
+
+    private fun handleModifierUp(spec: KeySpec) {
+        val wasHeld = heldModifierIds.remove(spec.id)
+        val usedInChord = chordUsedModifiers.remove(spec.id)
+        if (!wasHeld || !usedInChord) return
+
+        // Release chorded modifier when finger lifts if no sibling key of the same type remains held.
+        val hasSiblingShift = heldModifierIds.any { it == "lshift" || it == "rshift" }
+        val hasSiblingCtrl = heldModifierIds.any { it == "lctrl" || it == "rctrl" }
+        val hasSiblingAlt = heldModifierIds.any { it == "lalt" || it == "ralt" }
+        val hasSiblingMeta = heldModifierIds.any { it == "lwin" || it == "rwin" }
+        modifierState = when (spec.keyCode) {
+            KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT ->
+                modifierState.copy(shiftActive = hasSiblingShift)
+            KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT ->
+                modifierState.copy(ctrlActive = hasSiblingCtrl)
+            KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT ->
+                modifierState.copy(altActive = hasSiblingAlt)
+            KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT ->
+                modifierState.copy(metaActive = hasSiblingMeta)
+            else -> modifierState
+        }
+    }
+
+    private fun dispatchNonModifierKey(spec: KeySpec, consumeOneShot: Boolean) {
+        val state = modifierState
+        val metaState = state.metaStateMask()
+        val resolvedKeyCode = state.resolveKeyCode(spec)
+
+        when {
+            spec.category == KeyCategory.MULTIMEDIA -> dispatchMultimediaKey(spec.keyCode)
+            !state.hasCommandModifier && resolvedKeyCode == KeyEvent.KEYCODE_DEL -> {
+                if (!ActiveInputConnectionBridge.deleteBackward()) {
+                    injectKeyDownUp(resolvedKeyCode, metaState)
+                }
+            }
+            !state.hasCommandModifier && resolvedKeyCode == KeyEvent.KEYCODE_FORWARD_DEL -> {
+                if (!ActiveInputConnectionBridge.deleteForward()) {
+                    injectKeyDownUp(resolvedKeyCode, metaState)
+                }
+            }
+            !state.hasCommandModifier && !state.shiftActive && resolvedKeyCode == KeyEvent.KEYCODE_ENTER -> {
+                if (!ActiveInputConnectionBridge.performEnter()) {
+                    injectKeyDownUp(resolvedKeyCode, metaState)
+                }
+            }
+            !state.hasCommandModifier -> {
+                val text = state.resolveText(spec)
+                if (text != null) {
+                    if (!ActiveInputConnectionBridge.commitText(text)) {
+                        injectKeyDownUp(resolvedKeyCode, metaState)
+                    }
+                } else {
+                    injectKeyDownUp(resolvedKeyCode, metaState)
+                }
+            }
+            else -> injectKeyDownUp(resolvedKeyCode, metaState)
+        }
+
+        if (consumeOneShot && heldModifierIds.isEmpty()) {
+            modifierState = state.consumeOneShotModifiers()
+        }
+    }
+
+    private fun dispatchMultimediaKey(keyCode: Int) {
+        when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_MUTE -> runCatching { dispatcher.adjustVolume(0) }
+                .onFailure { sendMediaKeyViaAudioManager(keyCode) }
+            KeyEvent.KEYCODE_VOLUME_DOWN -> runCatching { dispatcher.adjustVolume(-1) }
+                .onFailure { sendMediaKeyViaAudioManager(keyCode) }
+            KeyEvent.KEYCODE_VOLUME_UP -> runCatching { dispatcher.adjustVolume(1) }
+                .onFailure { sendMediaKeyViaAudioManager(keyCode) }
+            KeyEvent.KEYCODE_BRIGHTNESS_DOWN -> runCatching { dispatcher.adjustBrightness(-BRIGHTNESS_STEP) }
+                .onFailure { injectKeyDownUp(keyCode, 0) }
+            KeyEvent.KEYCODE_BRIGHTNESS_UP -> runCatching { dispatcher.adjustBrightness(BRIGHTNESS_STEP) }
+                .onFailure { injectKeyDownUp(keyCode, 0) }
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                if (!sendMediaKeyViaAudioManager(keyCode)) {
+                    injectKeyDownUp(keyCode, 0)
+                }
+            }
+            else -> injectKeyDownUp(keyCode, 0)
+        }
+    }
+
+    private fun sendMediaKeyViaAudioManager(keyCode: Int): Boolean {
+        val manager = audioManager ?: return false
+        return runCatching {
+            val now = SystemClock.uptimeMillis()
+            manager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            manager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun injectKeyDownUp(keyCode: Int, metaState: Int) {
+        val dispatched = runCatching {
+            dispatcher.injectKeyEvent(keyCode, KeyEvent.ACTION_DOWN, metaState)
+            dispatcher.injectKeyEvent(keyCode, KeyEvent.ACTION_UP, metaState)
+            true
+        }.getOrDefault(false)
+        if (!dispatched) {
+            val now = SystemClock.uptimeMillis()
+            ActiveInputConnectionBridge.sendKeyEvent(
+                KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, metaState)
+            )
+            ActiveInputConnectionBridge.sendKeyEvent(
+                KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, metaState)
+            )
+        }
+    }
+
+    private fun emitBounds(x: Int, y: Int, width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val rect = PixelRect(x, y, x + width, y + height)
+        if (rect != lastReportedBounds) {
+            lastReportedBounds = rect
+            onBoundsChanged(rect)
+        }
+    }
+
+    private fun emitNullBounds() {
+        if (lastReportedBounds != null) {
+            lastReportedBounds = null
+            onBoundsChanged(null)
+        }
+    }
+
+    private fun currentScreenSize(): Pair<Int, Int> {
+        val bounds = windowManager.currentWindowMetrics.bounds
+        return bounds.width().coerceAtLeast(1) to bounds.height().coerceAtLeast(1)
+    }
+
+    private fun computeWindowSize(screenW: Int, screenH: Int, scale: KeyboardScale): Pair<Int, Int> {
+        val density = context.resources.displayMetrics.density
+        val minW = (MIN_WIDTH_DP * density).roundToInt().coerceAtMost(screenW)
+        val minH = (MIN_HEIGHT_DP * density).roundToInt().coerceAtMost(screenH)
+        val maxH = (screenH * MAX_HEIGHT_FRACTION).roundToInt().coerceAtLeast(minH)
+        val width = (screenW * scale.widthFraction).roundToInt().coerceIn(minW, screenW)
+        val height = (screenH * scale.heightFraction).roundToInt().coerceIn(minH, maxH)
+        return width to height
+    }
+
+    private fun clampPosition(
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        screenW: Int,
+        screenH: Int
+    ): Pair<Int, Int> {
+        val maxX = (screenW - width).coerceAtLeast(0)
+        val maxY = (screenH - height).coerceAtLeast(0)
+        return x.coerceIn(0, maxX) to y.coerceIn(0, maxY)
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    @Composable
+    private fun FullKeyboardOverlayContent(
+        scale: KeyboardScale,
+        modifierState: KeyboardModifierState,
+        onScaleSelected: (KeyboardScale) -> Unit,
+        onClose: () -> Unit,
+        onDragDelta: (Float, Float) -> Unit,
+        onKeyDown: (KeySpec) -> Unit,
+        onKeyRepeat: (KeySpec) -> Unit,
+        onKeyUp: (KeySpec) -> Unit,
+        onLayoutSizeChanged: (Int, Int) -> Unit
+    ) {
+        val shape = RoundedCornerShape(16.dp)
+        val shellBrush = Brush.verticalGradient(
+            colors = listOf(
+                Color(0xD80A1729),
+                Color(0xE0071120)
+            )
+        )
+        val borderBrush = Brush.verticalGradient(
+            colors = listOf(
+                GlassPalette.GlassBorderHighlight,
+                GlassPalette.GlassBorderSubtle,
+                Color(0x2272E8FF)
+            )
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { coordinates ->
+                    onLayoutSizeChanged(coordinates.size.width, coordinates.size.height)
+                }
+                .clip(shape)
+                .background(shellBrush)
+                .border(width = 1.dp, brush = borderBrush, shape = shape)
+                .padding(horizontal = 6.dp, vertical = 5.dp)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                KeyboardHeaderBar(
+                    scale = scale,
+                    modifierState = modifierState,
+                    onScaleSelected = onScaleSelected,
+                    onClose = onClose,
+                    onDragDelta = onDragDelta
+                )
+
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) {
+                    val constraintsMaxWidth = maxWidth
+                    val constraintsMaxHeight = maxHeight
+                    val keyGapDp = if (constraintsMaxWidth < 520.dp) 1.5.dp else 2.5.dp
+                    val clusterGapDp = if (constraintsMaxWidth < 520.dp) 3.dp else 6.dp
+                    val rowGapDp = if (constraintsMaxHeight < 220.dp) 2.dp else 3.dp
+                    val approxUnitDp = (constraintsMaxWidth - clusterGapDp * 2) / FullKeyboardLayoutModel.TOTAL_KEYBOARD_UNITS
+                    val topRowHeight = ((constraintsMaxHeight - rowGapDp * 5) * 0.145f).coerceIn(18.dp, 38.dp)
+                    val baseFontSp = (approxUnitDp.value * 0.34f).coerceIn(6.2f, 11.5f).sp
+                    val smallFontSp = (approxUnitDp.value * 0.25f).coerceIn(5.4f, 8.8f).sp
+
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(rowGapDp)
+                    ) {
+                        // Row 0: Function + System + 8 Multimedia keys
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(topRowHeight),
+                            horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                        ) {
+                            FullKeyboardLayoutModel.functionAndMediaRow.forEach { spec ->
+                                KeyboardKeyCap(
+                                    spec = spec,
+                                    modifierState = modifierState,
+                                    keyGap = keyGapDp,
+                                    baseFontSize = smallFontSp,
+                                    smallFontSize = smallFontSp,
+                                    unitWidth = approxUnitDp * spec.weight,
+                                    rowHeight = topRowHeight,
+                                    onKeyDown = onKeyDown,
+                                    onKeyRepeat = onKeyRepeat,
+                                    onKeyUp = onKeyUp,
+                                    modifier = Modifier
+                                        .weight(spec.weight)
+                                        .fillMaxHeight()
+                                )
+                            }
+                        }
+
+                        // Lower 5 rows: Main ANSI block + Navigation Cluster + Full Numpad
+                        val bodyHeight = (constraintsMaxHeight - topRowHeight - rowGapDp).coerceAtLeast(80.dp)
+                        val bodyRowHeight = ((bodyHeight - rowGapDp * 4) / 5f).coerceAtLeast(16.dp)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(clusterGapDp)
+                        ) {
+                            // Main 15u ANSI Block
+                            Column(
+                                modifier = Modifier
+                                    .weight(FullKeyboardLayoutModel.MAIN_BLOCK_UNITS)
+                                    .fillMaxHeight(),
+                                verticalArrangement = Arrangement.spacedBy(rowGapDp)
+                            ) {
+                                FullKeyboardLayoutModel.mainRows.forEach { row ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f),
+                                        horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                                    ) {
+                                        row.forEach { spec ->
+                                            KeyboardKeyCap(
+                                                spec = spec,
+                                                modifierState = modifierState,
+                                                keyGap = keyGapDp,
+                                                baseFontSize = baseFontSp,
+                                                smallFontSize = smallFontSp,
+                                                unitWidth = approxUnitDp * spec.weight,
+                                                rowHeight = bodyRowHeight,
+                                                onKeyDown = onKeyDown,
+                                                onKeyRepeat = onKeyRepeat,
+                                                onKeyUp = onKeyUp,
+                                                modifier = Modifier
+                                                    .weight(spec.weight)
+                                                    .fillMaxHeight()
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 3u Navigation Cluster + inverted-T arrows
+                            Column(
+                                modifier = Modifier
+                                    .weight(FullKeyboardLayoutModel.NAV_CLUSTER_UNITS)
+                                    .fillMaxHeight(),
+                                verticalArrangement = Arrangement.spacedBy(rowGapDp)
+                            ) {
+                                FullKeyboardLayoutModel.navClusterRows.forEach { row ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f),
+                                        horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                                    ) {
+                                        row.forEach { spec ->
+                                            KeyboardKeyCap(
+                                                spec = spec,
+                                                modifierState = modifierState,
+                                                keyGap = keyGapDp,
+                                                baseFontSize = smallFontSp,
+                                                smallFontSize = smallFontSp,
+                                                unitWidth = approxUnitDp,
+                                                rowHeight = bodyRowHeight,
+                                                onKeyDown = onKeyDown,
+                                                onKeyRepeat = onKeyRepeat,
+                                                onKeyUp = onKeyUp,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .fillMaxHeight()
+                                            )
+                                        }
+                                    }
+                                }
+                                // Row 3 spacer matching physical 100% keyboard
+                                Spacer(modifier = Modifier.weight(1f))
+                                // Row 4: Arrow Up centered
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                                ) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    KeyboardKeyCap(
+                                        spec = FullKeyboardLayoutModel.arrowUp,
+                                        modifierState = modifierState,
+                                        keyGap = keyGapDp,
+                                        baseFontSize = baseFontSp,
+                                        smallFontSize = smallFontSp,
+                                        unitWidth = approxUnitDp,
+                                        rowHeight = bodyRowHeight,
+                                        onKeyDown = onKeyDown,
+                                        onKeyRepeat = onKeyRepeat,
+                                        onKeyUp = onKeyUp,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                    )
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                                // Row 5: Left / Down / Right
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                                ) {
+                                    FullKeyboardLayoutModel.arrowRow.forEach { spec ->
+                                        KeyboardKeyCap(
+                                            spec = spec,
+                                            modifierState = modifierState,
+                                            keyGap = keyGapDp,
+                                            baseFontSize = baseFontSp,
+                                            smallFontSize = smallFontSp,
+                                            unitWidth = approxUnitDp,
+                                            rowHeight = bodyRowHeight,
+                                            onKeyDown = onKeyDown,
+                                            onKeyRepeat = onKeyRepeat,
+                                            onKeyUp = onKeyUp,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
+                                        )
+                                    }
+                                }
+                            }
+
+                            // 4u Full Numpad with tall + and Enter keys
+                            Column(
+                                modifier = Modifier
+                                    .weight(FullKeyboardLayoutModel.NUMPAD_UNITS)
+                                    .fillMaxHeight(),
+                                verticalArrangement = Arrangement.spacedBy(rowGapDp)
+                            ) {
+                                // Row 1: Num, /, *, -
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                                ) {
+                                    FullKeyboardLayoutModel.numpadRow1.forEach { spec ->
+                                        KeyboardKeyCap(
+                                            spec = spec,
+                                            modifierState = modifierState,
+                                            keyGap = keyGapDp,
+                                            baseFontSize = if (spec.id == "num_lock") smallFontSp else baseFontSp,
+                                            smallFontSize = smallFontSp,
+                                            unitWidth = approxUnitDp,
+                                            rowHeight = bodyRowHeight,
+                                            onKeyDown = onKeyDown,
+                                            onKeyRepeat = onKeyRepeat,
+                                            onKeyUp = onKeyUp,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
+                                        )
+                                    }
+                                }
+                                // Rows 2-3: 7 8 9 / 4 5 6 + tall +
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(2f),
+                                    horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(3f)
+                                            .fillMaxHeight(),
+                                        verticalArrangement = Arrangement.spacedBy(rowGapDp)
+                                    ) {
+                                        listOf(
+                                            FullKeyboardLayoutModel.numpadRow2,
+                                            FullKeyboardLayoutModel.numpadRow3
+                                        ).forEach { row ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .weight(1f),
+                                                horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                                            ) {
+                                                row.forEach { spec ->
+                                                    KeyboardKeyCap(
+                                                        spec = spec,
+                                                        modifierState = modifierState,
+                                                        keyGap = keyGapDp,
+                                                        baseFontSize = baseFontSp,
+                                                        smallFontSize = smallFontSp,
+                                                        unitWidth = approxUnitDp,
+                                                        rowHeight = bodyRowHeight,
+                                                        onKeyDown = onKeyDown,
+                                                        onKeyRepeat = onKeyRepeat,
+                                                        onKeyUp = onKeyUp,
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .fillMaxHeight()
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    KeyboardKeyCap(
+                                        spec = FullKeyboardLayoutModel.numpadPlus,
+                                        modifierState = modifierState,
+                                        keyGap = keyGapDp,
+                                        baseFontSize = baseFontSp,
+                                        smallFontSize = smallFontSp,
+                                        unitWidth = approxUnitDp,
+                                        rowHeight = bodyRowHeight * 2,
+                                        onKeyDown = onKeyDown,
+                                        onKeyRepeat = onKeyRepeat,
+                                        onKeyUp = onKeyUp,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                    )
+                                }
+                                // Rows 4-5: 1 2 3 / 0 . + tall Enter
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(2f),
+                                    horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(3f)
+                                            .fillMaxHeight(),
+                                        verticalArrangement = Arrangement.spacedBy(rowGapDp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .weight(1f),
+                                            horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                                        ) {
+                                            FullKeyboardLayoutModel.numpadRow4.forEach { spec ->
+                                                KeyboardKeyCap(
+                                                    spec = spec,
+                                                    modifierState = modifierState,
+                                                    keyGap = keyGapDp,
+                                                    baseFontSize = baseFontSp,
+                                                    smallFontSize = smallFontSp,
+                                                    unitWidth = approxUnitDp,
+                                                    rowHeight = bodyRowHeight,
+                                                    onKeyDown = onKeyDown,
+                                                    onKeyRepeat = onKeyRepeat,
+                                                    onKeyUp = onKeyUp,
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .fillMaxHeight()
+                                                )
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .weight(1f),
+                                            horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                                        ) {
+                                            FullKeyboardLayoutModel.numpadRow5.forEach { spec ->
+                                                KeyboardKeyCap(
+                                                    spec = spec,
+                                                    modifierState = modifierState,
+                                                    keyGap = keyGapDp,
+                                                    baseFontSize = baseFontSp,
+                                                    smallFontSize = smallFontSp,
+                                                    unitWidth = approxUnitDp * spec.weight,
+                                                    rowHeight = bodyRowHeight,
+                                                    onKeyDown = onKeyDown,
+                                                    onKeyRepeat = onKeyRepeat,
+                                                    onKeyUp = onKeyUp,
+                                                    modifier = Modifier
+                                                        .weight(spec.weight)
+                                                        .fillMaxHeight()
+                                                )
+                                            }
+                                        }
+                                    }
+                                    KeyboardKeyCap(
+                                        spec = FullKeyboardLayoutModel.numpadEnter,
+                                        modifierState = modifierState,
+                                        keyGap = keyGapDp,
+                                        baseFontSize = smallFontSp,
+                                        smallFontSize = smallFontSp,
+                                        unitWidth = approxUnitDp,
+                                        rowHeight = bodyRowHeight * 2,
+                                        onKeyDown = onKeyDown,
+                                        onKeyRepeat = onKeyRepeat,
+                                        onKeyUp = onKeyUp,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun KeyboardHeaderBar(
+        scale: KeyboardScale,
+        modifierState: KeyboardModifierState,
+        onScaleSelected: (KeyboardScale) -> Unit,
+        onClose: () -> Unit,
+        onDragDelta: (Float, Float) -> Unit
+    ) {
+        val hostView = LocalView.current
+        val currentOnDragDelta by rememberUpdatedState(onDragDelta)
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(30.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0x3D12263F))
+                .border(0.75.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(10.dp))
+                .pointerInput(hostView) {
+                    val loc = IntArray(2)
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        hostView.getLocationOnScreen(loc)
+                        var lastScreenX = loc[0] + down.position.x
+                        var lastScreenY = loc[1] + down.position.y
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            hostView.getLocationOnScreen(loc)
+                            val curScreenX = loc[0] + change.position.x
+                            val curScreenY = loc[1] + change.position.y
+                            val dx = curScreenX - lastScreenX
+                            val dy = curScreenY - lastScreenY
+                            if (dx != 0f || dy != 0f) {
+                                currentOnDragDelta(dx, dy)
+                                lastScreenX = curScreenX
+                                lastScreenY = curScreenY
+                                change.consume()
+                            }
+                        }
+                    }
+                }
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.DragIndicator,
+                contentDescription = "Drag keyboard",
+                tint = GlassPalette.TextMuted,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = "DroidDesktop Full 100% Keyboard",
+                color = GlassPalette.TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+
+            // Active modifier indicator pills
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (modifierState.shiftActive) ModifierPill("SHIFT", GlassPalette.PrismCyan)
+                if (modifierState.capsLock) ModifierPill("CAPS", GlassPalette.PrismEmerald)
+                if (modifierState.ctrlActive) ModifierPill("CTRL", GlassPalette.PrismViolet)
+                if (modifierState.altActive) ModifierPill("ALT", GlassPalette.PrismAmber)
+                if (modifierState.metaActive) ModifierPill("WIN", GlassPalette.PrismBlue)
+                ModifierPill(
+                    label = "NUM",
+                    accent = if (modifierState.numLock) GlassPalette.PrismEmerald else GlassPalette.TextMuted,
+                    dim = !modifierState.numLock
+                )
+            }
+
+            // Scale switcher pills
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(Color(0x40070C17))
+                    .border(0.6.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(7.dp))
+                    .padding(1.5.dp),
+                horizontalArrangement = Arrangement.spacedBy(1.5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                KeyboardScale.entries.forEach { preset ->
+                    val selected = preset == scale
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.5.dp))
+                            .background(if (selected) Color(0x5572E8FF) else Color.Transparent)
+                            .border(
+                                width = if (selected) 0.7.dp else 0.dp,
+                                color = if (selected) GlassPalette.PrismCyan else Color.Transparent,
+                                shape = RoundedCornerShape(5.5.dp)
+                            )
+                            .clickable { onScaleSelected(preset) }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = preset.displayName,
+                            color = if (selected) GlassPalette.TextPrimary else GlassPalette.TextSecondary,
+                            fontSize = 9.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+
+            // Close button
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x44FF6B8A))
+                    .border(0.75.dp, Color(0x88FF6B8A), CircleShape)
+                    .clickable(onClick = onClose),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close keyboard",
+                    tint = GlassPalette.TextPrimary,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun ModifierPill(label: String, accent: Color, dim: Boolean = false) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(5.dp))
+                .background(if (dim) Color(0x280B1828) else accent.copy(alpha = 0.24f))
+                .border(
+                    width = 0.65.dp,
+                    color = if (dim) Color(0x44A7C0D8) else accent.copy(alpha = 0.85f),
+                    shape = RoundedCornerShape(5.dp)
+                )
+                .padding(horizontal = 4.dp, vertical = 1.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                color = if (dim) GlassPalette.TextMuted else GlassPalette.TextPrimary,
+                fontSize = 7.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    }
+
+    @Composable
+    private fun KeyboardKeyCap(
+        spec: KeySpec,
+        modifierState: KeyboardModifierState,
+        keyGap: Dp,
+        baseFontSize: TextUnit,
+        smallFontSize: TextUnit,
+        unitWidth: Dp,
+        rowHeight: Dp,
+        onKeyDown: (KeySpec) -> Unit,
+        onKeyRepeat: (KeySpec) -> Unit,
+        onKeyUp: (KeySpec) -> Unit,
+        modifier: Modifier = Modifier
+    ) {
+        val coroutineScope = rememberCoroutineScope()
+        var isPressed by remember(spec.id) { mutableStateOf(false) }
+
+        val currentOnKeyDown by rememberUpdatedState(onKeyDown)
+        val currentOnKeyRepeat by rememberUpdatedState(onKeyRepeat)
+        val currentOnKeyUp by rememberUpdatedState(onKeyUp)
+        val repeatable = remember(spec.id) { FullKeyboardLayoutModel.isRepeatable(spec) }
+
+        val isActiveModifier = isModifierKeyActive(spec, modifierState)
+        val accentColor = when {
+            spec.keyCode == KeyEvent.KEYCODE_CAPS_LOCK || spec.keyCode == KeyEvent.KEYCODE_NUM_LOCK ->
+                GlassPalette.PrismEmerald
+            spec.keyCode == KeyEvent.KEYCODE_CTRL_LEFT || spec.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT ->
+                GlassPalette.PrismViolet
+            spec.keyCode == KeyEvent.KEYCODE_ALT_LEFT || spec.keyCode == KeyEvent.KEYCODE_ALT_RIGHT ->
+                GlassPalette.PrismAmber
+            spec.keyCode == KeyEvent.KEYCODE_META_LEFT || spec.keyCode == KeyEvent.KEYCODE_META_RIGHT ->
+                GlassPalette.PrismBlue
+            else -> GlassPalette.PrismCyan
+        }
+
+        val bgColor = when {
+            isPressed -> accentColor.copy(alpha = 0.42f)
+            isActiveModifier -> accentColor.copy(alpha = 0.28f)
+            spec.category == KeyCategory.MULTIMEDIA -> Color(0x521C2545)
+            spec.category == KeyCategory.MODIFIER -> Color(0x62152E4D)
+            spec.category == KeyCategory.FUNCTION -> Color(0x4F0F233A)
+            spec.category == KeyCategory.NAVIGATION -> Color(0x58112842)
+            spec.category == KeyCategory.SYSTEM -> Color(0x5C142B47)
+            else -> Color(0x5412263F)
+        }
+        val borderColor = when {
+            isPressed -> GlassPalette.TextPrimary.copy(alpha = 0.9f)
+            isActiveModifier -> accentColor.copy(alpha = 0.92f)
+            spec.category == KeyCategory.MULTIMEDIA -> Color(0x55A78BFA)
+            else -> GlassPalette.GlassBorderSubtle
+        }
+        val cornerRadius = if (rowHeight < 26.dp) 4.dp else 6.dp
+        val shape = RoundedCornerShape(cornerRadius)
+        val icon = keyIconFor(spec.keyCode)
+
+        val resolvedPrimaryLabel = resolvePrimaryLabel(spec, modifierState)
+        val resolvedSecondaryLabel = resolveSecondaryLabel(spec, modifierState)
+        val showSecondary = resolvedSecondaryLabel != null && rowHeight >= 28.dp && unitWidth >= 22.dp
+
+        Box(
+            modifier = modifier
+                .graphicsLayer {
+                    scaleX = if (isPressed) 0.94f else 1f
+                    scaleY = if (isPressed) 0.94f else 1f
+                }
+                .clip(shape)
+                .background(bgColor)
+                .border(
+                    width = if (isPressed || isActiveModifier) 1.dp else 0.6.dp,
+                    color = borderColor,
+                    shape = shape
+                )
+                .pointerInput(spec.id, repeatable) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        isPressed = true
+                        currentOnKeyDown(spec)
+                        var repeatJob: Job? = null
+                        if (repeatable) {
+                            repeatJob = coroutineScope.launch {
+                                delay(INITIAL_REPEAT_DELAY_MS)
+                                while (isActive) {
+                                    currentOnKeyRepeat(spec)
+                                    delay(REPEAT_INTERVAL_MS)
+                                }
+                            }
+                        }
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || !change.pressed) break
+                            }
+                        } finally {
+                            repeatJob?.cancel()
+                            isPressed = false
+                            currentOnKeyUp(spec)
+                        }
+                    }
+                }
+                .padding(horizontal = if (keyGap < 2.dp) 1.dp else 2.dp, vertical = 1.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            if (icon != null && shouldUseIconOnly(spec, unitWidth)) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = spec.label,
+                    tint = if (spec.category == KeyCategory.MULTIMEDIA) {
+                        GlassPalette.PrismCyan
+                    } else {
+                        GlassPalette.TextPrimary
+                    },
+                    modifier = Modifier.size((minOf(unitWidth, rowHeight) * 0.56f).coerceIn(9.dp, 16.dp))
+                )
+            } else if (showSecondary) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = resolvedSecondaryLabel.orEmpty(),
+                        color = GlassPalette.TextMuted,
+                        fontSize = (smallFontSize.value * 0.85f).coerceAtLeast(5.2f).sp,
+                        fontWeight = FontWeight.Normal,
+                        maxLines = 1,
+                        softWrap = false,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = resolvedPrimaryLabel,
+                        color = GlassPalette.TextPrimary,
+                        fontSize = baseFontSize,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                Text(
+                    text = resolvedPrimaryLabel,
+                    color = if (isActiveModifier) accentColor else GlassPalette.TextPrimary,
+                    fontSize = compactFontFor(spec, unitWidth, baseFontSize, smallFontSize),
+                    fontWeight = if (spec.isModifier || isActiveModifier) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+
+    private fun isModifierKeyActive(spec: KeySpec, state: KeyboardModifierState): Boolean =
+        when (spec.keyCode) {
+            KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> state.shiftActive
+            KeyEvent.KEYCODE_CAPS_LOCK -> state.capsLock
+            KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> state.ctrlActive
+            KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> state.altActive
+            KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT -> state.metaActive
+            KeyEvent.KEYCODE_NUM_LOCK -> state.numLock
+            else -> false
+        }
+
+    private fun resolvePrimaryLabel(spec: KeySpec, state: KeyboardModifierState): String {
+        if (spec.category == KeyCategory.NUMPAD && !state.numLock && spec.shiftedLabel != null) {
+            return spec.shiftedLabel
+        }
+        val commit = spec.commitText
+        if (spec.category == KeyCategory.ALPHA && commit != null && commit.length == 1 && commit[0].isLetter()) {
+            return if (state.shiftActive xor state.capsLock) spec.label.uppercase() else spec.label.lowercase()
+        }
+        if (spec.category == KeyCategory.ALPHA && state.shiftActive && spec.shiftedLabel != null) {
+            return spec.shiftedLabel
+        }
+        return when (spec.id) {
+            "lshift", "rshift" -> "Shift"
+            "lctrl", "rctrl" -> "Ctrl"
+            "lalt", "ralt" -> "Alt"
+            "media_play_pause" -> "Play"
+            "media_bright_down" -> "Br-"
+            "media_bright_up" -> "Br+"
+            else -> spec.label
+        }
+    }
+
+    private fun resolveSecondaryLabel(spec: KeySpec, state: KeyboardModifierState): String? {
+        if (spec.category == KeyCategory.NUMPAD && spec.shiftedLabel != null) {
+            return if (state.numLock) spec.shiftedLabel else spec.label
+        }
+        if (spec.category == KeyCategory.ALPHA && spec.shiftedLabel != null) {
+            return if (state.shiftActive) spec.label else spec.shiftedLabel
+        }
+        return null
+    }
+
+    private fun compactFontFor(
+        spec: KeySpec,
+        unitWidth: Dp,
+        baseFontSize: TextUnit,
+        smallFontSize: TextUnit
+    ): TextUnit {
+        val labelLen = spec.label.length
+        return when {
+            labelLen >= 5 || spec.category == KeyCategory.FUNCTION || spec.category == KeyCategory.SYSTEM ->
+                smallFontSize
+            unitWidth < 20.dp && labelLen >= 3 ->
+                (smallFontSize.value * 0.88f).coerceAtLeast(5.2f).sp
+            else -> baseFontSize
+        }
+    }
+
+    private fun shouldUseIconOnly(spec: KeySpec, unitWidth: Dp): Boolean = when (spec.keyCode) {
+        KeyEvent.KEYCODE_VOLUME_MUTE,
+        KeyEvent.KEYCODE_VOLUME_DOWN,
+        KeyEvent.KEYCODE_VOLUME_UP,
+        KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+        KeyEvent.KEYCODE_MEDIA_NEXT,
+        KeyEvent.KEYCODE_BRIGHTNESS_DOWN,
+        KeyEvent.KEYCODE_BRIGHTNESS_UP,
+        KeyEvent.KEYCODE_DPAD_UP,
+        KeyEvent.KEYCODE_DPAD_DOWN,
+        KeyEvent.KEYCODE_DPAD_LEFT,
+        KeyEvent.KEYCODE_DPAD_RIGHT -> true
+        KeyEvent.KEYCODE_DEL,
+        KeyEvent.KEYCODE_TAB,
+        KeyEvent.KEYCODE_ENTER,
+        KeyEvent.KEYCODE_NUMPAD_ENTER -> unitWidth < 34.dp
+        else -> false
+    }
+
+    private fun keyIconFor(keyCode: Int): ImageVector? = when (keyCode) {
+        KeyEvent.KEYCODE_VOLUME_MUTE -> Icons.AutoMirrored.Rounded.VolumeOff
+        KeyEvent.KEYCODE_VOLUME_DOWN -> Icons.AutoMirrored.Rounded.VolumeDown
+        KeyEvent.KEYCODE_VOLUME_UP -> Icons.AutoMirrored.Rounded.VolumeUp
+        KeyEvent.KEYCODE_MEDIA_PREVIOUS -> Icons.Rounded.SkipPrevious
+        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> Icons.Rounded.PlayArrow
+        KeyEvent.KEYCODE_MEDIA_NEXT -> Icons.Rounded.SkipNext
+        KeyEvent.KEYCODE_BRIGHTNESS_DOWN -> Icons.Rounded.BrightnessLow
+        KeyEvent.KEYCODE_BRIGHTNESS_UP -> Icons.Rounded.BrightnessHigh
+        KeyEvent.KEYCODE_DPAD_UP -> Icons.Rounded.KeyboardArrowUp
+        KeyEvent.KEYCODE_DPAD_DOWN -> Icons.Rounded.KeyboardArrowDown
+        KeyEvent.KEYCODE_DPAD_LEFT -> Icons.AutoMirrored.Rounded.KeyboardArrowLeft
+        KeyEvent.KEYCODE_DPAD_RIGHT -> Icons.AutoMirrored.Rounded.KeyboardArrowRight
+        KeyEvent.KEYCODE_DEL -> Icons.AutoMirrored.Rounded.Backspace
+        KeyEvent.KEYCODE_TAB -> Icons.AutoMirrored.Rounded.KeyboardTab
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> Icons.AutoMirrored.Rounded.KeyboardReturn
+        else -> null
+    }
+}

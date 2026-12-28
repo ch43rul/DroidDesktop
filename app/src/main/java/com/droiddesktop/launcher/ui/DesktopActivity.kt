@@ -1,0 +1,172 @@
+package com.droiddesktop.launcher.ui
+
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.droiddesktop.launcher.DroidDesktopApp
+import com.droiddesktop.launcher.core.AppContainer
+import com.droiddesktop.launcher.shader.WallpaperMode
+import com.droiddesktop.launcher.ui.theme.DroidDesktopTheme
+
+/**
+ * Fullscreen edge-to-edge HOME launcher activity hosting [DesktopCanvas], handling
+ * auto-rotate re-tiling immediately via [onConfigurationChanged], and coordinating the
+ * gallery wallpaper document picker and [DesktopOverlayForegroundService].
+ */
+class DesktopActivity : ComponentActivity() {
+
+    private lateinit var container: AppContainer
+
+    private val pickWallpaperLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            container.settingsStore.setCustomWallpaperUri(uri.toString())
+            container.settingsStore.setWallpaperMode(WallpaperMode.GALLERY_IMAGE)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        container = (application as DroidDesktopApp).container
+
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+        )
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+        hideSystemNavigationBar()
+
+        // Start foreground overlay service, load apps, and connect Shizuku.
+        DesktopOverlayForegroundService.start(this)
+        container.installedAppsRepository.loadApps()
+        container.shizukuBridge.start()
+        container.attachOverlaysIfPermitted(getSystemService(WindowManager::class.java))
+
+        // Open setup wizard automatically on first boot until granted or dismissed.
+        val settings = container.settingsStore.settingsFlow.value
+        if (!settings.setupWizardDismissed &&
+            (!container.isOverlayGranted() || !container.isAccessibilityEnabled())
+        ) {
+            container.openSetupWizard(launchActivityIfBackground = false)
+        }
+
+        // Back button dismisses popups / wizard instead of leaving the Home desktop.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    container.contextMenuState.value != null -> container.dismissContextMenu()
+                    container.isStartMenuOpen.value || container.isControlPanelOpen.value -> container.dismissAllPopups()
+                    container.isSetupWizardOpen.value -> container.dismissSetupWizard(markDismissed = false)
+                    container.isVirtualKeyboardOpen.value -> container.toggleVirtualKeyboard()
+                }
+            }
+        })
+
+        handleActionIntent(intent)
+
+        setContent {
+            DroidDesktopTheme {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .onSizeChanged { size ->
+                            if (size.width > 0 && size.height > 0) {
+                                container.updateDisplayMetrics(this@DesktopActivity, size.width, size.height)
+                            }
+                        }
+                ) {
+                    DesktopCanvas(
+                        container = container,
+                        onPickGalleryWallpaper = { launchWallpaperPicker() }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleActionIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hideSystemNavigationBar()
+        container.setActivityResumed(true)
+        container.shizukuBridge.start()
+        container.sensorTiltTracker.start()
+        container.attachOverlaysIfPermitted(getSystemService(WindowManager::class.java))
+        pushCurrentDisplayMetrics()
+        if (container.shizukuBridge.isReady) {
+            container.applyNullImeIfPossible()
+        }
+    }
+
+    override fun onPause() {
+        container.setActivityResumed(false)
+        super.onPause()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        pushCurrentDisplayMetrics()
+    }
+
+    private fun handleActionIntent(intent: Intent?) {
+        if (intent?.action == ACTION_PICK_WALLPAPER) {
+            launchWallpaperPicker()
+        }
+    }
+
+    private fun launchWallpaperPicker() {
+        runCatching {
+            pickWallpaperLauncher.launch(arrayOf("image/*"))
+        }
+    }
+
+    private fun pushCurrentDisplayMetrics() {
+        val wm = getSystemService(WindowManager::class.java)
+        val bounds = wm?.let { runCatching { it.currentWindowMetrics.bounds }.getOrNull() }
+        if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+            container.updateDisplayMetrics(this, bounds.width(), bounds.height())
+        } else {
+            val dm = resources.displayMetrics
+            container.updateDisplayMetrics(this, dm.widthPixels, dm.heightPixels)
+        }
+    }
+
+    private fun hideSystemNavigationBar() {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.navigationBars())
+    }
+
+    companion object {
+        const val ACTION_PICK_WALLPAPER = "com.droiddesktop.launcher.action.PICK_WALLPAPER"
+    }
+}
