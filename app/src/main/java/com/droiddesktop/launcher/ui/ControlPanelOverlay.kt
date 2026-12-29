@@ -311,10 +311,10 @@ fun ControlPanelOverlay(
                         container = container,
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            when {
-                                isNullImeActive -> container.restorePreviousIme()
-                                isDaemonConnected -> container.applyNullImeIfPossible()
-                                else -> openImeSettings(context)
+                            if (isDaemonConnected) {
+                                container.setSilentKeyboardEnabled(!isNullImeActive)
+                            } else {
+                                openImeSettings(context)
                             }
                         }
                     )
@@ -393,7 +393,7 @@ fun ControlPanelOverlay(
                         container = container,
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            container.dismissAllPopups()
+                            container.onLeavingToHomeSettings()
                             openHomeSettings(context)
                         }
                     )

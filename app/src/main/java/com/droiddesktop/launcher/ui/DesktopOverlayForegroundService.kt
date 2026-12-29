@@ -79,6 +79,9 @@ class DesktopOverlayForegroundService : Service() {
         }
         displayManager = null
         val container = (application as? DroidDesktopApp)?.container
+        if (container?.isNullImeActive() == true) {
+            container.restorePreviousIme()
+        }
         container?.sensorTiltTracker?.stop()
         super.onDestroy()
     }

@@ -46,7 +46,8 @@ data class DroidDesktopSettings(
     val keyboardScale: String = "STANDARD",
     val previousImeId: String? = null,
     val setupWizardDismissed: Boolean = false,
-    val uiScalePercent: Int = SettingsStore.DEFAULT_UI_SCALE_PERCENT
+    val uiScalePercent: Int = SettingsStore.DEFAULT_UI_SCALE_PERCENT,
+    val silentKeyboardEnabled: Boolean = true
 ) {
     val uiScale: Float
         get() = uiScalePercent.coerceIn(
@@ -174,6 +175,10 @@ class SettingsStore(
         update { prefs -> prefs[Keys.UI_SCALE_PERCENT] = clamped }
     }
 
+    fun setSilentKeyboardEnabled(enabled: Boolean) {
+        update { prefs -> prefs[Keys.SILENT_KEYBOARD_ENABLED] = enabled }
+    }
+
     private fun update(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
         scope.launch {
             dataStore.edit { prefs -> block(prefs) }
@@ -205,7 +210,8 @@ class SettingsStore(
             previousImeId = this[Keys.PREVIOUS_IME_ID],
             setupWizardDismissed = this[Keys.SETUP_WIZARD_DISMISSED] ?: false,
             uiScalePercent = (this[Keys.UI_SCALE_PERCENT] ?: DEFAULT_UI_SCALE_PERCENT)
-                .coerceIn(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT)
+                .coerceIn(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT),
+            silentKeyboardEnabled = this[Keys.SILENT_KEYBOARD_ENABLED] ?: true
         )
     }
 
@@ -262,6 +268,7 @@ class SettingsStore(
         val PREVIOUS_IME_ID = stringPreferencesKey("previous_ime_id")
         val SETUP_WIZARD_DISMISSED = booleanPreferencesKey("setup_wizard_dismissed")
         val UI_SCALE_PERCENT = intPreferencesKey("ui_scale_percent")
+        val SILENT_KEYBOARD_ENABLED = booleanPreferencesKey("silent_keyboard_enabled")
     }
 
     companion object {

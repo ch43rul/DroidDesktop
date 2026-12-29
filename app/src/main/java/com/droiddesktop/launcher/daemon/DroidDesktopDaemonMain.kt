@@ -314,6 +314,18 @@ object DroidDesktopDaemonMain {
                 val taskId = parts.getOrNull(1)?.toIntOrNull()
                 if (taskId == null) {
                     "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else if (parts.size >= 6) {
+                    val l = parts[2].toIntOrNull()
+                    val t = parts[3].toIntOrNull()
+                    val r = parts[4].toIntOrNull()
+                    val b = parts[5].toIntOrNull()
+                    if (l == null || t == null || r == null || b == null) {
+                        "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else {
+                        val bounds = if (r > l && b > t) Rect(l, t, r, b) else null
+                        focusTask(taskId, bounds)
+                        DaemonProtocol.RESP_OK to false
+                    }
                 } else {
                     focusTask(taskId)
                     DaemonProtocol.RESP_OK to false
@@ -476,6 +488,14 @@ object DroidDesktopDaemonMain {
                 val imeId = line.substringAfter(' ', "").trim()
                 setActiveIme(imeId)
                 DaemonProtocol.RESP_OK to false
+            }
+
+            DaemonProtocol.CMD_GET_TOP_HOME -> {
+                val pkg = queryRawTasks(MAX_TASKS)
+                    .firstOrNull { it.isVisible && it.activityType == ACTIVITY_TYPE_HOME && !it.packageName.isNullOrBlank() }
+                    ?.packageName
+                    .orEmpty()
+                "${DaemonProtocol.RESP_OK} $pkg" to false
             }
 
             DaemonProtocol.CMD_SHUTDOWN -> DaemonProtocol.RESP_OK to true
@@ -641,13 +661,35 @@ object DroidDesktopDaemonMain {
         }
     }
 
-    private fun focusTask(taskId: Int) {
+    private fun focusTask(taskId: Int, bounds: Rect? = null) {
         if (taskId < 0) return
         val atm = ensureActivityTaskManager() ?: return
+        val current = queryRawTasks(MAX_TASKS).firstOrNull { it.taskId == taskId }
+
+        if (current != null && current.isVisible && current.windowingMode == WINDOWING_MODE_FREEFORM) {
+            val focusedMethod = setFocusedTaskMethod
+            if (focusedMethod != null) {
+                runCatching {
+                    focusedMethod.invoke(atm, taskId)
+                }.onFailure { err ->
+                    Log.w(TAG, "setFocusedTask failed for task=$taskId", err)
+                }
+            }
+            if (bounds != null) {
+                val drifted = abs(current.bounds.left - bounds.left) > 12 ||
+                    abs(current.bounds.top - bounds.top) > 12 ||
+                    abs(current.bounds.right - bounds.right) > 12 ||
+                    abs(current.bounds.bottom - bounds.bottom) > 12
+                if (drifted) {
+                    resizeTask(taskId, bounds.left, bounds.top, bounds.right, bounds.bottom)
+                }
+            }
+            return
+        }
 
         val recentsMethod = startActivityFromRecentsMethod
         if (recentsMethod != null) {
-            val options = runCatching { ActivityOptions.makeBasic().toBundle() }.getOrNull()
+            val options = buildWindowingModeBundle(WINDOWING_MODE_FREEFORM, bounds)
             runCatching {
                 recentsMethod.invoke(atm, taskId, options)
             }.onFailure { err ->
@@ -662,6 +704,10 @@ object DroidDesktopDaemonMain {
             }.onFailure { err ->
                 Log.w(TAG, "setFocusedTask failed for task=$taskId", err)
             }
+        }
+
+        if (bounds != null) {
+            resizeTask(taskId, bounds.left, bounds.top, bounds.right, bounds.bottom)
         }
     }
 

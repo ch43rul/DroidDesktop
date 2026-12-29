@@ -137,7 +137,7 @@ class DesktopActivity : ComponentActivity() {
         container.sensorTiltTracker.start()
         container.attachOverlaysIfPermitted(getSystemService(WindowManager::class.java))
         pushCurrentDisplayMetrics()
-        if (container.daemonBridge.isReady) {
+        if (container.daemonBridge.isReady && container.settingsStore.settingsFlow.value.silentKeyboardEnabled) {
             container.applyNullImeIfPossible()
         }
     }
@@ -145,6 +145,11 @@ class DesktopActivity : ComponentActivity() {
     override fun onPause() {
         container.setActivityResumed(false)
         super.onPause()
+    }
+
+    override fun onStop() {
+        container.onActivityStopped()
+        super.onStop()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

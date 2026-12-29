@@ -330,7 +330,7 @@ fun SetupWizardDialog(
                         modifier = Modifier.weight(1f),
                         onClick = {
                             if (daemonOk) {
-                                container.applyNullImeIfPossible()
+                                container.setSilentKeyboardEnabled(!nullImeActive)
                                 refreshNonce++
                             } else {
                                 runCatching {
@@ -350,6 +350,7 @@ fun SetupWizardDialog(
                         accent = if (homeOk) GlassPalette.PrismEmerald else GlassPalette.PrismCyan,
                         modifier = Modifier.weight(1f),
                         onClick = {
+                            container.onLeavingToHomeSettings()
                             runCatching {
                                 context.startActivity(
                                     Intent(Settings.ACTION_HOME_SETTINGS).apply {

@@ -65,6 +65,7 @@ object DaemonProtocol {
     const val CMD_INJECT_KEY = "INJECT_KEY"
     const val CMD_GET_IME = "GET_IME"
     const val CMD_SET_IME = "SET_IME"
+    const val CMD_GET_TOP_HOME = "GET_TOP_HOME"
     const val CMD_SHUTDOWN = "SHUTDOWN"
 
     const val RESP_OK = "OK"

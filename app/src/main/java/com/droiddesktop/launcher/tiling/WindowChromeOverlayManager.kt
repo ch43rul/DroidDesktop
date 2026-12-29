@@ -7,14 +7,16 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.widget.FrameLayout
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -39,7 +41,6 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +63,7 @@ import com.droiddesktop.launcher.shader.LiquidGlassMath
 import com.droiddesktop.launcher.ui.OverlayLifecycleOwner
 import com.droiddesktop.launcher.ui.theme.DroidDesktopTheme
 import com.droiddesktop.launcher.ui.theme.GlassPalette
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
@@ -105,6 +107,7 @@ class WindowChromeOverlayManager(
     private val onToggleMaximize: (windowId: String) -> Unit,
     private val onClose: (windowId: String) -> Unit,
     private val onFocus: (windowId: String) -> Unit,
+    private val onDragStart: (windowId: String, rawX: Float, rawY: Float) -> Unit = { _, _, _ -> },
     private val onDragMove: (windowId: String, rawX: Float, rawY: Float, dx: Float, dy: Float) -> Unit = { _, _, _, _, _ -> },
     private val onDragEnd: (windowId: String, rawX: Float, rawY: Float) -> Unit = { _, _, _ -> },
     private val iconProvider: (String) -> Bitmap? = { null },
@@ -114,11 +117,129 @@ class WindowChromeOverlayManager(
 
     private class TitlebarOverlaySlot(
         val lifecycleOwner: OverlayLifecycleOwner,
+        val hostView: FrameLayout,
         val composeView: ComposeView,
         val layoutParams: WindowManager.LayoutParams,
         val renderState: MutableState<TitlebarRenderState>,
         var isAttached: Boolean = false
     )
+
+    private inner class TitlebarDragHostLayout(
+        context: Context,
+        private val renderState: MutableState<TitlebarRenderState>
+    ) : FrameLayout(context) {
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        private var candidate = false
+        private var dragging = false
+        private var windowId = ""
+        private var downRawX = 0f
+        private var downRawY = 0f
+        private var lastRawX = 0f
+        private var lastRawY = 0f
+
+        private fun resetDrag() {
+            candidate = false
+            dragging = false
+            windowId = ""
+        }
+
+        private fun finishDrag(rawX: Float, rawY: Float) {
+            val activeId = windowId
+            resetDrag()
+            if (activeId.isNotEmpty()) {
+                onDragEnd(activeId, rawX, rawY)
+            }
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val state = renderState.value
+                    val buttonsReserve = state.horizontalPadPx +
+                        state.buttonWidthPx * 3 +
+                        state.buttonGapPx * 2
+                    val dragRightPx = (state.titlebarRect.width - buttonsReserve).coerceAtLeast(0)
+                    if (state.visible && state.windowId.isNotEmpty() && ev.x < dragRightPx) {
+                        candidate = true
+                        dragging = false
+                        windowId = state.windowId
+                        downRawX = ev.rawX
+                        downRawY = ev.rawY
+                        lastRawX = ev.rawX
+                        lastRawY = ev.rawY
+                    } else {
+                        resetDrag()
+                    }
+                    return false
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (candidate && !dragging) {
+                        val dist = hypot(ev.rawX - downRawX, ev.rawY - downRawY)
+                        if (dist > touchSlop) {
+                            dragging = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            onDragStart(windowId, downRawX, downRawY)
+                            return true
+                        }
+                    }
+                    return false
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        finishDrag(ev.rawX, ev.rawY)
+                    } else {
+                        resetDrag()
+                    }
+                    return false
+                }
+
+                else -> return false
+            }
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // Fallback if ComposeView did not claim ACTION_DOWN (e.g. outer padding).
+                    return candidate
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (candidate && !dragging) {
+                        val dist = hypot(ev.rawX - downRawX, ev.rawY - downRawY)
+                        if (dist > touchSlop) {
+                            dragging = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            onDragStart(windowId, downRawX, downRawY)
+                        }
+                    }
+                    if (!dragging) return candidate
+                    val dx = ev.rawX - lastRawX
+                    val dy = ev.rawY - lastRawY
+                    lastRawX = ev.rawX
+                    lastRawY = ev.rawY
+                    if (windowId.isNotEmpty()) {
+                        onDragMove(windowId, ev.rawX, ev.rawY, dx, dy)
+                    }
+                    return true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        finishDrag(ev.rawX, ev.rawY)
+                        return true
+                    }
+                    val hadCandidate = candidate
+                    resetDrag()
+                    return hadCandidate
+                }
+
+                else -> return dragging || candidate
+            }
+        }
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val slots = ArrayList<TitlebarOverlaySlot>(TilingLayoutEngine.MAX_VISIBLE_TILES)
@@ -146,7 +267,6 @@ class WindowChromeOverlayManager(
                 val renderState = mutableStateOf(TitlebarRenderState())
                 val composeView = ComposeView(context).apply {
                     setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-                    visibility = View.GONE
                     setContent {
                         val st = renderState.value
                         DroidDesktopTheme(uiScale = st.uiScale) {
@@ -154,17 +274,28 @@ class WindowChromeOverlayManager(
                         }
                     }
                 }
-                owner.attachTo(composeView)
+                val hostView = TitlebarDragHostLayout(context, renderState).apply {
+                    visibility = View.GONE
+                    addView(
+                        composeView,
+                        FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT
+                        )
+                    )
+                }
+                owner.attachTo(hostView)
 
                 val params = createBaseLayoutParams(windowType)
                 val slot = TitlebarOverlaySlot(
                     lifecycleOwner = owner,
+                    hostView = hostView,
                     composeView = composeView,
                     layoutParams = params,
                     renderState = renderState
                 )
                 val added = runCatching {
-                    windowManager.addView(composeView, params)
+                    windowManager.addView(hostView, params)
                     true
                 }.getOrDefault(false)
                 slot.isAttached = added
@@ -259,7 +390,7 @@ class WindowChromeOverlayManager(
             }
 
             val wasHidden = !overlaySlot.renderState.value.visible ||
-                overlaySlot.composeView.visibility != View.VISIBLE
+                overlaySlot.hostView.visibility != View.VISIBLE
             val metrics = computeButtonMetrics(tile.titlebarRect, density * clampedScale)
             val rect = tile.titlebarRect
             overlaySlot.renderState.value = TitlebarRenderState(
@@ -286,13 +417,13 @@ class WindowChromeOverlayManager(
             params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
 
             if (overlaySlot.isAttached) {
-                overlaySlot.composeView.visibility = View.VISIBLE
+                overlaySlot.hostView.visibility = View.VISIBLE
                 overlaySlot.lifecycleOwner.onResume()
-                runCatching { wm.updateViewLayout(overlaySlot.composeView, params) }
+                runCatching { wm.updateViewLayout(overlaySlot.hostView, params) }
             } else {
-                overlaySlot.composeView.visibility = View.VISIBLE
+                overlaySlot.hostView.visibility = View.VISIBLE
                 val added = runCatching {
-                    wm.addView(overlaySlot.composeView, params)
+                    wm.addView(overlaySlot.hostView, params)
                     true
                 }.getOrDefault(false)
                 overlaySlot.isAttached = added
@@ -319,7 +450,7 @@ class WindowChromeOverlayManager(
         for (slot in slots) {
             slot.renderState.value = TitlebarRenderState(visible = false)
             if (wm != null && slot.isAttached) {
-                runCatching { wm.removeViewImmediate(slot.composeView) }
+                runCatching { wm.removeViewImmediate(slot.hostView) }
             }
             slot.isAttached = false
             slot.lifecycleOwner.destroy()
@@ -337,9 +468,9 @@ class WindowChromeOverlayManager(
     }
 
     private fun hideSlot(wm: WindowManager, slot: TitlebarOverlaySlot) {
-        if (!slot.renderState.value.visible && slot.composeView.visibility == View.GONE) return
+        if (!slot.renderState.value.visible && slot.hostView.visibility == View.GONE) return
         slot.renderState.value = TitlebarRenderState(visible = false)
-        slot.composeView.visibility = View.GONE
+        slot.hostView.visibility = View.GONE
         slot.lifecycleOwner.onPause()
         val params = slot.layoutParams
         params.width = 1
@@ -348,7 +479,7 @@ class WindowChromeOverlayManager(
         params.y = -10000
         params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         if (slot.isAttached) {
-            runCatching { wm.updateViewLayout(slot.composeView, params) }
+            runCatching { wm.updateViewLayout(slot.hostView, params) }
         }
     }
 
@@ -431,7 +562,6 @@ class WindowChromeOverlayManager(
         val appIcon = remember(state.packageName) {
             runCatching { iconProvider(state.packageName) }.getOrNull()
         }
-        val currentRect by rememberUpdatedState(state.titlebarRect)
 
         Box(
             modifier = Modifier
@@ -459,31 +589,6 @@ class WindowChromeOverlayManager(
                             detectTapGestures(
                                 onTap = { onFocus(state.windowId) },
                                 onDoubleTap = { onToggleMaximize(state.windowId) }
-                            )
-                        }
-                        .pointerInput(state.windowId) {
-                            var lastRawX = currentRect.left.toFloat()
-                            var lastRawY = currentRect.top.toFloat()
-                            detectDragGestures(
-                                onDragStart = { localOffset ->
-                                    onFocus(state.windowId)
-                                    lastRawX = currentRect.left + localOffset.x
-                                    lastRawY = currentRect.top + localOffset.y
-                                },
-                                onDrag = { change, dragAmount ->
-                                    change.consume()
-                                    val rawX = currentRect.left + change.position.x
-                                    val rawY = currentRect.top + change.position.y
-                                    lastRawX = rawX
-                                    lastRawY = rawY
-                                    onDragMove(state.windowId, rawX, rawY, dragAmount.x, dragAmount.y)
-                                },
-                                onDragEnd = {
-                                    onDragEnd(state.windowId, lastRawX, lastRawY)
-                                },
-                                onDragCancel = {
-                                    onDragEnd(state.windowId, lastRawX, lastRawY)
-                                }
                             )
                         },
                     verticalAlignment = Alignment.CenterVertically,

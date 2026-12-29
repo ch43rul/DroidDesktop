@@ -506,4 +506,54 @@ class XfceTrackpadEngineTest {
         assertEquals(0f, bridge.cursorUiState.value.y, 0.001f)
         assertFalse(bridge.cursorUiState.value.visible)
     }
+
+    @Test
+    fun inputBridge_onUnroutedClickConsumesClickWithoutForwardingToBackend() {
+        var primaryClicks = 0
+        var doubleClicks = 0
+        var secondaryClicks = 0
+        var lastClickCoords: Pair<Float, Float>? = null
+        var consumeUnrouted = true
+        var callbackCoords: Pair<Float, Float>? = null
+
+        val backend = object : InputBackend {
+            override val isDaemonReady: Boolean = true
+            override fun injectHover(x: Float, y: Float) = Unit
+            override fun injectPrimaryClick(x: Float, y: Float) {
+                primaryClicks++
+                lastClickCoords = x to y
+            }
+            override fun injectDoubleClick(x: Float, y: Float) {
+                doubleClicks++
+            }
+            override fun injectSecondaryClick(x: Float, y: Float) {
+                secondaryClicks++
+            }
+            override fun injectDrag(action: Int, x: Float, y: Float, downTimeMs: Long) = Unit
+            override fun injectScroll(x: Float, y: Float, vDelta: Float, hDelta: Float) = Unit
+        }
+
+        val bridge = InputInjectionBridge(
+            hitTestRegistry = OverlayHitTestRegistry(),
+            backend = backend,
+            onUnroutedClick = { x, y ->
+                callbackCoords = x to y
+                consumeUnrouted
+            }
+        )
+
+        bridge.dispatch(TrackpadAction.LeftClick(320f, 640f))
+        bridge.dispatch(TrackpadAction.DoubleClick(320f, 640f))
+        bridge.dispatch(TrackpadAction.RightClick(320f, 640f))
+        assertEquals(320f to 640f, callbackCoords)
+        assertEquals(0, primaryClicks)
+        assertEquals(0, doubleClicks)
+        assertEquals(0, secondaryClicks)
+
+        consumeUnrouted = false
+        bridge.dispatch(TrackpadAction.LeftClick(410f, 510f))
+        assertEquals(410f to 510f, callbackCoords)
+        assertEquals(1, primaryClicks)
+        assertEquals(410f to 510f, lastClickCoords)
+    }
 }

@@ -80,6 +80,9 @@ class OverlayTrackpadController(
     val isAttached: Boolean
         get() = captureView != null
 
+    val isCapturing: Boolean
+        get() = isAttached && captureDesired && !passThroughActive
+
     init {
         val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
         trackpadEngine.setDensityAndTouchSlop(baseDensity, touchSlop)

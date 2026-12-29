@@ -38,7 +38,8 @@ class InputInjectionBridge(
     val cursorUiState: MutableStateFlow<CursorUiState> = MutableStateFlow(CursorUiState()),
     var onCursorMoved: ((Float, Float) -> Unit)? = null,
     var onThreeFingerTap: (() -> Unit)? = null,
-    var onUnroutedClickWithoutDaemon: (() -> Unit)? = null
+    var onUnroutedClickWithoutDaemon: (() -> Unit)? = null,
+    var onUnroutedClick: ((Float, Float) -> Boolean)? = null
 ) {
     @Volatile
     private var inputBackend: InputBackend? = backend
@@ -139,6 +140,7 @@ class InputInjectionBridge(
                 if (hit != null) {
                     hit.onClick?.invoke()
                 } else {
+                    if (onUnroutedClick?.invoke(action.x, action.y) == true) return
                     val backend = inputBackend
                     if (backend != null && backend.isDaemonReady) {
                         if (backend.requiresOverlayPassThrough) {
@@ -172,6 +174,7 @@ class InputInjectionBridge(
                 if (hit != null) {
                     hit.onClick?.invoke()
                 } else {
+                    if (onUnroutedClick?.invoke(action.x, action.y) == true) return
                     val backend = inputBackend
                     if (backend != null && backend.isDaemonReady) {
                         if (backend.requiresOverlayPassThrough) {
@@ -205,6 +208,7 @@ class InputInjectionBridge(
                 if (hit != null) {
                     hit.onRightClick?.invoke(action.x, action.y)
                 } else {
+                    if (onUnroutedClick?.invoke(action.x, action.y) == true) return
                     val backend = inputBackend
                     if (backend != null && backend.isDaemonReady) {
                         if (backend.requiresOverlayPassThrough) {

@@ -20,8 +20,11 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Coordinates Shizuku-free Wireless Debugging pairing, local `app_process` daemon bootstrap,
@@ -54,6 +57,11 @@ class LocalShellDaemonBridge(private val context: Context) {
     private var activeSocket: Socket? = null
     private var activeReader: BufferedReader? = null
     private var activeWriter: BufferedWriter? = null
+
+    private val pendingResizeByTask = ConcurrentHashMap<Int, IntArray>()
+    private val resizeDrainScheduled = ConcurrentHashMap<Int, AtomicBoolean>()
+    private val pendingHoverCommand = AtomicReference<String?>(null)
+    private val hoverDrainScheduled = AtomicBoolean(false)
 
     @Volatile
     private var destroyed = false
@@ -241,8 +249,9 @@ class LocalShellDaemonBridge(private val context: Context) {
     }
 
     fun resizeTask(taskId: Int, left: Int, top: Int, right: Int, bottom: Int) {
-        if (taskId < 0 || right <= left || bottom <= top) return
-        dispatchCommand("${DaemonProtocol.CMD_RESIZE_TASK} $taskId $left $top $right $bottom")
+        if (taskId < 0 || right <= left || bottom <= top || destroyed || socketExecutor.isShutdown || !isReady) return
+        pendingResizeByTask[taskId] = intArrayOf(left, top, right, bottom)
+        scheduleResizeDrain(taskId)
     }
 
     fun setTaskWindowingMode(taskId: Int, windowingMode: Int) {
@@ -264,6 +273,15 @@ class LocalShellDaemonBridge(private val context: Context) {
         dispatchCommand("${DaemonProtocol.CMD_FOCUS_TASK} $taskId")
     }
 
+    fun focusTask(taskId: Int, left: Int, top: Int, right: Int, bottom: Int) {
+        if (taskId < 0) return
+        if (right > left && bottom > top) {
+            dispatchCommand("${DaemonProtocol.CMD_FOCUS_TASK} $taskId $left $top $right $bottom")
+        } else {
+            focusTask(taskId)
+        }
+    }
+
     fun minimizeTask(taskId: Int) {
         if (taskId < 0) return
         dispatchCommand("${DaemonProtocol.CMD_MINIMIZE_TASK} $taskId")
@@ -280,7 +298,9 @@ class LocalShellDaemonBridge(private val context: Context) {
     }
 
     fun injectMouseHover(x: Float, y: Float, displayId: Int = 0) {
-        dispatchCommand("${DaemonProtocol.CMD_INJECT_HOVER} $x $y $displayId")
+        if (destroyed || socketExecutor.isShutdown || !isReady) return
+        pendingHoverCommand.set("${DaemonProtocol.CMD_INJECT_HOVER} $x $y $displayId")
+        scheduleHoverDrain()
     }
 
     fun injectPrimaryClick(x: Float, y: Float, displayId: Int = 0) {
@@ -310,6 +330,21 @@ class LocalShellDaemonBridge(private val context: Context) {
     fun getCurrentImeId(onResult: (String?) -> Unit) {
         dispatchQuery(
             command = DaemonProtocol.CMD_GET_IME,
+            fallback = { null },
+            parser = { response ->
+                if (response.startsWith(DaemonProtocol.RESP_OK)) {
+                    response.removePrefix(DaemonProtocol.RESP_OK).trim().ifEmpty { null }
+                } else {
+                    null
+                }
+            },
+            onResult = onResult
+        )
+    }
+
+    fun getForegroundHomePackage(onResult: (String?) -> Unit) {
+        dispatchQuery(
+            command = DaemonProtocol.CMD_GET_TOP_HOME,
             fallback = { null },
             parser = { response ->
                 if (response.startsWith(DaemonProtocol.RESP_OK)) {
@@ -699,6 +734,63 @@ class LocalShellDaemonBridge(private val context: Context) {
         }
     }
 
+    private fun scheduleResizeDrain(taskId: Int) {
+        val flag = resizeDrainScheduled.computeIfAbsent(taskId) { AtomicBoolean(false) }
+        if (!flag.compareAndSet(false, true)) return
+        if (destroyed || socketExecutor.isShutdown || !isReady) {
+            pendingResizeByTask.remove(taskId)
+            flag.set(false)
+            return
+        }
+        val queued = runCatching {
+            socketExecutor.execute {
+                try {
+                    while (!destroyed && isReady) {
+                        val rect = pendingResizeByTask.remove(taskId) ?: break
+                        sendLineSync(
+                            "${DaemonProtocol.CMD_RESIZE_TASK} $taskId ${rect[0]} ${rect[1]} ${rect[2]} ${rect[3]}"
+                        )
+                    }
+                } finally {
+                    flag.set(false)
+                    if (!destroyed && !socketExecutor.isShutdown && isReady && pendingResizeByTask.containsKey(taskId)) {
+                        scheduleResizeDrain(taskId)
+                    }
+                }
+            }
+        }.isSuccess
+        if (!queued) {
+            flag.set(false)
+        }
+    }
+
+    private fun scheduleHoverDrain() {
+        if (!hoverDrainScheduled.compareAndSet(false, true)) return
+        if (destroyed || socketExecutor.isShutdown || !isReady) {
+            pendingHoverCommand.set(null)
+            hoverDrainScheduled.set(false)
+            return
+        }
+        val queued = runCatching {
+            socketExecutor.execute {
+                try {
+                    while (!destroyed && isReady) {
+                        val command = pendingHoverCommand.getAndSet(null) ?: break
+                        sendLineSync(command)
+                    }
+                } finally {
+                    hoverDrainScheduled.set(false)
+                    if (!destroyed && !socketExecutor.isShutdown && isReady && pendingHoverCommand.get() != null) {
+                        scheduleHoverDrain()
+                    }
+                }
+            }
+        }.isSuccess
+        if (!queued) {
+            hoverDrainScheduled.set(false)
+        }
+    }
+
     private fun closeActiveSocket() {
         synchronized(socketLock) {
             closeActiveSocketLocked()
@@ -706,6 +798,9 @@ class LocalShellDaemonBridge(private val context: Context) {
     }
 
     private fun closeActiveSocketLocked() {
+        pendingResizeByTask.clear()
+        resizeDrainScheduled.clear()
+        pendingHoverCommand.set(null)
         runCatching { activeReader?.close() }
         runCatching { activeWriter?.close() }
         runCatching { activeSocket?.close() }

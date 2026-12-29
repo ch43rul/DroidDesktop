@@ -139,6 +139,7 @@ class AppContainer(context: Context) {
 
     private val _isActivityResumed = MutableStateFlow(false)
     private val _isPairingWatchActive = MutableStateFlow(false)
+    private val _otherHomeInForeground = MutableStateFlow(false)
 
     val floatingPairingOverlay: FloatingPairingOverlay = FloatingPairingOverlay(
         context = appContext,
@@ -151,9 +152,17 @@ class AppContainer(context: Context) {
         }
     }
 
+    private data class DragAnchor(
+        val startRawX: Float,
+        val startRawY: Float,
+        val startSlotLeft: Int,
+        val startSlotTop: Int
+    )
+
     @Volatile
     private var lastFloatingKeyboardBounds: PixelRect? = null
     private val lastDragPositions = HashMap<String, Pair<Float, Float>>()
+    private val dragAnchors = HashMap<String, DragAnchor>()
     private var cursorOverlay: LiquidCursorOverlay? = null
     private var lastOverlayWindowManager: WindowManager? = null
     private var autoNullImeAttempted = false
@@ -195,6 +204,12 @@ class AppContainer(context: Context) {
             override fun focusTask(taskId: Int) {
                 if (daemonBridge.isReady) {
                     daemonBridge.focusTask(taskId)
+                }
+            }
+
+            override fun focusTaskWithBounds(taskId: Int, bounds: PixelRect) {
+                if (daemonBridge.isReady) {
+                    daemonBridge.focusTask(taskId, bounds.left, bounds.top, bounds.right, bounds.bottom)
                 }
             }
 
@@ -251,6 +266,9 @@ class AppContainer(context: Context) {
         onToggleMaximize = { windowId -> tilingCoordinator.toggleMaximizeWindow(windowId) },
         onClose = { windowId -> tilingCoordinator.closeWindow(windowId) },
         onFocus = { windowId -> tilingCoordinator.focusWindow(windowId) },
+        onDragStart = { windowId, rawX, rawY ->
+            handleTitlebarDragStart(windowId, rawX, rawY)
+        },
         onDragMove = { windowId, rawX, rawY, dx, dy ->
             handleTitlebarDragMove(windowId, rawX, rawY, dx, dy)
         },
@@ -297,6 +315,14 @@ class AppContainer(context: Context) {
 
     init {
         inputBridge.onThreeFingerTap = { toggleControlPanel() }
+        inputBridge.onUnroutedClick = { _, _ ->
+            if (_isStartMenuOpen.value || _isControlPanelOpen.value || _contextMenuState.value != null) {
+                dismissAllPopups()
+                true
+            } else {
+                false
+            }
+        }
         inputBridge.onUnroutedClickWithoutDaemon = {
             val now = SystemClock.elapsedRealtime()
             if (now - lastUnroutedClickToastMs >= UNROUTED_CLICK_TOAST_THROTTLE_MS) {
@@ -650,6 +676,7 @@ class AppContainer(context: Context) {
     fun setActivityResumed(resumed: Boolean) {
         _isActivityResumed.value = resumed
         if (resumed) {
+            _otherHomeInForeground.value = false
             refreshMemoryAndSensors()
             if (tilingCoordinator.visibleWindows.value.isEmpty()) {
                 shaderEngine.setDesktopVisible(true)
@@ -805,11 +832,42 @@ class AppContainer(context: Context) {
         }
     }
 
+    private fun isVoiceOrTtsIme(imeId: String): Boolean {
+        val lower = imeId.lowercase()
+        return lower.contains("voice") ||
+            lower.contains("tts") ||
+            lower.contains("speech") ||
+            lower.contains("googlequicksearchbox")
+    }
+
+    fun setSilentKeyboardEnabled(enabled: Boolean) {
+        settingsStore.setSilentKeyboardEnabled(enabled)
+        if (enabled) {
+            applyNullImeIfPossible()
+        } else {
+            restorePreviousIme()
+        }
+    }
+
     fun applyNullImeIfPossible() {
-        if (!daemonBridge.isReady) return
+        if (!daemonBridge.isReady ||
+            !settingsStore.settingsFlow.value.silentKeyboardEnabled ||
+            _otherHomeInForeground.value
+        ) {
+            return
+        }
         val nullImeId = getNullImeComponentId()
         daemonBridge.getCurrentImeId { currentId ->
-            if (!currentId.isNullOrBlank() && currentId != nullImeId) {
+            if (!daemonBridge.isReady ||
+                !settingsStore.settingsFlow.value.silentKeyboardEnabled ||
+                _otherHomeInForeground.value
+            ) {
+                return@getCurrentImeId
+            }
+            if (!currentId.isNullOrBlank() &&
+                currentId != nullImeId &&
+                !isVoiceOrTtsIme(currentId)
+            ) {
                 settingsStore.setPreviousImeId(currentId)
             }
             daemonBridge.setActiveIme(nullImeId)
@@ -819,15 +877,45 @@ class AppContainer(context: Context) {
     fun restorePreviousIme() {
         val previous = settingsStore.settingsFlow.value.previousImeId
         if (!daemonBridge.isReady) return
-        if (!previous.isNullOrBlank() && previous != getNullImeComponentId()) {
+        val nullImeId = getNullImeComponentId()
+        if (!previous.isNullOrBlank() && previous != nullImeId && !isVoiceOrTtsIme(previous)) {
             daemonBridge.setActiveIme(previous)
         } else {
-            val fallback = inputMethodManager?.enabledInputMethodList
-                ?.firstOrNull { it.packageName != appContext.packageName }
-                ?.id
+            val candidates = runCatching { inputMethodManager?.enabledInputMethodList }
+                .getOrNull()
+                .orEmpty()
+                .filter { it.packageName != appContext.packageName && !isVoiceOrTtsIme(it.id) }
+            val preferred = candidates.minByOrNull { info ->
+                val pkg = info.packageName.lowercase()
+                when {
+                    pkg == "com.google.android.inputmethod.latin" -> 0
+                    pkg == "com.touchtype.swiftkey" -> 1
+                    pkg == "com.samsung.android.honeyboard" -> 2
+                    pkg.contains("transsion") ||
+                        pkg.contains("tecno") ||
+                        pkg.contains("infinix") ||
+                        pkg.contains("kika") ||
+                        pkg.contains("facemoji") -> 3
+                    else -> 4
+                }
+            }
+            val fallback = preferred?.id
             if (!fallback.isNullOrBlank()) {
                 daemonBridge.setActiveIme(fallback)
             }
+        }
+    }
+
+    fun onLeavingToHomeSettings() {
+        dismissAllPopups()
+        if (isNullImeActive()) {
+            restorePreviousIme()
+        }
+    }
+
+    fun onActivityStopped() {
+        if (!isDefaultHome() && tilingCoordinator.visibleWindows.value.isEmpty() && isNullImeActive()) {
+            restorePreviousIme()
         }
     }
 
@@ -933,8 +1021,13 @@ class AppContainer(context: Context) {
         otgDeviceMonitor.stop()
         sensorTiltTracker.stop()
         installedAppsRepository.unregisterPackageReceiver()
+        if (isNullImeActive()) {
+            restorePreviousIme()
+        }
         daemonBridge.destroy()
     }
+
+    fun isTrackpadCapturing(): Boolean = overlayTrackpadController.isCapturing
 
     fun toggleTrackpadMode() {
         val next = !effectiveTrackpadEnabled()
@@ -985,6 +1078,7 @@ class AppContainer(context: Context) {
         val daemonReady = daemonBridge.isReady
         val desktopInForeground = _isActivityResumed.value && tilingCoordinator.visibleWindows.value.isEmpty()
         val wizardOpen = _isSetupWizardOpen.value
+        val suppressOverlays = wizardOpen || _otherHomeInForeground.value
         val pairingOpen = _isPairingOverlayOpen.value
 
         val captureEnabled = OverlayTrackpadPolicy.shouldCaptureOverlayTrackpad(
@@ -993,7 +1087,7 @@ class AppContainer(context: Context) {
             otgMouseConnected = otgConnected,
             daemonReady = daemonReady,
             desktopInForeground = desktopInForeground,
-            setupWizardOpen = wizardOpen,
+            setupWizardOpen = suppressOverlays,
             pairingOverlayOpen = pairingOpen
         )
         overlayTrackpadController.setCaptureEnabled(captureEnabled)
@@ -1004,7 +1098,7 @@ class AppContainer(context: Context) {
             otgMouseConnected = otgConnected,
             daemonReady = daemonReady,
             desktopInForeground = desktopInForeground,
-            setupWizardOpen = wizardOpen,
+            setupWizardOpen = suppressOverlays,
             pairingOverlayOpen = pairingOpen
         )
         inputBridge.setCursorVisible(showCursor && cursorOverlay?.isShowing == true)
@@ -1018,6 +1112,21 @@ class AppContainer(context: Context) {
         daemonTaskPollerJob = appScope.launch {
             while (isActive && daemonBridge.isReady && taskbarOverlay.isAttached) {
                 tilingCoordinator.syncFromPlatform()
+                daemonBridge.getForegroundHomePackage { topHomePkg ->
+                    val otherHome = !topHomePkg.isNullOrBlank() && topHomePkg != appContext.packageName
+                    if (otherHome) {
+                        if (!_otherHomeInForeground.value) {
+                            _otherHomeInForeground.value = true
+                            syncOverlayTrackpadAndCursorState()
+                        }
+                        if (isNullImeActive()) {
+                            restorePreviousIme()
+                        }
+                    } else if (_otherHomeInForeground.value) {
+                        _otherHomeInForeground.value = false
+                        syncOverlayTrackpadAndCursorState()
+                    }
+                }
                 delay(DAEMON_TASK_POLL_INTERVAL_MS)
             }
         }
@@ -1061,7 +1170,7 @@ class AppContainer(context: Context) {
                     onRightClick = { rx, ry -> showWindowContextMenu(id, rx, ry) },
                     onDragStart = { rx, ry ->
                         lastDragPositions[id] = rx to ry
-                        tilingCoordinator.focusWindow(id)
+                        handleTitlebarDragStart(id, rx, ry)
                     },
                     onDragMove = { rx, ry ->
                         val prev = lastDragPositions.put(id, rx to ry)
@@ -1105,9 +1214,32 @@ class AppContainer(context: Context) {
         }
     }
 
+    private fun handleTitlebarDragStart(windowId: String, rawX: Float, rawY: Float) {
+        tilingCoordinator.setWindowDragging(windowId, true)
+        tilingCoordinator.focusWindow(windowId)
+        val slot = tilingCoordinator.activeSlots.value.firstOrNull { it.windowId == windowId }
+        if (slot != null) {
+            dragAnchors[windowId] = DragAnchor(
+                startRawX = rawX,
+                startRawY = rawY,
+                startSlotLeft = slot.fullSlotRect.left,
+                startSlotTop = slot.fullSlotRect.top
+            )
+        }
+    }
+
     private fun handleTitlebarDragMove(windowId: String, rawX: Float, rawY: Float, dx: Float, dy: Float) {
         if (tilingCoordinator.layoutMode.value == TilingLayoutMode.FREEFORM) {
-            tilingCoordinator.moveFreeformWindow(windowId, dx.roundToInt(), dy.roundToInt())
+            val anchor = dragAnchors[windowId]
+            if (anchor != null) {
+                tilingCoordinator.setFreeformPosition(
+                    windowId,
+                    anchor.startSlotLeft + (rawX - anchor.startRawX).roundToInt(),
+                    anchor.startSlotTop + (rawY - anchor.startRawY).roundToInt()
+                )
+            } else {
+                tilingCoordinator.moveFreeformWindow(windowId, dx.roundToInt(), dy.roundToInt())
+            }
             tilingCoordinator.setSwapPreviewTarget(null)
         } else {
             val swapTarget = tilingCoordinator.findSwapTarget(rawX, rawY, windowId)
@@ -1116,6 +1248,7 @@ class AppContainer(context: Context) {
     }
 
     private fun handleTitlebarDragEnd(windowId: String, rawX: Float, rawY: Float) {
+        dragAnchors.remove(windowId)
         if (tilingCoordinator.layoutMode.value != TilingLayoutMode.FREEFORM) {
             val swapTarget = tilingCoordinator.findSwapTarget(rawX, rawY, windowId)
             if (swapTarget != null) {
@@ -1123,6 +1256,7 @@ class AppContainer(context: Context) {
             }
         }
         tilingCoordinator.setSwapPreviewTarget(null)
+        tilingCoordinator.setWindowDragging(windowId, false)
     }
 
     private fun showWindowContextMenu(windowId: String, x: Float, y: Float) {
@@ -1170,9 +1304,7 @@ class AppContainer(context: Context) {
         if (daemonBridge.isReady) {
             daemonBridge.launchComponentInFreeform(pkg, cls, bounds.left, bounds.top, bounds.right, bounds.bottom)
             appScope.launch {
-                delay(350L)
-                tilingCoordinator.syncFromPlatform()
-                delay(600L)
+                delay(500L)
                 tilingCoordinator.syncFromPlatform()
             }
             return

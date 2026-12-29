@@ -249,7 +249,9 @@ class FloatingTaskbarOverlay(
                 visibility = View.GONE
                 setOnTouchListener { _, ev ->
                     if (ev.action == MotionEvent.ACTION_OUTSIDE) {
-                        container.dismissAllPopups()
+                        if (!container.isTrackpadCapturing()) {
+                            container.dismissAllPopups()
+                        }
                         true
                     } else {
                         false

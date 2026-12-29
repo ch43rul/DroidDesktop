@@ -18,6 +18,7 @@ interface TilingPlatformActions {
     fun resizeTask(taskId: Int, bounds: PixelRect)
     fun ensureFreeformMode(taskId: Int, bounds: PixelRect) = resizeTask(taskId, bounds)
     fun focusTask(taskId: Int)
+    fun focusTaskWithBounds(taskId: Int, bounds: PixelRect) = focusTask(taskId)
     fun minimizeTask(taskId: Int)
     fun closeTask(taskId: Int)
     fun queryVisibleTasks(onResult: (tasks: List<DaemonTaskInfo>) -> Unit)
@@ -51,6 +52,8 @@ class AutoTilingCoordinator(
     private val rejectedFullscreenTaskIds: MutableSet<Int> = HashSet()
     private val pendingDaemonLaunchTimesMs: MutableMap<String, Long> = HashMap()
     private val missingPollCounts: MutableMap<String, Int> = HashMap()
+    private val lastMissingPollTimeMs: MutableMap<String, Long> = HashMap()
+    private val activelyDraggingWindowIds: MutableSet<String> = HashSet()
     private val enforcedBoundsRetries: MutableMap<Int, Pair<PixelRect, Int>> = HashMap()
 
     private val _allWindows = MutableStateFlow<List<ManagedWindow>>(emptyList())
@@ -95,6 +98,8 @@ class AutoTilingCoordinator(
                 rejectedFullscreenTaskIds.clear()
                 pendingDaemonLaunchTimesMs.clear()
                 missingPollCounts.clear()
+                lastMissingPollTimeMs.clear()
+                activelyDraggingWindowIds.clear()
                 enforcedBoundsRetries.clear()
             }
             publishLocked()
@@ -186,6 +191,7 @@ class AutoTilingCoordinator(
                 }
                 _focusedWindowId.value = existing.id
                 missingPollCounts.remove(existing.id)
+                lastMissingPollTimeMs.remove(existing.id)
                 if (_isPrivilegedTilingActive.value &&
                     targetWindow.taskId !in confirmedFreeformTaskIds &&
                     targetWindow.taskId !in rejectedFullscreenTaskIds
@@ -244,6 +250,7 @@ class AutoTilingCoordinator(
                 windows = plan.newVisible + minimizedPool
                 _focusedWindowId.value = targetWindow.id
                 missingPollCounts.remove(targetWindow.id)
+                lastMissingPollTimeMs.remove(targetWindow.id)
                 if (_isPrivilegedTilingActive.value &&
                     targetWindow.taskId !in confirmedFreeformTaskIds &&
                     targetWindow.taskId !in rejectedFullscreenTaskIds
@@ -257,7 +264,8 @@ class AutoTilingCoordinator(
                     slots = newSlots,
                     focusedId = targetWindow.id,
                     excludeWindowId = targetWindow.id,
-                    actions = actions
+                    actions = actions,
+                    skipConfirmedFreeform = true
                 )
 
                 val newSlot = newSlots.find { it.windowId == targetWindow.id }
@@ -271,8 +279,7 @@ class AutoTilingCoordinator(
                         )
                     }
                     if (targetWindow.taskId >= 0) {
-                        actions.add { platformActions.resizeTask(targetWindow.taskId, newSlot.appContentRect) }
-                        actions.add { platformActions.focusTask(targetWindow.taskId) }
+                        actions.add { platformActions.focusTaskWithBounds(targetWindow.taskId, newSlot.appContentRect) }
                     } else {
                         actions.add {
                             platformActions.launchFreeform(
@@ -402,6 +409,7 @@ class AutoTilingCoordinator(
                 windows = plan.newVisible + minimizedPool
                 _focusedWindowId.value = windowId
                 missingPollCounts.remove(windowId)
+                lastMissingPollTimeMs.remove(windowId)
                 if (_isPrivilegedTilingActive.value &&
                     restored.taskId !in confirmedFreeformTaskIds &&
                     restored.taskId !in rejectedFullscreenTaskIds
@@ -415,7 +423,8 @@ class AutoTilingCoordinator(
                     slots = newSlots,
                     focusedId = windowId,
                     excludeWindowId = windowId,
-                    actions = actions
+                    actions = actions,
+                    skipConfirmedFreeform = true
                 )
 
                 val newSlot = newSlots.find { it.windowId == windowId }
@@ -429,8 +438,7 @@ class AutoTilingCoordinator(
                         )
                     }
                     if (restored.taskId >= 0) {
-                        actions.add { platformActions.resizeTask(restored.taskId, newSlot.appContentRect) }
-                        actions.add { platformActions.focusTask(restored.taskId) }
+                        actions.add { platformActions.focusTaskWithBounds(restored.taskId, newSlot.appContentRect) }
                     } else {
                         actions.add {
                             platformActions.launchFreeform(
@@ -539,6 +547,7 @@ class AutoTilingCoordinator(
                 }
                 _focusedWindowId.value = windowId
                 missingPollCounts.remove(windowId)
+                lastMissingPollTimeMs.remove(windowId)
                 val newSlots = publishLocked()
                 enqueueChangedResizes(prevSlots, newSlots, excludeWindowId = null, actions = actions)
                 if (target.taskId >= 0) {
@@ -583,6 +592,8 @@ class AutoTilingCoordinator(
             rejectedFullscreenTaskIds.clear()
             pendingDaemonLaunchTimesMs.clear()
             missingPollCounts.clear()
+            lastMissingPollTimeMs.clear()
+            activelyDraggingWindowIds.clear()
             enforcedBoundsRetries.clear()
             _focusedWindowId.value = null
             _swapPreviewTargetId.value = null
@@ -665,6 +676,67 @@ class AutoTilingCoordinator(
         actions.forEach { it() }
     }
 
+    fun setWindowDragging(windowId: String, dragging: Boolean) {
+        var finalResize: (() -> Unit)? = null
+        synchronized(lock) {
+            if (dragging) {
+                activelyDraggingWindowIds.add(windowId)
+            } else if (activelyDraggingWindowIds.remove(windowId)) {
+                val window = windows.find { it.id == windowId }
+                if (window != null && window.taskId >= 0) {
+                    enforcedBoundsRetries.remove(window.taskId)
+                }
+                val slot = _activeSlots.value.find { it.windowId == windowId }
+                if (slot != null && slot.taskId >= 0) {
+                    enforcedBoundsRetries.remove(slot.taskId)
+                    finalResize = { platformActions.resizeTask(slot.taskId, slot.appContentRect) }
+                }
+            }
+        }
+        finalResize?.invoke()
+    }
+
+    fun setFreeformPosition(windowId: String, left: Int, top: Int) {
+        val actions = ArrayList<() -> Unit>()
+        synchronized(lock) {
+            if (_layoutMode.value != TilingLayoutMode.FREEFORM) return
+            val targetIdx = windows.indexOfFirst { it.id == windowId && !it.isMinimized }
+            if (targetIdx < 0) return
+            val target = windows[targetIdx]
+            if (target.isMaximized) return
+
+            val currentConstraints = _constraints.value
+            val usableArea = TilingLayoutEngine.computeUsableArea(currentConstraints)
+            val visibleList = windows.filterNot { it.isMinimized }
+            val visibleIdx = visibleList.indexOfFirst { it.id == windowId }.coerceAtLeast(0)
+
+            val baseBounds = target.freeformBounds
+                ?: TilingLayoutEngine.defaultFreeformBounds(
+                    index = visibleIdx,
+                    totalCount = visibleList.size,
+                    constraints = currentConstraints
+                )
+            val positioned = PixelRect(
+                left = left,
+                top = top,
+                right = left + baseBounds.width,
+                bottom = top + baseBounds.height
+            )
+            val clamped = TilingLayoutEngine.clampToUsableArea(positioned, usableArea)
+
+            val mutable = windows.toMutableList()
+            mutable[targetIdx] = target.copy(freeformBounds = clamped)
+            windows = mutable
+            val newSlots = publishLocked()
+            val slot = newSlots.find { it.windowId == windowId }
+            if (slot != null && slot.taskId >= 0) {
+                enforcedBoundsRetries.remove(slot.taskId)
+                actions.add { platformActions.resizeTask(slot.taskId, slot.appContentRect) }
+            }
+        }
+        actions.forEach { it() }
+    }
+
     fun setLayoutMode(mode: TilingLayoutMode) {
         val actions = ArrayList<() -> Unit>()
         synchronized(lock) {
@@ -684,7 +756,8 @@ class AutoTilingCoordinator(
                 slots = newSlots,
                 focusedId = _focusedWindowId.value,
                 excludeWindowId = null,
-                actions = actions
+                actions = actions,
+                skipConfirmedFreeform = false
             )
         }
         actions.forEach { it() }
@@ -709,6 +782,7 @@ class AutoTilingCoordinator(
 
             if (existing != null) {
                 missingPollCounts.remove(existing.id)
+                lastMissingPollTimeMs.remove(existing.id)
                 val updated = existing.copy(
                     taskId = if (taskId >= 0) taskId else existing.taskId,
                     label = label.ifBlank { existing.label },
@@ -848,6 +922,7 @@ class AutoTilingCoordinator(
                                 chromeStateChanged = true
                             }
                             missingPollCounts.remove(existing.id)
+                            lastMissingPollTimeMs.remove(existing.id)
                             // Never overwrite freeformBounds with Android's raw appContentRect.
                             if (existing.taskId != taskId) {
                                 enforcedBoundsRetries.remove(taskId)
@@ -927,10 +1002,7 @@ class AutoTilingCoordinator(
                         actions.add { platformActions.onDesktopVisibilityChanged(true) }
                     }
 
-                    val mode = _layoutMode.value
-                    if (_isPrivilegedTilingActive.value &&
-                        (mode == TilingLayoutMode.ADAPTIVE_MASTER_STACK || mode == TilingLayoutMode.EQUAL_COLUMNS)
-                    ) {
+                    if (_isPrivilegedTilingActive.value) {
                         val slotByTaskId = newSlots.filter { it.taskId >= 0 }.associateBy { it.taskId }
                         val checkedDriftTaskIds = HashSet<Int>()
                         for (info in tasks) {
@@ -938,6 +1010,7 @@ class AutoTilingCoordinator(
                                 continue
                             }
                             val slot = slotByTaskId[info.taskId] ?: continue
+                            if (slot.windowId in activelyDraggingWindowIds) continue
                             val targetRect = slot.appContentRect
                             val drifted = !info.isFreeform ||
                                 abs(info.bounds.left - targetRect.left) > BOUNDS_DRIFT_TOLERANCE_PX ||
@@ -1058,6 +1131,8 @@ class AutoTilingCoordinator(
     private fun clearTaskChromeTrackingLocked(window: ManagedWindow) {
         pendingDaemonLaunchTimesMs.remove(window.id)
         missingPollCounts.remove(window.id)
+        lastMissingPollTimeMs.remove(window.id)
+        activelyDraggingWindowIds.remove(window.id)
         if (window.taskId >= 0) {
             confirmedFreeformTaskIds.remove(window.taskId)
             rejectedFullscreenTaskIds.remove(window.taskId)
@@ -1069,19 +1144,28 @@ class AutoTilingCoordinator(
         if (!_isPrivilegedTilingActive.value) return false
         var vanishedChanged = false
         val newlyVanishedIds = HashSet<String>()
+        val now = clockMs()
         for (w in windows) {
             if (w.isMinimized) continue
             when {
                 w.taskId >= 0 && w.taskId in seenTaskIds -> {
                     missingPollCounts.remove(w.id)
+                    lastMissingPollTimeMs.remove(w.id)
                 }
                 w.id in pendingDaemonLaunchTimesMs -> {
                     missingPollCounts.remove(w.id)
+                    lastMissingPollTimeMs.remove(w.id)
                 }
                 else -> {
+                    val prevMissAt = lastMissingPollTimeMs[w.id]
+                    if (prevMissAt != null && now - prevMissAt < MISSING_POLL_MIN_INTERVAL_MS) {
+                        continue
+                    }
+                    lastMissingPollTimeMs[w.id] = now
                     val count = (missingPollCounts[w.id] ?: 0) + 1
                     if (count >= MISSING_POLLS_TO_MINIMIZE) {
                         missingPollCounts.remove(w.id)
+                        lastMissingPollTimeMs.remove(w.id)
                         clearTaskChromeTrackingLocked(w)
                         newlyVanishedIds.add(w.id)
                         vanishedChanged = true
@@ -1114,17 +1198,22 @@ class AutoTilingCoordinator(
         slots: List<TileSlot>,
         focusedId: String?,
         excludeWindowId: String?,
-        actions: MutableList<() -> Unit>
+        actions: MutableList<() -> Unit>,
+        skipConfirmedFreeform: Boolean = false
     ) {
         val lastFocusedById = windows.associate { it.id to it.lastFocusedMs }
         val ordered = slots
-            .filter { it.taskId >= 0 && it.windowId != excludeWindowId }
+            .filter { slot ->
+                slot.taskId >= 0 &&
+                    slot.windowId != excludeWindowId &&
+                    (!skipConfirmedFreeform || slot.taskId !in confirmedFreeformTaskIds)
+            }
             .sortedWith(
                 compareBy<TileSlot> { if (it.windowId == focusedId) 1 else 0 }
                     .thenBy { lastFocusedById[it.windowId] ?: 0L }
             )
         for (slot in ordered) {
-            actions.add { platformActions.focusTask(slot.taskId) }
+            actions.add { platformActions.focusTaskWithBounds(slot.taskId, slot.appContentRect) }
         }
     }
 
@@ -1161,7 +1250,8 @@ class AutoTilingCoordinator(
 
     companion object {
         const val PENDING_CONFIRM_GRACE_MS = 3000L
-        const val MISSING_POLLS_TO_MINIMIZE = 2
+        const val MISSING_POLLS_TO_MINIMIZE = 4
+        const val MISSING_POLL_MIN_INTERVAL_MS = 1000L
         const val MAX_SPLIT_ENFORCE_RETRIES = 2
         const val BOUNDS_DRIFT_TOLERANCE_PX = 24
 

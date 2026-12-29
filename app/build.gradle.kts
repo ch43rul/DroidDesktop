@@ -13,8 +13,8 @@ android {
         applicationId = "com.droiddesktop.launcher"
         minSdk = 33
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.2.3-alpha"
+        versionCode = 7
+        versionName = "0.2.4-alpha"
 
         vectorDrawables {
             useSupportLibrary = true

@@ -333,7 +333,7 @@ fun StartMenuOverlay(
                         hitId = "popup:start:home",
                         container = container,
                         onClick = {
-                            container.dismissAllPopups()
+                            container.onLeavingToHomeSettings()
                             runCatching {
                                 val intent = Intent(Settings.ACTION_HOME_SETTINGS).apply {
                                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

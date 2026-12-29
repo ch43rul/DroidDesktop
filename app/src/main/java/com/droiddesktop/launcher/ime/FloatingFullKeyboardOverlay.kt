@@ -9,8 +9,11 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
-import android.view.View
+import android.view.MotionEvent
+import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.widget.FrameLayout
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -67,7 +70,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -84,6 +86,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
@@ -119,6 +122,103 @@ class FloatingFullKeyboardOverlay(
         const val MIN_HEIGHT_DP = 186f
         const val MIN_WIDTH_DP = 280f
         const val MAX_HEIGHT_FRACTION = 0.62f
+        const val HEADER_DRAG_HEIGHT_DP = 30f
+        const val HEADER_CONTROLS_FIXED_DP = 73f
+        const val HEADER_CONTROLS_TEXT_DP = 102f
+        const val HEADER_MIN_DRAG_ZONE_DP = 36f
+    }
+
+    private inner class KeyboardDragHostLayout(context: Context) : FrameLayout(context) {
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        private var dragStartRawX = 0f
+        private var dragStartRawY = 0f
+        private var dragStartWinX = 0
+        private var dragStartWinY = 0
+        private var isDragging = false
+        private var inHeaderDragZone = false
+
+        private fun resetDragState() {
+            inHeaderDragZone = false
+            isDragging = false
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            val density = context.resources.displayMetrics.density
+            val headerDragBottomPx = HEADER_DRAG_HEIGHT_DP * density
+            val fontFactor = context.resources.configuration.fontScale.coerceIn(1f, 1.5f)
+            val controlsReservePx = HEADER_CONTROLS_FIXED_DP * density +
+                HEADER_CONTROLS_TEXT_DP * density * fontFactor
+            val maxDragX = (width - controlsReservePx).coerceAtLeast(HEADER_MIN_DRAG_ZONE_DP * density)
+
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val insideHeader = ev.y in 0f..headerDragBottomPx && ev.x in 0f..maxDragX
+                    if (insideHeader) {
+                        val params = this@FloatingFullKeyboardOverlay.layoutParams
+                        dragStartRawX = ev.rawX
+                        dragStartRawY = ev.rawY
+                        dragStartWinX = params?.x ?: 0
+                        dragStartWinY = params?.y ?: 0
+                        inHeaderDragZone = true
+                        isDragging = false
+                    } else {
+                        resetDragState()
+                    }
+                    return false
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (inHeaderDragZone && !isDragging) {
+                        val dist = hypot(ev.rawX - dragStartRawX, ev.rawY - dragStartRawY)
+                        if (dist > touchSlop) {
+                            isDragging = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            return true
+                        }
+                    }
+                    return false
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    resetDragState()
+                    return false
+                }
+
+                else -> return false
+            }
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // Claim non-clickable header touches so subsequent ACTION_MOVE events reach us.
+                    return inHeaderDragZone
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (inHeaderDragZone && !isDragging) {
+                        val dist = hypot(ev.rawX - dragStartRawX, ev.rawY - dragStartRawY)
+                        if (dist > touchSlop) {
+                            isDragging = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                    }
+                    if (!isDragging) return super.onTouchEvent(ev)
+                    val targetX = dragStartWinX + (ev.rawX - dragStartRawX).roundToInt()
+                    val targetY = dragStartWinY + (ev.rawY - dragStartRawY).roundToInt()
+                    moveTo(targetX, targetY)
+                    return true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val handled = isDragging || inHeaderDragZone
+                    resetDragState()
+                    return if (handled) true else super.onTouchEvent(ev)
+                }
+
+                else -> return if (isDragging) true else super.onTouchEvent(ev)
+            }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -126,6 +226,7 @@ class FloatingFullKeyboardOverlay(
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     private var lifecycleOwner: OverlayLifecycleOwner? = null
+    private var hostContainer: FrameLayout? = null
     private var composeView: ComposeView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var lastReportedBounds: PixelRect? = null
@@ -169,7 +270,7 @@ class FloatingFullKeyboardOverlay(
             if (currentScale == scale && layoutParams == null) return@runOnMain
             currentScale = scale
             val params = layoutParams ?: return@runOnMain
-            val view = composeView ?: return@runOnMain
+            val host = hostContainer ?: return@runOnMain
             val (screenW, screenH) = currentScreenSize()
             val prevBottom = params.y + params.height
             val prevCenterX = params.x + params.width / 2
@@ -190,7 +291,7 @@ class FloatingFullKeyboardOverlay(
             savedY = params.y
             lastWidthPx = newW
             lastHeightPx = newH
-            runCatching { windowManager.updateViewLayout(view, params) }
+            runCatching { windowManager.updateViewLayout(host, params) }
             emitBounds(params.x, params.y, newW, newH)
         }
     }
@@ -205,11 +306,11 @@ class FloatingFullKeyboardOverlay(
         val (screenW, screenH) = currentScreenSize()
         val (winW, winH) = computeWindowSize(screenW, screenH, currentScale)
         val density = context.resources.displayMetrics.density
-        val navBarBottomPx = com.droiddesktop.launcher.ui.FloatingTaskbarOverlay
-            .readSystemNavBarBottomPx(context, windowManager)
+        val navBarBottomPx = readNavBarBottomPx()
+        val statusBarTopPx = readStatusBarInsetPx()
         val defaultX = ((screenW - winW) / 2).coerceAtLeast(0)
         val defaultY = (screenH - winH - navBarBottomPx - (BOTTOM_TASKBAR_CLEARANCE_DP * density).roundToInt())
-            .coerceAtLeast(0)
+            .coerceAtLeast(statusBarTopPx)
         val (startX, startY) = if (hasCustomPosition) {
             clampPosition(savedX, savedY, winW, winH, screenW, screenH)
         } else {
@@ -218,7 +319,6 @@ class FloatingFullKeyboardOverlay(
 
         val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
             WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 WindowManager.LayoutParams.FLAG_BLUR_BEHIND
@@ -236,6 +336,8 @@ class FloatingFullKeyboardOverlay(
             gravity = Gravity.TOP or Gravity.START
             x = startX
             y = startY
+            fitInsetsTypes = 0
+            fitInsetsSides = 0
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 blurBehindRadius = BLUR_BEHIND_RADIUS_PX
             }
@@ -252,7 +354,6 @@ class FloatingFullKeyboardOverlay(
                         modifierState = modifierState,
                         onScaleSelected = ::updateScale,
                         onClose = { setVisible(false) },
-                        onDragDelta = { dx, dy -> moveBy(dx, dy) },
                         onKeyDown = ::handleKeyDown,
                         onKeyRepeat = ::handleKeyRepeat,
                         onKeyUp = ::handleKeyUp,
@@ -266,10 +367,19 @@ class FloatingFullKeyboardOverlay(
                 }
             }
         }
+        val host = KeyboardDragHostLayout(context).apply {
+            addView(
+                view,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
 
-        owner.attachTo(view)
+        owner.attachTo(host)
         val added = runCatching {
-            windowManager.addView(view, params)
+            windowManager.addView(host, params)
             true
         }.getOrDefault(false)
 
@@ -280,6 +390,7 @@ class FloatingFullKeyboardOverlay(
         }
 
         lifecycleOwner = owner
+        hostContainer = host
         composeView = view
         layoutParams = params
         lastWidthPx = winW
@@ -296,29 +407,30 @@ class FloatingFullKeyboardOverlay(
         chordUsedModifiers.clear()
         modifierState = modifierState.consumeOneShotModifiers()
 
-        val view = composeView
+        val host = hostContainer
         val owner = lifecycleOwner
+        hostContainer = null
         composeView = null
         lifecycleOwner = null
         layoutParams = null
 
         emitNullBounds()
 
-        if (view != null) {
-            runCatching { windowManager.removeViewImmediate(view) }
+        if (host != null) {
+            runCatching { windowManager.removeViewImmediate(host) }
         }
         owner?.destroy()
     }
 
-    private fun moveBy(dx: Float, dy: Float) {
+    private fun moveTo(targetX: Int, targetY: Int) {
         val params = layoutParams ?: return
-        val view = composeView ?: return
+        val host = hostContainer ?: return
         val (screenW, screenH) = currentScreenSize()
         val width = if (lastWidthPx > 0) lastWidthPx else params.width
         val height = if (lastHeightPx > 0) lastHeightPx else params.height
         val (clampedX, clampedY) = clampPosition(
-            x = (params.x + dx).roundToInt(),
-            y = (params.y + dy).roundToInt(),
+            x = targetX,
+            y = targetY,
             width = width,
             height = height,
             screenW = screenW,
@@ -330,7 +442,7 @@ class FloatingFullKeyboardOverlay(
         savedX = clampedX
         savedY = clampedY
         hasCustomPosition = true
-        runCatching { windowManager.updateViewLayout(view, params) }
+        runCatching { windowManager.updateViewLayout(host, params) }
         emitBounds(clampedX, clampedY, width, height)
     }
 
@@ -537,6 +649,25 @@ class FloatingFullKeyboardOverlay(
         return width to height
     }
 
+    private fun readStatusBarInsetPx(): Int {
+        val inset = runCatching {
+            windowManager.currentWindowMetrics.windowInsets
+                .getInsets(WindowInsets.Type.statusBars())
+                .top
+        }.getOrDefault(0)
+        if (inset > 0) return inset
+        val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) {
+            runCatching { context.resources.getDimensionPixelSize(resId) }.getOrDefault(0)
+        } else {
+            0
+        }
+    }
+
+    private fun readNavBarBottomPx(): Int =
+        com.droiddesktop.launcher.ui.FloatingTaskbarOverlay
+            .readSystemNavBarBottomPx(context, windowManager)
+
     private fun clampPosition(
         x: Int,
         y: Int,
@@ -545,9 +676,10 @@ class FloatingFullKeyboardOverlay(
         screenW: Int,
         screenH: Int
     ): Pair<Int, Int> {
+        val minY = readStatusBarInsetPx().coerceIn(0, (screenH - height).coerceAtLeast(0))
         val maxX = (screenW - width).coerceAtLeast(0)
-        val maxY = (screenH - height).coerceAtLeast(0)
-        return x.coerceIn(0, maxX) to y.coerceIn(0, maxY)
+        val maxY = (screenH - height - readNavBarBottomPx()).coerceAtLeast(minY)
+        return x.coerceIn(0, maxX) to y.coerceIn(minY, maxY)
     }
 
     private fun runOnMain(block: () -> Unit) {
@@ -564,7 +696,6 @@ class FloatingFullKeyboardOverlay(
         modifierState: KeyboardModifierState,
         onScaleSelected: (KeyboardScale) -> Unit,
         onClose: () -> Unit,
-        onDragDelta: (Float, Float) -> Unit,
         onKeyDown: (KeySpec) -> Unit,
         onKeyRepeat: (KeySpec) -> Unit,
         onKeyUp: (KeySpec) -> Unit,
@@ -604,8 +735,7 @@ class FloatingFullKeyboardOverlay(
                     scale = scale,
                     modifierState = modifierState,
                     onScaleSelected = onScaleSelected,
-                    onClose = onClose,
-                    onDragDelta = onDragDelta
+                    onClose = onClose
                 )
 
                 BoxWithConstraints(
@@ -967,12 +1097,8 @@ class FloatingFullKeyboardOverlay(
         scale: KeyboardScale,
         modifierState: KeyboardModifierState,
         onScaleSelected: (KeyboardScale) -> Unit,
-        onClose: () -> Unit,
-        onDragDelta: (Float, Float) -> Unit
+        onClose: () -> Unit
     ) {
-        val hostView = LocalView.current
-        val currentOnDragDelta by rememberUpdatedState(onDragDelta)
-
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -980,31 +1106,6 @@ class FloatingFullKeyboardOverlay(
                 .clip(RoundedCornerShape(8.dp))
                 .background(Color(0x3D12263F))
                 .border(0.65.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(8.dp))
-                .pointerInput(hostView) {
-                    val loc = IntArray(2)
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        hostView.getLocationOnScreen(loc)
-                        var lastScreenX = loc[0] + down.position.x
-                        var lastScreenY = loc[1] + down.position.y
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) break
-                            hostView.getLocationOnScreen(loc)
-                            val curScreenX = loc[0] + change.position.x
-                            val curScreenY = loc[1] + change.position.y
-                            val dx = curScreenX - lastScreenX
-                            val dy = curScreenY - lastScreenY
-                            if (dx != 0f || dy != 0f) {
-                                currentOnDragDelta(dx, dy)
-                                lastScreenX = curScreenX
-                                lastScreenY = curScreenY
-                                change.consume()
-                            }
-                        }
-                    }
-                }
                 .padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
