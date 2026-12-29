@@ -83,6 +83,7 @@ class DesktopOverlayForegroundService : Service() {
         if (container?.isNullImeActive() == true) {
             container.restorePreviousIme()
         }
+        container?.resetSystemDensityIfApplied()
         container?.sensorTiltTracker?.stop()
         super.onDestroy()
     }

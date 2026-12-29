@@ -6,14 +6,15 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -21,18 +22,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DragIndicator
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,41 +41,85 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.droiddesktop.launcher.shader.applyCrossWindowBlur
+import androidx.compose.ui.unit.sp
+import com.droiddesktop.launcher.core.DisplayInsetsReader
 import com.droiddesktop.launcher.shader.liquidGlass
 import com.droiddesktop.launcher.ui.OverlayLifecycleOwner
 import com.droiddesktop.launcher.ui.theme.DroidDesktopTheme
 import com.droiddesktop.launcher.ui.theme.GlassPalette
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.math.roundToInt
 
 /**
- * Compact draggable Liquid Glass `TYPE_APPLICATION_OVERLAY` card letting users type
- * their Wireless Debugging port (or auto-filled mDNS port) and 6-digit pairing code
- * directly over Android's Settings screen.
+ * Pure JVM-testable input validation and focus policy for the top standby Wireless Debugging bar.
+ */
+object PairingInputPolicy {
+    const val PAIRING_CODE_LENGTH = 6
+    const val MIN_PORT = 1
+    const val MAX_PORT = 65535
+
+    fun sanitizeDigits(raw: String, maxLen: Int): String =
+        raw.filter { it.isDigit() }.take(maxLen.coerceAtLeast(0))
+
+    fun shouldBeFocusable(hasDiscoveredEndpoint: Boolean, manualExpanded: Boolean): Boolean =
+        hasDiscoveredEndpoint || manualExpanded
+
+    fun shouldAutoSubmit(
+        portText: String,
+        codeText: String,
+        isBusy: Boolean,
+        lastSubmittedKey: String
+    ): Boolean {
+        if (isBusy) return false
+        val port = portText.trim().toIntOrNull() ?: return false
+        if (port !in MIN_PORT..MAX_PORT) return false
+        if (codeText.length != PAIRING_CODE_LENGTH || !codeText.all { it.isDigit() }) return false
+        return "${portText.trim()}:$codeText" != lastSubmittedKey
+    }
+}
+
+/**
+ * Slim top-docked Liquid Glass `TYPE_APPLICATION_OVERLAY` standby bar for Wireless Debugging
+ * pairing. Starts non-focusable while waiting so Developer Options can be scrolled freely, then
+ * automatically becomes focusable and opens the numeric keyboard the instant mDNS detects the
+ * pairing port (or the user taps "Manual") while keeping Android's 6-digit code dialog visible
+ * directly underneath (`SOFT_INPUT_ADJUST_NOTHING`, zero `FLAG_BLUR_BEHIND`).
  */
 class FloatingPairingOverlay(
     private val context: Context,
     private val daemonBridge: LocalShellDaemonBridge,
+    private val onUserClosed: (() -> Unit)? = null,
     private val onVisibilityChanged: ((Boolean) -> Unit)? = null
 ) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val inputMethodManager = context.getSystemService(InputMethodManager::class.java)
 
     private var lifecycleOwner: OverlayLifecycleOwner? = null
     private var composeView: ComposeView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private val manualExpandedFlow = MutableStateFlow(false)
 
     private var hasCustomPosition = false
     private var savedX = 0
     private var savedY = 0
+    private var isOverlayFocusable = false
 
     @Volatile
     private var visible = false
@@ -86,11 +127,19 @@ class FloatingPairingOverlay(
     val isVisible: Boolean
         get() = visible
 
-    fun show() {
+    fun show(startExpanded: Boolean = false) {
         runOnMain {
-            if (visible) return@runOnMain
+            manualExpandedFlow.value = startExpanded
+            if (visible) {
+                val shouldFocus = PairingInputPolicy.shouldBeFocusable(
+                    hasDiscoveredEndpoint = daemonBridge.discovery.pairingEndpoint.value != null,
+                    manualExpanded = startExpanded
+                )
+                setOverlayFocusable(shouldFocus)
+                return@runOnMain
+            }
             daemonBridge.discovery.startDiscovery()
-            attachOverlay()
+            attachOverlay(startExpanded)
         }
     }
 
@@ -107,55 +156,85 @@ class FloatingPairingOverlay(
         }
     }
 
-    private fun attachOverlay() {
-        val density = context.resources.displayMetrics.density
+    private fun attachOverlay(startExpanded: Boolean) {
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
         val (screenW, screenH) = currentScreenSize()
-        val cardWidthPx = ((CARD_WIDTH_DP * density).roundToInt())
-            .coerceAtMost((screenW - (SIDE_MARGIN_DP * density).roundToInt()).coerceAtLeast(240))
-        val defaultX = ((screenW - cardWidthPx) / 2).coerceAtLeast(0)
-        val defaultY = (TOP_OFFSET_DP * density).roundToInt().coerceAtMost((screenH / 3).coerceAtLeast(0))
+        val insets = DisplayInsetsReader.read(context, windowManager)
+        val sidePadPx = (SIDE_MARGIN_DP * density).roundToInt()
+        val usableW = (screenW - insets.left - insets.right - sidePadPx * 2).coerceAtLeast(260)
+        val barWidthPx = usableW.coerceAtMost((MAX_BAR_WIDTH_DP * density).roundToInt())
+
+        val defaultX = insets.left + ((screenW - insets.left - insets.right - barWidthPx) / 2).coerceAtLeast(0)
+        val defaultY = insets.top + (TOP_OFFSET_DP * density).roundToInt()
 
         val startX = if (hasCustomPosition) {
-            savedX.coerceIn(0, (screenW - cardWidthPx).coerceAtLeast(0))
+            savedX.coerceIn(insets.left, (screenW - insets.right - barWidthPx).coerceAtLeast(insets.left))
         } else {
             defaultX
         }
         val startY = if (hasCustomPosition) {
-            savedY.coerceIn(0, (screenH - (MIN_CARD_HEIGHT_DP * density).roundToInt()).coerceAtLeast(0))
+            savedY.coerceIn(insets.top, (screenH - insets.bottom - (MIN_BAR_HEIGHT_DP * density).roundToInt()).coerceAtLeast(insets.top))
         } else {
             defaultY
         }
 
-        // Focusable only while visible so users can type port/6-digit code, while
-        // FLAG_NOT_TOUCH_MODAL keeps Wireless Debugging buttons behind the card tappable.
-        val flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        val initialFocusable = PairingInputPolicy.shouldBeFocusable(
+            hasDiscoveredEndpoint = daemonBridge.discovery.pairingEndpoint.value != null,
+            manualExpanded = startExpanded
+        )
+        isOverlayFocusable = initialFocusable
+
+        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+        val flags = if (initialFocusable) {
+            baseFlags
+        } else {
+            baseFlags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        }
 
         val params = WindowManager.LayoutParams(
-            cardWidthPx,
+            barWidthPx,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             flags,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
+            gravity = Gravity.TOP or Gravity.LEFT
             x = startX
             y = startY
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+            windowAnimations = 0
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            softInputMode = softInputModeFor(initialFocusable)
             title = "DroidDesktopPairingOverlay"
-            applyCrossWindowBlur(this, BLUR_BEHIND_RADIUS_PX)
         }
 
         val owner = OverlayLifecycleOwner()
         val view = ComposeView(context).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 DroidDesktopTheme {
-                    FloatingPairingCard(
+                    FloatingPairingTopBar(
                         daemonBridge = daemonBridge,
+                        manualExpandedFlow = manualExpandedFlow,
+                        onExpandManual = {
+                            manualExpandedFlow.value = true
+                            setOverlayFocusable(true)
+                        },
+                        onFocusableChanged = { focusable ->
+                            setOverlayFocusable(focusable)
+                        },
+                        onRequestSoftKeyboard = {
+                            requestSoftKeyboard()
+                        },
                         onDragDelta = { dx, dy -> moveBy(dx, dy) },
-                        onClose = { hide() }
+                        onClose = {
+                            hide()
+                            onUserClosed?.invoke()
+                        }
                     )
                 }
             }
@@ -170,6 +249,7 @@ class FloatingPairingOverlay(
 
         if (!added) {
             owner.destroy()
+            isOverlayFocusable = false
             return
         }
 
@@ -178,6 +258,55 @@ class FloatingPairingOverlay(
         layoutParams = params
         visible = true
         onVisibilityChanged?.invoke(true)
+        if (initialFocusable) {
+            requestSoftKeyboard()
+        }
+    }
+
+    private fun setOverlayFocusable(focusable: Boolean) {
+        val view = composeView ?: return
+        val params = layoutParams ?: return
+        val targetFlags = if (focusable) {
+            params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+        } else {
+            params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        }
+        val targetSoftInput = softInputModeFor(focusable)
+        val changed = isOverlayFocusable != focusable ||
+            params.flags != targetFlags ||
+            params.softInputMode != targetSoftInput
+        isOverlayFocusable = focusable
+        if (changed) {
+            params.flags = targetFlags
+            params.softInputMode = targetSoftInput
+            runCatching { windowManager.updateViewLayout(view, params) }
+        }
+        if (focusable) {
+            requestSoftKeyboard()
+        } else {
+            hideSoftKeyboard(view)
+        }
+    }
+
+    private fun requestSoftKeyboard() {
+        val delays = longArrayOf(40L, 140L)
+        for (delayMs in delays) {
+            mainHandler.postDelayed({
+                val v = composeView ?: return@postDelayed
+                if (!visible || !isOverlayFocusable) return@postDelayed
+                v.requestFocus()
+                val target = v.findFocus() ?: v
+                runCatching {
+                    inputMethodManager?.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }, delayMs)
+        }
+    }
+
+    private fun hideSoftKeyboard(view: ComposeView) {
+        runCatching {
+            inputMethodManager?.hideSoftInputFromWindow(view.windowToken, 0)
+        }
     }
 
     private fun detachOverlay() {
@@ -186,8 +315,12 @@ class FloatingPairingOverlay(
         composeView = null
         lifecycleOwner = null
         layoutParams = null
+        manualExpandedFlow.value = false
+        isOverlayFocusable = false
+        hasCustomPosition = false
 
         if (view != null) {
+            hideSoftKeyboard(view)
             runCatching { windowManager.removeViewImmediate(view) }
         }
         owner?.destroy()
@@ -202,11 +335,15 @@ class FloatingPairingOverlay(
     private fun moveBy(dx: Float, dy: Float) {
         val params = layoutParams ?: return
         val view = composeView ?: return
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
         val (screenW, screenH) = currentScreenSize()
-        val viewH = view.height.takeIf { it > 0 } ?: (MIN_CARD_HEIGHT_DP * context.resources.displayMetrics.density).roundToInt()
+        val insets = DisplayInsetsReader.read(context, windowManager)
+        val viewH = view.height.takeIf { it > 0 } ?: (MIN_BAR_HEIGHT_DP * density).roundToInt()
 
-        params.x = (params.x + dx.roundToInt()).coerceIn(0, (screenW - params.width).coerceAtLeast(0))
-        params.y = (params.y + dy.roundToInt()).coerceIn(0, (screenH - viewH).coerceAtLeast(0))
+        params.x = (params.x + dx.roundToInt())
+            .coerceIn(insets.left, (screenW - insets.right - params.width).coerceAtLeast(insets.left))
+        params.y = (params.y + dy.roundToInt())
+            .coerceIn(insets.top, (screenH - insets.bottom - viewH).coerceAtLeast(insets.top))
         savedX = params.x
         savedY = params.y
         hasCustomPosition = true
@@ -222,6 +359,15 @@ class FloatingPairingOverlay(
         return dm.widthPixels.coerceAtLeast(320) to dm.heightPixels.coerceAtLeast(320)
     }
 
+    private fun softInputModeFor(focusable: Boolean): Int =
+        if (focusable) {
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+        } else {
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+        }
+
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             block()
@@ -231,234 +377,380 @@ class FloatingPairingOverlay(
     }
 
     private companion object {
-        const val CARD_WIDTH_DP = 310f
-        const val SIDE_MARGIN_DP = 24f
-        const val TOP_OFFSET_DP = 44f
-        const val MIN_CARD_HEIGHT_DP = 220f
-        const val BLUR_BEHIND_RADIUS_PX = 24
+        const val MAX_BAR_WIDTH_DP = 440f
+        const val SIDE_MARGIN_DP = 8f
+        const val TOP_OFFSET_DP = 4f
+        const val MIN_BAR_HEIGHT_DP = 48f
     }
 }
 
 @Composable
-private fun FloatingPairingCard(
+private fun FloatingPairingTopBar(
     daemonBridge: LocalShellDaemonBridge,
+    manualExpandedFlow: MutableStateFlow<Boolean>,
+    onExpandManual: () -> Unit,
+    onFocusableChanged: (Boolean) -> Unit,
+    onRequestSoftKeyboard: () -> Unit,
     onDragDelta: (Float, Float) -> Unit,
     onClose: () -> Unit
 ) {
     val pairingEndpoint by daemonBridge.discovery.pairingEndpoint.collectAsState()
     val connectionState by daemonBridge.connectionState.collectAsState()
     val statusMessage by daemonBridge.statusMessage.collectAsState()
+    val manualExpanded by manualExpandedFlow.collectAsState()
 
     var portText by remember { mutableStateOf(pairingEndpoint?.port?.toString().orEmpty()) }
     var portEditedManually by remember { mutableStateOf(false) }
     var codeText by remember { mutableStateOf("") }
+    var lastSubmittedKey by remember { mutableStateOf("") }
 
-    LaunchedEffect(pairingEndpoint?.port) {
-        val discoveredPort = pairingEndpoint?.port
-        if (!portEditedManually && discoveredPort != null) {
-            portText = discoveredPort.toString()
-        }
-    }
+    val portFocusRequester = remember { FocusRequester() }
+    val codeFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
+    val shouldBeFocusable = PairingInputPolicy.shouldBeFocusable(
+        hasDiscoveredEndpoint = pairingEndpoint != null,
+        manualExpanded = manualExpanded
+    )
     val isBusy = connectionState == DaemonConnectionState.PAIRING ||
         connectionState == DaemonConnectionState.CONNECTING
     val parsedPort = portText.trim().toIntOrNull()
-    val canPair = !isBusy && parsedPort in 1..65535 && codeText.length == 6
+    val canPair = !isBusy &&
+        parsedPort in PairingInputPolicy.MIN_PORT..PairingInputPolicy.MAX_PORT &&
+        codeText.length == PairingInputPolicy.PAIRING_CODE_LENGTH
 
-    val stateColor = when (connectionState) {
-        DaemonConnectionState.CONNECTED -> GlassPalette.PrismEmerald
-        DaemonConnectionState.PAIRING,
-        DaemonConnectionState.CONNECTING -> GlassPalette.PrismCyan
-        DaemonConnectionState.ERROR -> GlassPalette.PrismRose
-        DaemonConnectionState.DISCONNECTED -> GlassPalette.PrismAmber
+    LaunchedEffect(pairingEndpoint?.port) {
+        val discoveredPort = pairingEndpoint?.port ?: return@LaunchedEffect
+        if (!portEditedManually || portText != discoveredPort.toString()) {
+            portText = discoveredPort.toString()
+            portEditedManually = false
+            codeText = ""
+            lastSubmittedKey = ""
+        }
     }
 
-    val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = GlassPalette.PrismCyan,
-        unfocusedBorderColor = GlassPalette.GlassBorderSubtle,
-        focusedTextColor = GlassPalette.TextPrimary,
-        unfocusedTextColor = GlassPalette.TextPrimary,
-        focusedLabelColor = GlassPalette.PrismCyan,
-        unfocusedLabelColor = GlassPalette.TextSecondary,
-        cursorColor = GlassPalette.PrismCyan,
-        focusedContainerColor = Color(0x40070C17),
-        unfocusedContainerColor = Color(0x2E070C17)
-    )
+    LaunchedEffect(shouldBeFocusable, pairingEndpoint?.port) {
+        onFocusableChanged(shouldBeFocusable)
+        if (shouldBeFocusable) {
+            delay(60L)
+            runCatching {
+                if (portText.isBlank()) {
+                    portFocusRequester.requestFocus()
+                } else {
+                    codeFocusRequester.requestFocus()
+                }
+            }
+            keyboardController?.show()
+            onRequestSoftKeyboard()
+        }
+    }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .liquidGlass(
-                cornerRadius = 18.dp,
-                tintColor = GlassPalette.GlassSurfaceElevated,
-                elevationShadow = true
+    val submitPair: () -> Unit = {
+        val targetPort = parsedPort
+        if (!isBusy && targetPort != null && targetPort in PairingInputPolicy.MIN_PORT..PairingInputPolicy.MAX_PORT &&
+            codeText.length == PairingInputPolicy.PAIRING_CODE_LENGTH
+        ) {
+            val host = pairingEndpoint?.host ?: "127.0.0.1"
+            lastSubmittedKey = "${portText.trim()}:$codeText"
+            daemonBridge.pairWithCode(
+                host = host,
+                port = targetPort,
+                pairingCode = codeText
             )
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        // Draggable header bar
+        }
+    }
+
+    LaunchedEffect(portText, codeText, isBusy) {
+        if (PairingInputPolicy.shouldAutoSubmit(portText, codeText, isBusy, lastSubmittedKey)) {
+            submitPair()
+        }
+    }
+
+    val dotColor = when {
+        connectionState == DaemonConnectionState.CONNECTED -> GlassPalette.PrismEmerald
+        connectionState == DaemonConnectionState.ERROR -> GlassPalette.PrismRose
+        isBusy -> GlassPalette.PrismCyan
+        pairingEndpoint != null -> GlassPalette.PrismEmerald
+        else -> GlassPalette.PrismAmber
+    }
+
+    val dragModifier = Modifier.pointerInput(Unit) {
+        detectDragGestures { change, dragAmount ->
+            change.consume()
+            onDragDelta(dragAmount.x, dragAmount.y)
+        }
+    }
+
+    if (!shouldBeFocusable) {
+        // Ultra-slim non-focusable standby bar while user opens Wireless Debugging dialog.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .pointerInput(Unit) {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        onDragDelta(dragAmount.x, dragAmount.y)
-                    }
-                },
-            verticalAlignment = Alignment.CenterVertically
+                .height(44.dp)
+                .liquidGlass(
+                    cornerRadius = 14.dp,
+                    tintColor = GlassPalette.GlassSurfaceElevated,
+                    borderWidth = 0.85.dp,
+                    elevationShadow = true
+                )
+                .clip(RoundedCornerShape(14.dp))
+                .background(GlassPalette.DeepObsidian.copy(alpha = 0.88f))
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Icon(
                 imageVector = Icons.Rounded.DragIndicator,
-                contentDescription = "Geser panel pairing",
+                contentDescription = "Geser bar pairing",
                 tint = GlassPalette.TextSecondary,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier
+                    .size(16.dp)
+                    .then(dragModifier)
             )
-            Spacer(modifier = Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
             Text(
-                text = "Pairing ADB Lokal",
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.weight(1f),
+                text = "Wireless Debugging → Pair code",
+                color = GlassPalette.TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .then(dragModifier)
             )
-            IconButton(
-                onClick = onClose,
-                modifier = Modifier.size(28.dp)
+            Box(
+                modifier = Modifier
+                    .height(26.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(GlassPalette.PrismCyan.copy(alpha = 0.22f))
+                    .border(0.7.dp, GlassPalette.PrismCyan.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                    .clickable(onClick = onExpandManual)
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Manual",
+                    color = GlassPalette.PrismCyan,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onClose),
+                contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "Tutup",
                     tint = GlassPalette.TextPrimary,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(15.dp)
                 )
             }
         }
+    } else {
+        // Active compact 2-row top bar pinned above Android's pairing code dialog.
+        val statusText = when {
+            connectionState == DaemonConnectionState.ERROR -> statusMessage.ifBlank { "Gagal — cek kode & port" }
+            isBusy -> "Memasangkan..."
+            pairingEndpoint != null -> "Port ${pairingEndpoint?.port} terdeteksi — ketik 6 digit"
+            portText.isBlank() -> "Isi Port & 6 digit kode di bawah"
+            else -> "Ketik 6 digit kode (otomatis kirim)"
+        }
 
-        // Live mDNS badge
-        Row(
+        Column(
             modifier = Modifier
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color(0x36070C17))
-                .border(
-                    width = 0.8.dp,
-                    color = if (pairingEndpoint != null) {
-                        GlassPalette.PrismEmerald.copy(alpha = 0.55f)
-                    } else {
-                        GlassPalette.PrismAmber.copy(alpha = 0.45f)
-                    },
-                    shape = RoundedCornerShape(10.dp)
+                .fillMaxWidth()
+                .liquidGlass(
+                    cornerRadius = 14.dp,
+                    tintColor = GlassPalette.GlassSurfaceElevated,
+                    borderWidth = 0.9.dp,
+                    elevationShadow = true
                 )
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .clip(RoundedCornerShape(14.dp))
+                .background(GlassPalette.DeepObsidian.copy(alpha = 0.92f))
+                .padding(horizontal = 8.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (pairingEndpoint != null) GlassPalette.PrismEmerald else GlassPalette.PrismAmber
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DragIndicator,
+                    contentDescription = "Geser bar pairing",
+                    tint = GlassPalette.TextSecondary,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .then(dragModifier)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+                CompactPairingInputBox(
+                    value = portText,
+                    placeholder = "Port",
+                    textStyle = TextStyle(
+                        color = GlassPalette.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    ),
+                    focusRequester = portFocusRequester,
+                    imeAction = ImeAction.Next,
+                    onImeAction = {
+                        runCatching { codeFocusRequester.requestFocus() }
+                    },
+                    onValueChange = { next ->
+                        portEditedManually = true
+                        portText = PairingInputPolicy.sanitizeDigits(next, 5)
+                        lastSubmittedKey = ""
+                    },
+                    modifier = Modifier.width(66.dp)
+                )
+                CompactPairingInputBox(
+                    value = codeText,
+                    placeholder = "Kode 6 digit",
+                    textStyle = TextStyle(
+                        color = GlassPalette.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 2.sp
+                    ),
+                    focusRequester = codeFocusRequester,
+                    imeAction = ImeAction.Done,
+                    onImeAction = { submitPair() },
+                    onValueChange = { next ->
+                        codeText = PairingInputPolicy.sanitizeDigits(
+                            next,
+                            PairingInputPolicy.PAIRING_CODE_LENGTH
+                        )
+                        lastSubmittedKey = ""
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                Box(
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(
+                            if (canPair || isBusy) GlassPalette.PrismCyan
+                            else GlassPalette.GlassSurfaceElevated.copy(alpha = 0.5f)
+                        )
+                        .clickable(enabled = canPair, onClick = submitPair)
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isBusy) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = Color(0xFF04131E),
+                            modifier = Modifier.size(14.dp)
+                        )
+                    } else {
+                        Text(
+                            text = "Pair",
+                            color = if (canPair) Color(0xFF04131E) else GlassPalette.TextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Tutup",
+                        tint = GlassPalette.TextPrimary,
+                        modifier = Modifier.size(15.dp)
                     )
-            )
-            Spacer(modifier = Modifier.width(6.dp))
+                }
+            }
+
             Text(
-                text = pairingEndpoint?.let { "mDNS terdeteksi: ${it.host}:${it.port}" }
-                    ?: "mDNS mencari — isi port manual jika perlu",
-                style = MaterialTheme.typography.labelSmall,
-                color = GlassPalette.TextSecondary,
+                text = statusText,
+                color = if (connectionState == DaemonConnectionState.ERROR) {
+                    GlassPalette.PrismRose
+                } else {
+                    GlassPalette.TextSecondary
+                },
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 22.dp, end = 4.dp)
+                    .then(dragModifier)
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactPairingInputBox(
+    value: String,
+    placeholder: String,
+    textStyle: TextStyle,
+    focusRequester: FocusRequester,
+    imeAction: ImeAction,
+    onImeAction: () -> Unit,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(9.dp))
+            .background(Color(0x52070C17))
+            .border(0.8.dp, GlassPalette.PrismCyan.copy(alpha = 0.55f), RoundedCornerShape(9.dp))
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        if (value.isEmpty()) {
+            Text(
+                text = placeholder,
+                color = GlassPalette.TextMuted,
+                fontSize = 10.5.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }
-
-        // Port & 6-digit code fields
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = portText,
-                onValueChange = { next ->
-                    portEditedManually = true
-                    portText = next.filter { it.isDigit() }.take(5)
-                },
-                label = { Text("Port") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                colors = fieldColors,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(0.42f)
-            )
-
-            OutlinedTextField(
-                value = codeText,
-                onValueChange = { next ->
-                    codeText = next.filter { it.isDigit() }.take(6)
-                },
-                label = { Text("Kode 6 Digit") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                colors = fieldColors,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(0.58f)
-            )
-        }
-
-        // Action button
-        Button(
-            onClick = {
-                val targetPort = parsedPort ?: return@Button
-                val host = pairingEndpoint?.host ?: "127.0.0.1"
-                daemonBridge.pairWithCode(
-                    host = host,
-                    port = targetPort,
-                    pairingCode = codeText
-                )
-            },
-            enabled = canPair,
-            shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = GlassPalette.PrismCyan,
-                contentColor = Color(0xFF04131E),
-                disabledContainerColor = GlassPalette.GlassSurfaceElevated.copy(alpha = 0.55f),
-                disabledContentColor = GlassPalette.TextMuted
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = textStyle,
+            cursorBrush = SolidColor(GlassPalette.PrismCyan),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Number,
+                imeAction = imeAction
+            ),
+            keyboardActions = KeyboardActions(
+                onNext = { onImeAction() },
+                onDone = { onImeAction() }
             ),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(40.dp)
-        ) {
-            if (isBusy) {
-                CircularProgressIndicator(
-                    strokeWidth = 2.dp,
-                    color = Color(0xFF04131E),
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Memproses...")
-            } else {
-                Text("Pair & Aktifkan Daemon")
-            }
-        }
-
-        // Live daemon state & status message
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(stateColor)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = "${connectionState.name}: $statusMessage",
-                style = MaterialTheme.typography.labelMedium,
-                color = stateColor.copy(alpha = 0.95f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+                .focusRequester(focusRequester)
+        )
     }
 }

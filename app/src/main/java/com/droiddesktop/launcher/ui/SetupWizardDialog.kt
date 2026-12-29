@@ -130,13 +130,13 @@ fun SetupWizardDialog(
     }
     val statusText = when (daemonState) {
         DaemonConnectionState.CONNECTED -> "Daemon aktif"
-        DaemonConnectionState.PAIRING -> "Masukkan 6 digit di notif atas"
+        DaemonConnectionState.PAIRING -> "Masukkan 6 digit di bar atas"
         DaemonConnectionState.CONNECTING -> "Menghubungkan daemon..."
         DaemonConnectionState.ERROR -> daemonMessage.ifBlank { "Koneksi gagal" }
         DaemonConnectionState.DISCONNECTED -> when {
             !overlayOk -> "Aktifkan izin Overlay"
             isPaired -> "Ketuk Daemon untuk hubungkan"
-            else -> "Ketuk Pairing → notif atas"
+            else -> "Ketuk Pairing → bar input atas"
         }
     }
 
@@ -366,7 +366,7 @@ fun SetupWizardDialog(
                         badgeState = if (pairingOverlayOpen) SetupBadgeState.ACTIVE else SetupBadgeState.NEUTRAL,
                         accent = GlassPalette.PrismViolet,
                         modifier = Modifier.weight(1f),
-                        onClick = { container.floatingPairingOverlay.show() }
+                        onClick = { container.floatingPairingOverlay.show(startExpanded = true) }
                     )
                 }
 

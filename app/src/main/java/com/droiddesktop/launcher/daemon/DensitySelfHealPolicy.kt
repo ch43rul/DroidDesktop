@@ -1,14 +1,20 @@
 package com.droiddesktop.launcher.daemon
 
+import kotlin.math.roundToInt
+
 /**
- * Pure JVM-testable policy governing one-time self-healing reset of any leftover global
- * `wm density` override written by DroidDesktop v0.2.5-alpha.
+ * Pure JVM-testable policy governing opt-in bounded `wm density` overrides and self-healing
+ * resets of leftover global overrides.
  *
- * v0.2.6+ never writes numeric DPI overrides; `CMD_SET_DENSITY` accepts only [RESET_ARG].
+ * Only `"reset"` or an integer strictly inside [MIN_OVERRIDE_DPI]..[MAX_OVERRIDE_DPI] is allowed.
  */
 object DensitySelfHealPolicy {
     const val KEY_DENSITY_HEALED_V026 = "density_self_heal_v026_done"
     const val RESET_ARG = "reset"
+    const val MIN_OVERRIDE_DPI = 200
+    const val MAX_OVERRIDE_DPI = 640
+    private const val MIN_SCALE_PERCENT = 50
+    private const val MAX_SCALE_PERCENT = 125
 
     private val PHYSICAL_DENSITY_REGEX = Regex(
         "^[ \\t]*Physical density:[ \\t]*(\\d+)[ \\t]*\\r?$",
@@ -51,7 +57,26 @@ object DensitySelfHealPolicy {
     ): Boolean = !alreadyHealed && physicalDpi > 0 && overrideDpi > 0 && overrideDpi != physicalDpi
 
     /**
-     * Only `"reset"` is accepted by `CMD_SET_DENSITY`; numeric DPI mutations are disabled.
+     * Computes a safe bounded target DPI for [scalePercent], or `null` when [physicalDpi] is
+     * invalid or [scalePercent] is `100` (meaning native/reset density should be used).
      */
-    fun isAllowedSetDensityArg(arg: String): Boolean = arg.trim() == RESET_ARG
+    fun computeTargetDpi(physicalDpi: Int, scalePercent: Int): Int? {
+        if (physicalDpi <= 0) return null
+        val clamped = scalePercent.coerceIn(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT)
+        if (clamped == 100) return null
+        return (physicalDpi * (clamped / 100f))
+            .roundToInt()
+            .coerceIn(MIN_OVERRIDE_DPI, MAX_OVERRIDE_DPI)
+    }
+
+    /**
+     * Accepts `"reset"` or a decimal integer strictly inside [MIN_OVERRIDE_DPI]..[MAX_OVERRIDE_DPI].
+     */
+    fun isAllowedSetDensityArg(arg: String): Boolean {
+        val trimmed = arg.trim()
+        if (trimmed == RESET_ARG) return true
+        if (trimmed.isEmpty() || !trimmed.all { it.isDigit() }) return false
+        val parsed = trimmed.toIntOrNull() ?: return false
+        return parsed in MIN_OVERRIDE_DPI..MAX_OVERRIDE_DPI
+    }
 }

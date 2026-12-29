@@ -32,6 +32,7 @@ import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -104,6 +105,7 @@ object DroidDesktopDaemonMain {
     private val reflectionLock = Any()
     private val densityLock = Any()
     private val running = AtomicBoolean(true)
+    private val activeAuthenticatedClients = AtomicInteger(0)
     private val resizeSeqGen = AtomicLong(0L)
     private val latestTaskResizeSeq = ConcurrentHashMap<Int, Long>()
     private val pendingResizeRects = ConcurrentHashMap<Int, PendingResize>()
@@ -111,6 +113,9 @@ object DroidDesktopDaemonMain {
     private val taskResizeLocks = ConcurrentHashMap<Int, Any>()
     private val densitySeqGen = AtomicLong(0L)
     private val latestDensitySeq = AtomicLong(0L)
+
+    @Volatile
+    private var customDensityApplied = false
 
     private val asyncPool = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "DroidDesktop-DaemonAsync").apply { isDaemon = true }
@@ -132,6 +137,10 @@ object DroidDesktopDaemonMain {
     private var amInstance: Any? = null
     @Volatile
     private var amStartActivityRef: StartActivitySignatureMatcher.StartActivityMethodRef? = null
+    @Volatile
+    private var amMoveTaskToFrontMethod: Method? = null
+    @Volatile
+    private var amMoveTaskToFrontArity: Int = 0
     @Volatile
     private var getCurrentUserMethod: Method? = null
     @Volatile
@@ -217,6 +226,9 @@ object DroidDesktopDaemonMain {
                 }
             }
         } finally {
+            if (customDensityApplied) {
+                resetDisplayDensityImmediate()
+            }
             runCatching { serverSocket.close() }
             clientPool.shutdownNow()
             inputQueue.shutdown()
@@ -279,6 +291,7 @@ object DroidDesktopDaemonMain {
             socket.soTimeout = 0
             writeLine(writer, DaemonProtocol.RESP_OK)
             authenticated = true
+            activeAuthenticatedClients.incrementAndGet()
 
             while (running.get() && !socket.isClosed) {
                 val line = reader.readLine() ?: break
@@ -289,6 +302,9 @@ object DroidDesktopDaemonMain {
                 if (shouldShutdown) {
                     running.set(false)
                     setSystemCursorVisibility(true)
+                    if (customDensityApplied) {
+                        resetDisplayDensityImmediate()
+                    }
                     inputQueue.shutdown()
                     runCatching { socket.close() }
                     runCatching { serverSocketRef?.close() }
@@ -300,6 +316,10 @@ object DroidDesktopDaemonMain {
         } finally {
             if (authenticated) {
                 setSystemCursorVisibility(true)
+                val remaining = activeAuthenticatedClients.decrementAndGet().coerceAtLeast(0)
+                if (remaining == 0 && customDensityApplied) {
+                    resetDisplayDensityImmediate()
+                }
             }
             runCatching { socket.close() }
         }
@@ -621,7 +641,7 @@ object DroidDesktopDaemonMain {
 
             DaemonProtocol.CMD_SET_DENSITY -> {
                 if (parts.size != 2 || !DensitySelfHealPolicy.isAllowedSetDensityArg(parts[1])) {
-                    "${DaemonProtocol.RESP_ERR} DISABLED" to false
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
                 } else {
                     val seq = densitySeqGen.incrementAndGet()
                     latestDensitySeq.set(seq)
@@ -629,7 +649,7 @@ object DroidDesktopDaemonMain {
                     if (ok) {
                         DaemonProtocol.RESP_OK to false
                     } else {
-                        "${DaemonProtocol.RESP_ERR} RESET_FAILED" to false
+                        "${DaemonProtocol.RESP_ERR} APPLY_FAILED" to false
                     }
                 }
             }
@@ -1059,6 +1079,7 @@ object DroidDesktopDaemonMain {
         val current = queryRawTasks(MAX_TASKS).firstOrNull { it.taskId == taskId }
 
         if (current != null && current.isVisible && current.windowingMode == WINDOWING_MODE_FREEFORM) {
+            moveTaskToFrontOnAm(taskId)
             val focusedMethod = setFocusedTaskMethod
             if (focusedMethod != null) {
                 runCatching {
@@ -1413,11 +1434,30 @@ object DroidDesktopDaemonMain {
     private fun applyDisplayDensity(arg: String, seq: Long): Boolean {
         synchronized(densityLock) {
             if (latestDensitySeq.get() != seq) return false
-            if (!DensitySelfHealPolicy.isAllowedSetDensityArg(arg)) return false
+            val trimmed = arg.trim()
+            if (!DensitySelfHealPolicy.isAllowedSetDensityArg(trimmed)) return false
+            val exitCode = runCommand(arrayOf("cmd", "window", "density", trimmed))
+            val ok = if (exitCode == 0) {
+                true
+            } else {
+                runCommand(arrayOf("wm", "density", trimmed)) == 0
+            }
+            if (ok) {
+                customDensityApplied = trimmed != DensitySelfHealPolicy.RESET_ARG
+            }
+            return ok
+        }
+    }
+
+    private fun resetDisplayDensityImmediate() {
+        synchronized(densityLock) {
+            val seq = densitySeqGen.incrementAndGet()
+            latestDensitySeq.set(seq)
             val exitCode = runCommand(arrayOf("cmd", "window", "density", DensitySelfHealPolicy.RESET_ARG))
-            if (exitCode == 0) return true
-            val fallbackExit = runCommand(arrayOf("wm", "density", DensitySelfHealPolicy.RESET_ARG))
-            return fallbackExit == 0
+            if (exitCode != 0) {
+                runCommand(arrayOf("wm", "density", DensitySelfHealPolicy.RESET_ARG))
+            }
+            customDensityApplied = false
         }
     }
 
@@ -1626,8 +1666,58 @@ object DroidDesktopDaemonMain {
                 binderClass = IBinder::class.java,
                 bundleClass = Bundle::class.java
             )
+            val resolvedMove5 = instance.javaClass.methods.firstOrNull { m ->
+                m.name == "moveTaskToFront" && m.parameterTypes.size == 5 &&
+                    m.parameterTypes[1] == String::class.java &&
+                    m.parameterTypes[2] == Int::class.javaPrimitiveType &&
+                    m.parameterTypes[3] == Int::class.javaPrimitiveType &&
+                    m.parameterTypes[4] == Bundle::class.java
+            }
+            val resolvedMove3 = findMethodSafe(
+                instance.javaClass,
+                "moveTaskToFront",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Bundle::class.java
+            )
+            val resolvedMove2 = findMethodSafe(
+                instance.javaClass,
+                "moveTaskToFront",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            )
+            when {
+                resolvedMove5 != null -> {
+                    amMoveTaskToFrontMethod = resolvedMove5
+                    amMoveTaskToFrontArity = 5
+                }
+                resolvedMove3 != null -> {
+                    amMoveTaskToFrontMethod = resolvedMove3
+                    amMoveTaskToFrontArity = 3
+                }
+                resolvedMove2 != null -> {
+                    amMoveTaskToFrontMethod = resolvedMove2
+                    amMoveTaskToFrontArity = 2
+                }
+            }
             amInstance = instance
             return instance
+        }
+    }
+
+    private fun moveTaskToFrontOnAm(taskId: Int) {
+        if (taskId < 0) return
+        val am = ensureActivityManager() ?: return
+        val method = amMoveTaskToFrontMethod ?: return
+        runCatching {
+            when (amMoveTaskToFrontArity) {
+                5 -> method.invoke(am, null, SHELL_CALLING_PACKAGE, taskId, 0, null)
+                3 -> method.invoke(am, taskId, 0, null)
+                2 -> method.invoke(am, taskId, 0)
+                else -> Unit
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "moveTaskToFront failed for task=$taskId", err)
         }
     }
 

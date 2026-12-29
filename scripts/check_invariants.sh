@@ -18,31 +18,39 @@ else
   pass "Zero AccessibilityService/Shizuku permissions or code"
 fi
 
-# 2. Zero numeric wm/window density mutations in main sources (only 'reset' allowed).
+# 2. Zero hardcoded literal numeric wm/window density mutations, opt-in default false, safe DPI bounds.
 if grep -rnE "(wm|window)[[:space:]]+density[[:space:]]+[0-9]" app/src/main/ >/dev/null 2>&1; then
-  fail "Numeric global density mutation found in app/src/main/"
+  fail "Hardcoded numeric global density mutation found in app/src/main/"
   grep -rnE "(wm|window)[[:space:]]+density[[:space:]]+[0-9]" app/src/main/ >&2
+elif ! grep -q "val appDpiScalingEnabled: Boolean = false" app/src/main/java/com/droiddesktop/launcher/core/SettingsStore.kt; then
+  fail "appDpiScalingEnabled must default to false in SettingsStore.kt"
+elif ! grep -q "const val MIN_OVERRIDE_DPI = 200" app/src/main/java/com/droiddesktop/launcher/daemon/DensitySelfHealPolicy.kt || \
+     ! grep -q "const val MAX_OVERRIDE_DPI = 640" app/src/main/java/com/droiddesktop/launcher/daemon/DensitySelfHealPolicy.kt; then
+  fail "Safe DPI bounds (200..640) missing in DensitySelfHealPolicy.kt"
 else
-  pass "Zero numeric wm/window density mutations"
+  pass "Safe opt-in DPI scaling (default false, bounded 200..640, no hardcoded numeric commands)"
 fi
 
-# 3. Zero RESIZE_DRAIN_PACING_MS or deprecated density sync APIs.
-if grep -rnE "\bRESIZE_DRAIN_PACING_MS\b|\bscheduleSystemDensitySync\b|\bsetDisplayDensity\(" app/src/main/ >/dev/null 2>&1; then
-  fail "Deprecated blocking resize pacing or density sync API found"
-  grep -rnE "\bRESIZE_DRAIN_PACING_MS\b|\bscheduleSystemDensitySync\b|\bsetDisplayDensity\(" app/src/main/ >&2
+# 3. Zero RESIZE_DRAIN_PACING_MS and daemon auto-resets density on disconnect/shutdown.
+if grep -rnE "\bRESIZE_DRAIN_PACING_MS\b" app/src/main/ >/dev/null 2>&1; then
+  fail "Deprecated blocking resize pacing found"
+  grep -rnE "\bRESIZE_DRAIN_PACING_MS\b" app/src/main/ >&2
+elif ! grep -q "resetDisplayDensityImmediate()" app/src/main/java/com/droiddesktop/launcher/daemon/DroidDesktopDaemonMain.kt; then
+  fail "Daemon disconnect/shutdown auto-reset resetDisplayDensityImmediate() missing"
 else
-  pass "Zero RESIZE_DRAIN_PACING_MS or density sync APIs"
+  pass "Zero RESIZE_DRAIN_PACING_MS and daemon disconnect DPI auto-reset present"
 fi
 
-# 4. Zero executable FLAG_BLUR_BEHIND/blurBehindRadius in chrome, keyboard, or ghost overlays.
+# 4. Zero executable FLAG_BLUR_BEHIND/blurBehindRadius in chrome, keyboard, ghost, or pairing overlays.
 if grep -rnE "FLAG_BLUR_BEHIND|blurBehindRadius" \
   app/src/main/java/com/droiddesktop/launcher/tiling/WindowChromeOverlayManager.kt \
   app/src/main/java/com/droiddesktop/launcher/ime/FloatingFullKeyboardOverlay.kt \
-  app/src/main/java/com/droiddesktop/launcher/tiling/GhostFrameOverlay.kt | \
+  app/src/main/java/com/droiddesktop/launcher/tiling/GhostFrameOverlay.kt \
+  app/src/main/java/com/droiddesktop/launcher/daemon/FloatingPairingOverlay.kt | \
   grep -vE ":[[:space:]]*(//|\*|/\*)" >/dev/null 2>&1; then
-  fail "FLAG_BLUR_BEHIND found in executable code on chrome/keyboard/ghost overlay"
+  fail "FLAG_BLUR_BEHIND found in executable code on chrome/keyboard/ghost/pairing overlay"
 else
-  pass "Zero FLAG_BLUR_BEHIND on chrome/keyboard/ghost overlays"
+  pass "Zero FLAG_BLUR_BEHIND on chrome/keyboard/ghost/pairing overlays"
 fi
 
 # 5. Zero composition-scope cursorPosition/tiltVector collectAsState in hot shaders.

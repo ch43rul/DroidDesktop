@@ -409,6 +409,22 @@ class LocalShellDaemonBridge(private val context: Context) {
         )
     }
 
+    fun setDisplayDensity(dpi: Int, onComplete: ((Boolean) -> Unit)? = null) {
+        val arg = dpi.toString()
+        if (!DensitySelfHealPolicy.isAllowedSetDensityArg(arg)) {
+            if (onComplete != null) {
+                mainHandler.post { onComplete(false) }
+            }
+            return
+        }
+        dispatchCommand("${DaemonProtocol.CMD_SET_DENSITY} $arg") { resp ->
+            val ok = resp != null && resp.startsWith(DaemonProtocol.RESP_OK)
+            if (onComplete != null) {
+                mainHandler.post { onComplete(ok) }
+            }
+        }
+    }
+
     fun resetDisplayDensity(onComplete: ((Boolean) -> Unit)? = null) {
         dispatchCommand("${DaemonProtocol.CMD_SET_DENSITY} ${DensitySelfHealPolicy.RESET_ARG}") { resp ->
             val ok = resp != null && resp.startsWith(DaemonProtocol.RESP_OK)
@@ -416,6 +432,20 @@ class LocalShellDaemonBridge(private val context: Context) {
                 mainHandler.post { onComplete(ok) }
             }
         }
+    }
+
+    fun resetDisplayDensitySync(timeoutMs: Long = CURSOR_RESTORE_TIMEOUT_MS): Boolean {
+        if (destroyed || socketExecutor.isShutdown || !isReady) return false
+        val cmd = "${DaemonProtocol.CMD_SET_DENSITY} ${DensitySelfHealPolicy.RESET_ARG}"
+        val future = runCatching {
+            socketExecutor.submit<String?> { sendLineSync(cmd) }
+        }.getOrNull() ?: return false
+        return runCatching {
+            val resp = future.get(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+            resp != null && resp.startsWith(DaemonProtocol.RESP_OK)
+        }.onFailure {
+            future.cancel(true)
+        }.getOrDefault(false)
     }
 
     fun setSystemCursorVisibilitySync(visible: Boolean, timeoutMs: Long = CURSOR_RESTORE_TIMEOUT_MS): Boolean {
@@ -449,6 +479,7 @@ class LocalShellDaemonBridge(private val context: Context) {
         if (destroyed) return
         if (isReady) {
             setSystemCursorVisibilitySync(visible = true, timeoutMs = CURSOR_RESTORE_TIMEOUT_MS)
+            resetDisplayDensitySync(timeoutMs = CURSOR_RESTORE_TIMEOUT_MS)
         }
         destroyed = true
         discovery.stopDiscovery()

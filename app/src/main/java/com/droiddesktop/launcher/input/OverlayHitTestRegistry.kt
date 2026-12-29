@@ -18,7 +18,9 @@ data class OverlayHitTarget(
     val onRightClick: ((Float, Float) -> Unit)? = null,
     val onDragStart: ((Float, Float) -> Unit)? = null,
     val onDragMove: ((Float, Float) -> Unit)? = null,
-    val onDragEnd: ((Float, Float) -> Unit)? = null
+    val onDragEnd: ((Float, Float) -> Unit)? = null,
+    val passThroughToApp: Boolean = false,
+    val onBeforePassThroughAction: ((isClick: Boolean) -> Boolean)? = null
 )
 
 /**

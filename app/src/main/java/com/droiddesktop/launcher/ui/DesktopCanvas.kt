@@ -110,6 +110,10 @@ fun DesktopCanvas(
     val controlOpen by container.isControlPanelOpen.collectAsState()
     val contextMenu by container.contextMenuState.collectAsState()
     val wizardOpen by container.isSetupWizardOpen.collectAsState()
+    val isActivityResumed by container.isActivityResumed.collectAsState()
+    val chromeSlots by container.tilingCoordinator.chromeEligibleSlots.collectAsState()
+    val desktopTargetsActive = isActivityResumed || chromeSlots.isNotEmpty()
+    val currentDesktopTargetsActive by rememberUpdatedState(desktopTargetsActive)
 
     val fallbackStatusBarDp = remember(context, density.density) {
         val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
@@ -232,7 +236,7 @@ fun DesktopCanvas(
     var bgCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     fun registerDesktopBg(coords: LayoutCoordinates) {
-        if (!coords.isAttached) return
+        if (!currentDesktopTargetsActive || !coords.isAttached) return
         val pos = coords.positionOnScreen()
         container.hitTestRegistry.register(
             OverlayHitTarget(
@@ -251,8 +255,13 @@ fun DesktopCanvas(
         )
     }
 
-    LaunchedEffect(bgCoords) {
-        bgCoords?.let(::registerDesktopBg)
+    LaunchedEffect(bgCoords, desktopTargetsActive) {
+        if (desktopTargetsActive) {
+            bgCoords?.let(::registerDesktopBg)
+        } else {
+            container.hitTestRegistry.unregister("desktop:bg")
+            container.hitTestRegistry.unregisterByPrefix("desktop:icon:")
+        }
     }
 
     DisposableEffect(container) {
@@ -312,6 +321,7 @@ fun DesktopCanvas(
                 minY = topMarginPx,
                 maxY = maxY,
                 isPinned = settings.pinnedPackages.contains(app.packageName),
+                desktopTargetsActive = desktopTargetsActive,
                 container = container
             )
         }
@@ -453,6 +463,7 @@ private fun DraggableDesktopIcon(
     minY: Float,
     maxY: Float,
     isPinned: Boolean,
+    desktopTargetsActive: Boolean,
     container: AppContainer
 ) {
     var x by remember(app.componentKey, displaySize, placedX, placedY) { mutableStateOf(placedX) }
@@ -492,6 +503,7 @@ private fun DraggableDesktopIcon(
     val currentMinY by rememberUpdatedState(minY)
     val currentMaxY by rememberUpdatedState(maxY)
     val currentComponentKey by rememberUpdatedState(app.componentKey)
+    val currentDesktopTargetsActive by rememberUpdatedState(desktopTargetsActive)
     var lastCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     val onDragMoveCb by rememberUpdatedState<(Float, Float) -> Unit> { rx, ry ->
@@ -506,7 +518,7 @@ private fun DraggableDesktopIcon(
     }
 
     fun registerIcon(coords: LayoutCoordinates) {
-        if (!coords.isAttached) return
+        if (!currentDesktopTargetsActive || !coords.isAttached) return
         val pos = coords.positionOnScreen()
         container.hitTestRegistry.register(
             OverlayHitTarget(
@@ -527,8 +539,12 @@ private fun DraggableDesktopIcon(
         )
     }
 
-    LaunchedEffect(lastCoords, app.componentKey, minX, maxX, minY, maxY) {
-        lastCoords?.let(::registerIcon)
+    LaunchedEffect(lastCoords, app.componentKey, minX, maxX, minY, maxY, desktopTargetsActive) {
+        if (desktopTargetsActive) {
+            lastCoords?.let(::registerIcon)
+        } else {
+            container.hitTestRegistry.unregister("desktop:icon:${app.componentKey}")
+        }
     }
 
     DisposableEffect(app.componentKey) {

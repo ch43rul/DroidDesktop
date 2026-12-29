@@ -246,11 +246,12 @@ class OverlayTrackpadController(
      * Never call this mid-scroll; active scrolls shrink window bounds instead so Android keeps
      * delivering active touch pointers without cancelling the gesture.
      */
-    fun withPassThrough(durationMs: Long, action: () -> Unit) {
+    fun withPassThrough(durationMs: Long, extraSettleMs: Long = 0L, action: () -> Unit) {
         runOnMain {
             cancelPassThroughRestore()
             passThroughActive = true
             val safeDuration = durationMs.coerceAtLeast(40L)
+            val settleMs = PASS_THROUGH_SETTLE_MS + extraSettleMs.coerceAtLeast(0L)
             val restore = Runnable {
                 try {
                     passThroughActive = false
@@ -274,9 +275,9 @@ class OverlayTrackpadController(
                     } catch (_: Throwable) {
                         // Guard against callback errors interrupting pass-through restore.
                     }
-                }, PASS_THROUGH_SETTLE_MS)
+                }, settleMs)
 
-                mainHandler.postDelayed(restore, PASS_THROUGH_SETTLE_MS + safeDuration)
+                mainHandler.postDelayed(restore, settleMs + safeDuration)
             } catch (t: Throwable) {
                 restore.run()
                 throw t

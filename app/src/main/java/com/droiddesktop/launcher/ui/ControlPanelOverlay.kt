@@ -487,6 +487,14 @@ fun ControlPanelOverlay(
                         container.settingsStore.setUiScalePercent(percent)
                     }
                 )
+                AppDpiToggleRow(
+                    enabled = settings.appDpiScalingEnabled,
+                    daemonConnected = isDaemonConnected,
+                    scalePercent = settings.uiScalePercent,
+                    container = container,
+                    scrollValue = panelScrollState.value,
+                    onToggle = { container.toggleAppDpiScaling() }
+                )
             }
         }
     }
@@ -813,6 +821,119 @@ private fun ScaleSliderRow(
             maxLines = 1,
             modifier = Modifier.width(32.dp)
         )
+    }
+}
+
+@Composable
+private fun AppDpiToggleRow(
+    enabled: Boolean,
+    daemonConnected: Boolean,
+    scalePercent: Int,
+    container: AppContainer,
+    scrollValue: Int,
+    onToggle: () -> Unit
+) {
+    val hitId = "popup:control:app_dpi"
+    val hitEpoch = LocalHitRefreshEpoch.current
+    val currentOnToggle by rememberUpdatedState(onToggle)
+    var lastCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerRow(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = hitId,
+                rect = PixelRect(
+                    pos.x.roundToInt(),
+                    pos.y.roundToInt(),
+                    (pos.x + coords.size.width).roundToInt(),
+                    (pos.y + coords.size.height).roundToInt()
+                ),
+                zLayer = AppContainer.Z_POPUP + 2,
+                hoverContext = HoverContext.CLICKABLE,
+                onClick = { currentOnToggle() }
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, scrollValue, lastCoords) {
+        lastCoords?.let(::registerRow)
+    }
+
+    DisposableEffect(hitId) {
+        onDispose { container.hitTestRegistry.unregister(hitId) }
+    }
+
+    val accent = if (enabled) GlassPalette.PrismCyan else GlassPalette.TextMuted
+    val badgeText = when {
+        enabled && scalePercent != 100 -> "ON $scalePercent%"
+        enabled -> "ON"
+        else -> "OFF"
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(26.dp)
+            .padding(top = 2.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(
+                if (enabled) GlassPalette.PrismCyan.copy(alpha = 0.16f)
+                else Color.White.copy(alpha = 0.05f)
+            )
+            .border(
+                width = if (enabled) 0.85.dp else 0.55.dp,
+                color = if (enabled) GlassPalette.PrismCyan.copy(alpha = 0.72f)
+                else GlassPalette.GlassBorderSubtle,
+                shape = RoundedCornerShape(8.dp)
+            )
+            .onGloballyPositioned { coords ->
+                lastCoords = coords
+                registerRow(coords)
+            }
+            .clickable { currentOnToggle() }
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AspectRatio,
+                contentDescription = "Skala App",
+                tint = if (enabled) GlassPalette.PrismCyan else if (daemonConnected) GlassPalette.TextSecondary else GlassPalette.TextMuted,
+                modifier = Modifier.size(13.dp)
+            )
+            Text(
+                text = "Skala App",
+                color = if (enabled) GlassPalette.TextPrimary else GlassPalette.TextSecondary,
+                fontSize = 9.5.sp,
+                fontWeight = if (enabled) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(
+                    if (enabled) GlassPalette.PrismCyan.copy(alpha = 0.28f)
+                    else Color.White.copy(alpha = 0.08f)
+                )
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = badgeText,
+                color = accent,
+                fontSize = 8.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
     }
 }
 

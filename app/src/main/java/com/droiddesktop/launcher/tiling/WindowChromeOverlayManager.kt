@@ -49,7 +49,8 @@ data class TitlebarHitTarget(
     val clippedMinimizeRects: List<PixelRect> = if (minimizeRect.isEmpty()) emptyList() else listOf(minimizeRect),
     val clippedMaximizeRects: List<PixelRect> = if (maximizeRect.isEmpty()) emptyList() else listOf(maximizeRect),
     val clippedCloseRects: List<PixelRect> = if (closeRect.isEmpty()) emptyList() else listOf(closeRect),
-    val resizeHandles: List<ResizeHandleHitTarget> = emptyList()
+    val resizeHandles: List<ResizeHandleHitTarget> = emptyList(),
+    val fullSlotRect: PixelRect = titlebarRect
 )
 
 private class CachedTitlebarDrawEntry(
@@ -715,7 +716,8 @@ class WindowChromeOverlayManager(
                     clippedMinimizeRects = clippedMin,
                     clippedMaximizeRects = clippedMax,
                     clippedCloseRects = clippedClose,
-                    resizeHandles = resizeHandles
+                    resizeHandles = resizeHandles,
+                    fullSlotRect = tile.fullSlotRect
                 )
             )
         }

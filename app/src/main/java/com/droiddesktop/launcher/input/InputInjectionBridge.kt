@@ -21,6 +21,9 @@ interface InputBackend {
     fun performWithPassThrough(durationMs: Long, block: () -> Unit) {
         block()
     }
+    fun performWithPassThrough(durationMs: Long, extraSettleMs: Long, block: () -> Unit) {
+        performWithPassThrough(durationMs, block)
+    }
     fun replayInterpolatedDrag(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) {
         // Optional hook used when overlay pass-through replays a drag on underlying 3rd-party apps.
     }
@@ -102,7 +105,7 @@ class InputInjectionBridge(
                 }
                 notifyCursorShape(shape)
                 onCursorMoved?.invoke(action.x, action.y)
-                if (hit == null) {
+                if (isAppPassThrough(hit)) {
                     val backend = inputBackend
                     if (backend != null && backend.isDaemonReady && !backend.requiresOverlayPassThrough) {
                         backend.injectHover(action.x, action.y)
@@ -141,25 +144,15 @@ class InputInjectionBridge(
                 notifyCursorShape(shape)
                 onCursorMoved?.invoke(action.x, action.y)
 
-                if (hit != null) {
+                if (hit != null && !hit.passThroughToApp) {
                     if (hit.onClickAt != null) {
                         hit.onClickAt.invoke(action.x, action.y)
                     } else {
                         hit.onClick?.invoke()
                     }
                 } else {
-                    if (onUnroutedClick?.invoke(action.x, action.y) == true) return
-                    val backend = inputBackend
-                    if (backend != null && backend.isDaemonReady) {
-                        if (backend.requiresOverlayPassThrough) {
-                            backend.performWithPassThrough(PASS_THROUGH_CLICK_MS) {
-                                backend.injectPrimaryClick(action.x, action.y)
-                            }
-                        } else {
-                            backend.injectPrimaryClick(action.x, action.y)
-                        }
-                    } else {
-                        onUnroutedClickWithoutDaemon?.invoke()
+                    dispatchPassThroughClick(action.x, action.y, hit, PASS_THROUGH_CLICK_MS) {
+                        it.injectPrimaryClick(action.x, action.y)
                     }
                 }
             }
@@ -180,25 +173,15 @@ class InputInjectionBridge(
                 notifyCursorShape(shape)
                 onCursorMoved?.invoke(action.x, action.y)
 
-                if (hit != null) {
+                if (hit != null && !hit.passThroughToApp) {
                     if (hit.onClickAt != null) {
                         hit.onClickAt.invoke(action.x, action.y)
                     } else {
                         hit.onClick?.invoke()
                     }
                 } else {
-                    if (onUnroutedClick?.invoke(action.x, action.y) == true) return
-                    val backend = inputBackend
-                    if (backend != null && backend.isDaemonReady) {
-                        if (backend.requiresOverlayPassThrough) {
-                            backend.performWithPassThrough(PASS_THROUGH_DOUBLE_CLICK_MS) {
-                                backend.injectDoubleClick(action.x, action.y)
-                            }
-                        } else {
-                            backend.injectDoubleClick(action.x, action.y)
-                        }
-                    } else {
-                        onUnroutedClickWithoutDaemon?.invoke()
+                    dispatchPassThroughClick(action.x, action.y, hit, PASS_THROUGH_DOUBLE_CLICK_MS) {
+                        it.injectDoubleClick(action.x, action.y)
                     }
                 }
             }
@@ -219,21 +202,11 @@ class InputInjectionBridge(
                 notifyCursorShape(shape)
                 onCursorMoved?.invoke(action.x, action.y)
 
-                if (hit != null) {
+                if (hit != null && !hit.passThroughToApp) {
                     hit.onRightClick?.invoke(action.x, action.y)
                 } else {
-                    if (onUnroutedClick?.invoke(action.x, action.y) == true) return
-                    val backend = inputBackend
-                    if (backend != null && backend.isDaemonReady) {
-                        if (backend.requiresOverlayPassThrough) {
-                            backend.performWithPassThrough(PASS_THROUGH_CLICK_MS) {
-                                backend.injectSecondaryClick(action.x, action.y)
-                            }
-                        } else {
-                            backend.injectSecondaryClick(action.x, action.y)
-                        }
-                    } else {
-                        onUnroutedClickWithoutDaemon?.invoke()
+                    dispatchPassThroughClick(action.x, action.y, hit, PASS_THROUGH_CLICK_MS) {
+                        it.injectSecondaryClick(action.x, action.y)
                     }
                 }
             }
@@ -258,10 +231,12 @@ class InputInjectionBridge(
                 onCursorMoved?.invoke(action.x, action.y)
 
                 val hit = hitTestRegistry.hitTest(action.x, action.y)
-                if (hit != null && (hit.onDragStart != null || hit.onDragMove != null || hit.onDragEnd != null)) {
+                if (hit != null && !hit.passThroughToApp && (hit.onDragStart != null || hit.onDragMove != null || hit.onDragEnd != null)) {
                     activeDragTarget = hit
                     hit.onDragStart?.invoke(action.x, action.y)
-                } else if (hit == null) {
+                } else if (isAppPassThrough(hit)) {
+                    if (onUnroutedClick?.invoke(action.x, action.y) == true) return
+                    hit?.onBeforePassThroughAction?.invoke(false)
                     val backend = inputBackend ?: return
                     if (backend.isDaemonReady) {
                         if (backend.requiresOverlayPassThrough) {
@@ -342,7 +317,7 @@ class InputInjectionBridge(
 
                 val hit = hitTestRegistry.hitTest(action.x, action.y)
                 val backend = inputBackend ?: return
-                if (hit == null && backend.isDaemonReady) {
+                if (isAppPassThrough(hit) && backend.isDaemonReady) {
                     // OverlayTrackpadController shrinks captureView bounds during scroll instead of
                     // toggling FLAG_NOT_TOUCHABLE mid-gesture.
                     backend.injectScroll(action.x, action.y, action.vDelta, action.hDelta)
@@ -352,6 +327,35 @@ class InputInjectionBridge(
             TrackpadAction.ThreeFingerTap -> {
                 onThreeFingerTap?.invoke()
             }
+        }
+    }
+
+    private fun isAppPassThrough(hit: OverlayHitTarget?): Boolean =
+        hit == null || hit.passThroughToApp
+
+    private fun dispatchPassThroughClick(
+        x: Float,
+        y: Float,
+        hit: OverlayHitTarget?,
+        durationMs: Long,
+        inject: (InputBackend) -> Unit
+    ) {
+        if (onUnroutedClick?.invoke(x, y) == true) return
+        val focusSwitched = hit?.onBeforePassThroughAction?.invoke(true) == true
+        val backend = inputBackend
+        if (backend != null && backend.isDaemonReady) {
+            if (backend.requiresOverlayPassThrough) {
+                backend.performWithPassThrough(
+                    durationMs,
+                    if (focusSwitched) FOCUS_SWITCH_SETTLE_MS else 0L
+                ) {
+                    inject(backend)
+                }
+            } else {
+                inject(backend)
+            }
+        } else {
+            onUnroutedClickWithoutDaemon?.invoke()
         }
     }
 
@@ -377,5 +381,6 @@ class InputInjectionBridge(
     private companion object {
         const val PASS_THROUGH_CLICK_MS = 65L
         const val PASS_THROUGH_DOUBLE_CLICK_MS = 155L
+        const val FOCUS_SWITCH_SETTLE_MS = 45L
     }
 }
