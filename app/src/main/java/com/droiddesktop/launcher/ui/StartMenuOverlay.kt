@@ -57,6 +57,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -116,11 +117,9 @@ fun StartMenuOverlay(
         devStatus.isFreeformReady -> GlassPalette.PrismCyan
         else -> GlassPalette.PrismAmber
     }
-    val density = context.resources.displayMetrics.density
-    val maxWidthDp = ((displaySize.first / density) * 0.76f)
-        .coerceIn(252f, 340f).dp
-    val maxHeightDp = ((displaySize.second / density) * 0.56f)
-        .coerceIn(260f, 400f).dp
+    val scaledDensity = LocalDensity.current.density
+    val maxWidthDp = 290f.coerceAtMost((displaySize.first / scaledDensity) * 0.90f).coerceAtLeast(208f).dp
+    val maxHeightDp = 340f.coerceAtMost((displaySize.second / scaledDensity) * 0.60f).coerceAtLeast(200f).dp
 
     DisposableEffect(container) {
         onDispose {
@@ -378,7 +377,7 @@ private fun StartAppTile(
                         onClick = { container.openApp(app) }
                     ),
                     ContextMenuAction(
-                        label = if (isPinned) "Unpin" else "Pin Taskbar",
+                        label = if (isPinned) "Unpin" else "Pin",
                         icon = Icons.Rounded.PushPin,
                         onClick = { container.settingsStore.togglePinPackage(app.packageName) }
                     )

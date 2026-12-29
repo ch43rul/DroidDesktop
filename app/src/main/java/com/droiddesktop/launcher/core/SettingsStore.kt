@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.droiddesktop.launcher.shader.GlassQualityPreset
@@ -44,8 +45,15 @@ data class DroidDesktopSettings(
     val desktopIconPositions: Map<String, Pair<Float, Float>> = emptyMap(),
     val keyboardScale: String = "STANDARD",
     val previousImeId: String? = null,
-    val setupWizardDismissed: Boolean = false
-)
+    val setupWizardDismissed: Boolean = false,
+    val uiScalePercent: Int = SettingsStore.DEFAULT_UI_SCALE_PERCENT
+) {
+    val uiScale: Float
+        get() = uiScalePercent.coerceIn(
+            SettingsStore.MIN_UI_SCALE_PERCENT,
+            SettingsStore.MAX_UI_SCALE_PERCENT
+        ) / 100f
+}
 
 /**
  * DataStore-backed settings repository exposing a hot [settingsFlow] and async setters.
@@ -161,6 +169,11 @@ class SettingsStore(
         update { prefs -> prefs[Keys.SETUP_WIZARD_DISMISSED] = dismissed }
     }
 
+    fun setUiScalePercent(percent: Int) {
+        val clamped = percent.coerceIn(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT)
+        update { prefs -> prefs[Keys.UI_SCALE_PERCENT] = clamped }
+    }
+
     private fun update(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
         scope.launch {
             dataStore.edit { prefs -> block(prefs) }
@@ -190,7 +203,9 @@ class SettingsStore(
             desktopIconPositions = decodeIconPositions(this[Keys.DESKTOP_ICON_POSITIONS]),
             keyboardScale = this[Keys.KEYBOARD_SCALE] ?: "STANDARD",
             previousImeId = this[Keys.PREVIOUS_IME_ID],
-            setupWizardDismissed = this[Keys.SETUP_WIZARD_DISMISSED] ?: false
+            setupWizardDismissed = this[Keys.SETUP_WIZARD_DISMISSED] ?: false,
+            uiScalePercent = (this[Keys.UI_SCALE_PERCENT] ?: DEFAULT_UI_SCALE_PERCENT)
+                .coerceIn(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT)
         )
     }
 
@@ -246,15 +261,21 @@ class SettingsStore(
         val KEYBOARD_SCALE = stringPreferencesKey("keyboard_scale")
         val PREVIOUS_IME_ID = stringPreferencesKey("previous_ime_id")
         val SETUP_WIZARD_DISMISSED = booleanPreferencesKey("setup_wizard_dismissed")
+        val UI_SCALE_PERCENT = intPreferencesKey("ui_scale_percent")
     }
 
-    private companion object {
-        const val PACKAGE_DELIMITER = "\n"
-        const val MIN_SENSITIVITY = 0.2f
-        const val MAX_SENSITIVITY = 4.0f
-        const val MIN_ACCELERATION = 0.5f
-        const val MAX_ACCELERATION = 3.0f
-        const val MIN_EDGE_SCROLL_DP = 12f
-        const val MAX_EDGE_SCROLL_DP = 80f
+    companion object {
+        const val MIN_UI_SCALE_PERCENT = 50
+        const val MAX_UI_SCALE_PERCENT = 125
+        const val DEFAULT_UI_SCALE_PERCENT = 80
+        const val UI_SCALE_STEP_PERCENT = 5
+
+        private const val PACKAGE_DELIMITER = "\n"
+        private const val MIN_SENSITIVITY = 0.2f
+        private const val MAX_SENSITIVITY = 4.0f
+        private const val MIN_ACCELERATION = 0.5f
+        private const val MAX_ACCELERATION = 3.0f
+        private const val MIN_EDGE_SCROLL_DP = 12f
+        private const val MAX_EDGE_SCROLL_DP = 80f
     }
 }

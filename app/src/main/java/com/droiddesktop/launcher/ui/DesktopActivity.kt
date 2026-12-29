@@ -16,6 +16,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.core.content.ContextCompat
@@ -98,7 +100,8 @@ class DesktopActivity : ComponentActivity() {
         handleActionIntent(intent)
 
         setContent {
-            DroidDesktopTheme {
+            val uiSettings by container.settingsStore.settingsFlow.collectAsState()
+            DroidDesktopTheme(uiScale = uiSettings.uiScale) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()

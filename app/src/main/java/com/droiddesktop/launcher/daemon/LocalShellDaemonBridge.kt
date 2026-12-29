@@ -250,6 +250,15 @@ class LocalShellDaemonBridge(private val context: Context) {
         dispatchCommand("${DaemonProtocol.CMD_SET_WINDOWING_MODE} $taskId $windowingMode")
     }
 
+    fun setTaskWindowingMode(taskId: Int, windowingMode: Int, left: Int, top: Int, right: Int, bottom: Int) {
+        if (taskId < 0) return
+        if (right > left && bottom > top) {
+            dispatchCommand("${DaemonProtocol.CMD_SET_WINDOWING_MODE} $taskId $windowingMode $left $top $right $bottom")
+        } else {
+            setTaskWindowingMode(taskId, windowingMode)
+        }
+    }
+
     fun focusTask(taskId: Int) {
         if (taskId < 0) return
         dispatchCommand("${DaemonProtocol.CMD_FOCUS_TASK} $taskId")

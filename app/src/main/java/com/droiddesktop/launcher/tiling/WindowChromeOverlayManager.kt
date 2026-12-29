@@ -89,7 +89,8 @@ private data class TitlebarRenderState(
     val qualityPreset: GlassQualityPreset = GlassQualityPreset.BALANCED,
     val horizontalPadPx: Int = 0,
     val buttonWidthPx: Int = 0,
-    val buttonGapPx: Int = 0
+    val buttonGapPx: Int = 0,
+    val uiScale: Float = 1f
 )
 
 /**
@@ -128,6 +129,7 @@ class WindowChromeOverlayManager(
     private var lastFocusedWindowId: String? = null
     private var lastSwapPreviewTargetId: String? = null
     private var lastQualityPreset: GlassQualityPreset = GlassQualityPreset.BALANCED
+    private var lastUiScale: Float = 0.80f
 
     fun attach(windowManager: WindowManager) {
         runOnMain {
@@ -146,8 +148,9 @@ class WindowChromeOverlayManager(
                     setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
                     visibility = View.GONE
                     setContent {
-                        DroidDesktopTheme {
-                            TitlebarContent(state = renderState.value)
+                        val st = renderState.value
+                        DroidDesktopTheme(uiScale = st.uiScale) {
+                            TitlebarContent(state = st)
                         }
                     }
                 }
@@ -187,7 +190,8 @@ class WindowChromeOverlayManager(
                     windowsById = lastWindowsById,
                     focusedWindowId = lastFocusedWindowId,
                     swapPreviewTargetId = lastSwapPreviewTargetId,
-                    qualityPreset = lastQualityPreset
+                    qualityPreset = lastQualityPreset,
+                    uiScale = lastUiScale
                 )
             }
         }
@@ -198,7 +202,8 @@ class WindowChromeOverlayManager(
         windowsById: Map<String, ManagedWindow>,
         focusedWindowId: String?,
         swapPreviewTargetId: String? = null,
-        qualityPreset: GlassQualityPreset = GlassQualityPreset.BALANCED
+        qualityPreset: GlassQualityPreset = GlassQualityPreset.BALANCED,
+        uiScale: Float = lastUiScale
     ) {
         runOnMain {
             lastSlots = slots
@@ -206,6 +211,7 @@ class WindowChromeOverlayManager(
             lastFocusedWindowId = focusedWindowId
             lastSwapPreviewTargetId = swapPreviewTargetId
             lastQualityPreset = qualityPreset
+            lastUiScale = uiScale.coerceIn(0.50f, 1.25f)
 
             val wm = windowManager ?: return@runOnMain
             if (suppressed) {
@@ -221,7 +227,8 @@ class WindowChromeOverlayManager(
                 windowsById = windowsById,
                 focusedWindowId = focusedWindowId,
                 swapPreviewTargetId = swapPreviewTargetId,
-                qualityPreset = qualityPreset
+                qualityPreset = qualityPreset,
+                uiScale = lastUiScale
             )
         }
     }
@@ -232,9 +239,11 @@ class WindowChromeOverlayManager(
         windowsById: Map<String, ManagedWindow>,
         focusedWindowId: String?,
         swapPreviewTargetId: String?,
-        qualityPreset: GlassQualityPreset
+        qualityPreset: GlassQualityPreset,
+        uiScale: Float
     ) {
         val density = context.resources.displayMetrics.density
+        val clampedScale = uiScale.coerceIn(0.50f, 1.25f)
         val capped = slots.take(TilingLayoutEngine.MAX_VISIBLE_TILES)
         val hitTargets = ArrayList<TitlebarHitTarget>(capped.size)
         var anyNewlyShown = false
@@ -251,7 +260,7 @@ class WindowChromeOverlayManager(
 
             val wasHidden = !overlaySlot.renderState.value.visible ||
                 overlaySlot.composeView.visibility != View.VISIBLE
-            val metrics = computeButtonMetrics(tile.titlebarRect, density)
+            val metrics = computeButtonMetrics(tile.titlebarRect, density * clampedScale)
             val rect = tile.titlebarRect
             overlaySlot.renderState.value = TitlebarRenderState(
                 visible = true,
@@ -265,7 +274,8 @@ class WindowChromeOverlayManager(
                 qualityPreset = qualityPreset,
                 horizontalPadPx = metrics.padX,
                 buttonWidthPx = metrics.buttonWidth,
-                buttonGapPx = metrics.buttonGap
+                buttonGapPx = metrics.buttonGap,
+                uiScale = clampedScale
             )
 
             val params = overlaySlot.layoutParams
@@ -322,6 +332,7 @@ class WindowChromeOverlayManager(
         lastFocusedWindowId = null
         lastSwapPreviewTargetId = null
         lastQualityPreset = GlassQualityPreset.BALANCED
+        lastUiScale = 0.80f
         onHitTargetsUpdated(emptyList())
     }
 

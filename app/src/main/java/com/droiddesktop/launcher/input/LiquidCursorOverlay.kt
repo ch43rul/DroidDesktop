@@ -44,9 +44,18 @@ class LiquidCursorOverlay(
     private var cursorView: LiquidCursorView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var collectorScope: CoroutineScope? = null
+    private var uiScale: Float = 0.80f
 
     val isShowing: Boolean
         get() = cursorView != null
+
+    fun setUiScale(scale: Float) {
+        val clamped = if (scale.isFinite()) scale.coerceIn(0.50f, 1.25f) else 0.80f
+        runOnMain {
+            uiScale = clamped
+            cursorView?.setUiScale(clamped)
+        }
+    }
 
     fun show() {
         runOnMain {
@@ -58,6 +67,7 @@ class LiquidCursorOverlay(
                 isFocusable = false
                 isFocusableInTouchMode = false
                 visibility = if (initial.visible) View.VISIBLE else View.GONE
+                setUiScale(uiScale)
                 applyState(initial, triggerRipple = false)
             }
 
@@ -201,6 +211,16 @@ private class LiquidCursorView(context: Context) : View(context) {
     private var rippleProgress: Float = 1f
     private var rippleActive: Boolean = false
     private var rippleAnimator: ValueAnimator? = null
+    private var uiScale: Float = 0.80f
+
+    fun setUiScale(scale: Float) {
+        val clamped = if (scale.isFinite()) scale.coerceIn(0.50f, 1.25f) else 0.80f
+        if (abs(uiScale - clamped) < 0.001f) return
+        uiScale = clamped
+        if (cursorVisible || rippleActive) {
+            invalidate()
+        }
+    }
 
     fun applyState(state: CursorUiState, triggerRipple: Boolean) {
         if (state.x.isFinite()) cursorX = state.x
@@ -265,7 +285,7 @@ private class LiquidCursorView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val scale = resources.displayMetrics.density * CURSOR_SCALE_FACTOR
+        val scale = resources.displayMetrics.density * CURSOR_SCALE_FACTOR * uiScale
         if (scale <= 0f || !scale.isFinite()) return
         ensureGeometryAndShaders(scale)
 

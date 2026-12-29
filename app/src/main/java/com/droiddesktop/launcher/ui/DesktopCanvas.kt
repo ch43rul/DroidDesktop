@@ -130,7 +130,11 @@ fun DesktopCanvas(
     val leftMarginPx = with(density) { 10.dp.toPx() }
     val rightMarginPx = with(density) { 10.dp.toPx() }
     val reservedBottomPx = FloatingTaskbarOverlay
-        .taskbarReservedBottomPx(density.density, navBarBottomPx)
+        .taskbarReservedBottomPx(
+            context.resources.displayMetrics.density,
+            navBarBottomPx,
+            settings.uiScale
+        )
         .toFloat()
 
     // Desktop shows pinned apps first followed by installed apps up to 24 (capped by grid capacity).
@@ -176,7 +180,7 @@ fun DesktopCanvas(
                 title = "DroidDesktop",
                 actions = listOf(
                     ContextMenuAction(
-                        label = "Ganti Wallpaper",
+                        label = "Wall",
                         icon = Icons.Rounded.Wallpaper,
                         onClick = {
                             val next = when (settings.wallpaperMode) {
@@ -191,27 +195,27 @@ fun DesktopCanvas(
                         }
                     ),
                     ContextMenuAction(
-                        label = "Auto-Arrange",
+                        label = "Rapi",
                         icon = Icons.Rounded.GridView,
                         onClick = { container.settingsStore.resetDesktopIconPositions() }
                     ),
                     ContextMenuAction(
-                        label = "Virtual Keyboard",
+                        label = "Kbd",
                         icon = Icons.Rounded.Keyboard,
                         onClick = { container.toggleVirtualKeyboard() }
                     ),
                     ContextMenuAction(
-                        label = "Control Panel",
+                        label = "Panel",
                         icon = Icons.Rounded.Tune,
                         onClick = { container.toggleControlPanel() }
                     ),
                     ContextMenuAction(
-                        label = "Setup Wizard",
+                        label = "Setup",
                         icon = Icons.Rounded.Settings,
                         onClick = { container.openSetupWizard() }
                     ),
                     ContextMenuAction(
-                        label = "Show Desktop",
+                        label = "Desktop",
                         icon = Icons.Rounded.DesktopWindows,
                         onClick = { container.tilingCoordinator.showDesktop() }
                     )
@@ -327,7 +331,9 @@ fun DesktopCanvas(
                     screenHeightPx = displaySize.second,
                     shaderEngine = container.shaderEngine,
                     onDismiss = { container.dismissContextMenu() },
-                    container = container
+                    container = container,
+                    bottomReservedPx = reservedBottomPx.roundToInt(),
+                    uiScale = settings.uiScale
                 )
             }
 
@@ -449,7 +455,7 @@ private fun DraggableDesktopIcon(
                         onClick = { container.openApp(app) }
                     ),
                     ContextMenuAction(
-                        label = if (isPinned) "Unpin" else "Pin Taskbar",
+                        label = if (isPinned) "Unpin" else "Pin",
                         icon = Icons.Rounded.PushPin,
                         onClick = { container.settingsStore.togglePinPackage(app.packageName) }
                     )

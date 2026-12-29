@@ -27,6 +27,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,12 +60,13 @@ data class ContextMenuRequest(
     val x: Float,
     val y: Float,
     val title: String? = null,
-    val actions: List<ContextMenuAction>
+    val actions: List<ContextMenuAction>,
+    val anchorAbove: Boolean = false
 )
 
-private val ContextMenuWidthDp = 168.dp
-private val ContextMenuRowHeightDp = 30.dp
-private val ContextMenuEdgeMarginDp = 8.dp
+private val ContextMenuWidthDp = 122.dp
+private val ContextMenuRowHeightDp = 24.dp
+private val ContextMenuEdgeMarginDp = 6.dp
 
 /**
  * Computes the clamped screen-space [PixelRect] for a [ContextMenuRequest] so both
@@ -74,20 +76,33 @@ fun computeContextMenuBounds(
     request: ContextMenuRequest,
     screenWidthPx: Int,
     screenHeightPx: Int,
-    density: Float
+    density: Float,
+    bottomReservedPx: Int = 0,
+    uiScale: Float = 1f
 ): PixelRect {
-    val widthPx = (ContextMenuWidthDp.value * density).roundToInt()
-        .coerceAtMost((screenWidthPx - 16).coerceAtLeast(132))
-    val titleHeightPx = if (!request.title.isNullOrBlank()) (26f * density).roundToInt() else 0
-    val rowsHeightPx = (request.actions.size * ContextMenuRowHeightDp.value * density).roundToInt()
-    val paddingPx = (10f * density).roundToInt()
-    val heightPx = (titleHeightPx + rowsHeightPx + paddingPx).coerceAtLeast((36f * density).roundToInt())
-    val marginPx = (ContextMenuEdgeMarginDp.value * density).roundToInt()
+    val effDensity = density * uiScale.coerceIn(0.50f, 1.25f)
+    val widthPx = (ContextMenuWidthDp.value * effDensity).roundToInt()
+        .coerceAtMost((screenWidthPx - 12).coerceAtLeast(100))
+    val titleHeightPx = if (!request.title.isNullOrBlank()) (20f * effDensity).roundToInt() else 0
+    val rowsHeightPx = (request.actions.size * ContextMenuRowHeightDp.value * effDensity).roundToInt()
+    val paddingPx = (8f * effDensity).roundToInt()
+    val heightPx = (titleHeightPx + rowsHeightPx + paddingPx).coerceAtLeast((28f * effDensity).roundToInt())
+    val marginPx = (ContextMenuEdgeMarginDp.value * effDensity).roundToInt()
 
+    val safeBottom = (screenHeightPx - bottomReservedPx.coerceAtLeast(0) - marginPx)
+        .coerceAtLeast(marginPx + heightPx)
     val maxLeft = (screenWidthPx - widthPx - marginPx).coerceAtLeast(marginPx)
-    val maxTop = (screenHeightPx - heightPx - marginPx).coerceAtLeast(marginPx)
-    val left = request.x.roundToInt().coerceIn(marginPx, maxLeft)
-    val top = request.y.roundToInt().coerceIn(marginPx, maxTop)
+    val maxTop = (safeBottom - heightPx).coerceAtLeast(marginPx)
+    val left: Int
+    val top: Int
+    if (request.anchorAbove) {
+        left = (request.x - widthPx * 0.5f).roundToInt().coerceIn(marginPx, maxLeft)
+        val anchorY = minOf(request.y.roundToInt(), safeBottom)
+        top = (anchorY - heightPx).coerceIn(marginPx, maxTop)
+    } else {
+        left = request.x.roundToInt().coerceIn(marginPx, maxLeft)
+        top = request.y.roundToInt().coerceIn(marginPx, maxTop)
+    }
     return PixelRect(left = left, top = top, right = left + widthPx, bottom = top + heightPx)
 }
 
@@ -104,13 +119,24 @@ fun DesktopContextMenu(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     useOwnOffset: Boolean = true,
-    container: AppContainer? = null
+    container: AppContainer? = null,
+    bottomReservedPx: Int = 0,
+    uiScale: Float = 1f
 ) {
     val density = LocalDensity.current
-    val bounds = remember(request, screenWidthPx, screenHeightPx, density.density) {
-        computeContextMenuBounds(request, screenWidthPx, screenHeightPx, density.density)
+    // Use unscaled display density here because computeContextMenuBounds applies uiScale itself.
+    val rawDensity = LocalContext.current.resources.displayMetrics.density
+    val bounds = remember(request, screenWidthPx, screenHeightPx, rawDensity, bottomReservedPx, uiScale) {
+        computeContextMenuBounds(
+            request = request,
+            screenWidthPx = screenWidthPx,
+            screenHeightPx = screenHeightPx,
+            density = rawDensity,
+            bottomReservedPx = bottomReservedPx,
+            uiScale = uiScale
+        )
     }
-    val shape = remember { RoundedCornerShape(12.dp) }
+    val shape = remember { RoundedCornerShape(10.dp) }
 
     if (container != null) {
         DisposableEffect(container, request) {
@@ -131,9 +157,9 @@ fun DesktopContextMenu(
             .width(with(density) { bounds.width.toDp() })
             .liquidGlass(
                 shaderEngine = shaderEngine,
-                cornerRadius = 12.dp,
+                cornerRadius = 10.dp,
                 tintColor = GlassPalette.GlassSurfaceElevated,
-                borderWidth = 0.85.dp,
+                borderWidth = 0.75.dp,
                 elevationShadow = true
             )
             .clip(shape)
@@ -156,18 +182,18 @@ fun DesktopContextMenu(
                     )
                 }
             }
-            .padding(vertical = 4.dp, horizontal = 4.dp)
+            .padding(vertical = 3.dp, horizontal = 3.dp)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
             if (!request.title.isNullOrBlank()) {
                 Text(
                     text = request.title,
                     color = GlassPalette.TextMuted,
-                    fontSize = 9.5.sp,
+                    fontSize = 8.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.5.dp)
                 )
                 HorizontalDivider(
                     thickness = 0.5.dp,
@@ -186,7 +212,7 @@ fun DesktopContextMenu(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(ContextMenuRowHeightDp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(6.dp))
                         .onGloballyPositioned { coords ->
                             if (container != null) {
                                 val pos = coords.positionOnScreen()
@@ -211,22 +237,22 @@ fun DesktopContextMenu(
                             indication = null,
                             onClick = rowInvoke
                         )
-                        .padding(horizontal = 8.dp),
+                        .padding(horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     if (action.icon != null) {
                         Icon(
                             imageVector = action.icon,
                             contentDescription = null,
                             tint = if (action.isDestructive) GlassPalette.PrismRose else GlassPalette.PrismCyan,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(12.dp)
                         )
                     } else {
                         Box(
                             modifier = Modifier
-                                .size(5.dp)
-                                .clip(RoundedCornerShape(2.5.dp))
+                                .size(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
                                 .background(
                                     if (action.isDestructive) {
                                         GlassPalette.PrismRose.copy(alpha = 0.85f)
@@ -239,7 +265,7 @@ fun DesktopContextMenu(
                     Text(
                         text = action.label,
                         color = accent,
-                        fontSize = 10.5.sp,
+                        fontSize = 9.5.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis

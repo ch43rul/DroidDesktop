@@ -22,7 +22,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ViewQuilt
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Brightness6
@@ -36,7 +38,6 @@ import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.PhonelinkSetup
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.ViewQuilt
 import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
@@ -55,12 +56,14 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droiddesktop.launcher.core.AppContainer
+import com.droiddesktop.launcher.core.SettingsStore
 import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.input.HoverContext
 import com.droiddesktop.launcher.input.OverlayHitTarget
@@ -104,12 +107,12 @@ fun ControlPanelOverlay(
         else -> GlassPalette.PrismAmber
     }
 
-    val density = context.resources.displayMetrics.density
-    val panelWidth = ((displaySize.first / density) * 0.72f).coerceIn(244f, 292f).dp
-    val maxHeight = ((displaySize.second / density) * 0.68f).coerceIn(240f, 440f).dp
+    val scaledDensity = LocalDensity.current.density
+    val panelWidth = 264f.coerceAtMost((displaySize.first / scaledDensity) * 0.90f).coerceAtLeast(208f).dp
+    val maxHeight = 440f.coerceAtMost((displaySize.second / scaledDensity) * 0.72f).coerceAtLeast(220f).dp
 
     val layoutLabel = when (settings.layoutMode) {
-        TilingLayoutMode.ADAPTIVE_MASTER_STACK -> "Master"
+        TilingLayoutMode.ADAPTIVE_MASTER_STACK -> "Split"
         TilingLayoutMode.EQUAL_COLUMNS -> "Kolom"
         TilingLayoutMode.FREEFORM -> "Bebas"
     }
@@ -226,7 +229,7 @@ fun ControlPanelOverlay(
                         hitId = "popup:control:mouse",
                         container = container,
                         modifier = Modifier.weight(1f),
-                        onClick = { container.settingsStore.setTrackpadEnabled(!settings.trackpadEnabled) }
+                        onClick = { container.toggleTrackpadMode() }
                     )
                     CircleControlTile(
                         icon = Icons.Rounded.Keyboard,
@@ -239,7 +242,7 @@ fun ControlPanelOverlay(
                         onClick = { container.toggleVirtualKeyboard() }
                     )
                     CircleControlTile(
-                        icon = Icons.Rounded.ViewQuilt,
+                        icon = Icons.AutoMirrored.Rounded.ViewQuilt,
                         label = layoutLabel,
                         active = true,
                         accent = GlassPalette.PrismBlue,
@@ -397,7 +400,7 @@ fun ControlPanelOverlay(
                 }
             }
 
-            // Compact dual-slider card
+            // Compact triple-slider card
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -427,6 +430,13 @@ fun ControlPanelOverlay(
                                 context.startActivity(intent)
                             }
                         }
+                    }
+                )
+                ScaleSliderRow(
+                    scalePercent = settings.uiScalePercent,
+                    container = container,
+                    onScalePercentChange = { percent ->
+                        container.settingsStore.setUiScalePercent(percent)
                     }
                 )
             }
@@ -548,6 +558,129 @@ private fun SlimSliderRow(
             textAlign = TextAlign.End,
             maxLines = 1,
             modifier = Modifier.width(26.dp)
+        )
+    }
+}
+
+@Composable
+private fun ScaleSliderRow(
+    scalePercent: Int,
+    container: AppContainer,
+    onScalePercentChange: (Int) -> Unit
+) {
+    val clamped = scalePercent.coerceIn(
+        SettingsStore.MIN_UI_SCALE_PERCENT,
+        SettingsStore.MAX_UI_SCALE_PERCENT
+    )
+    val step = SettingsStore.UI_SCALE_STEP_PERCENT
+    val min = SettingsStore.MIN_UI_SCALE_PERCENT
+    val max = SettingsStore.MAX_UI_SCALE_PERCENT
+    val stepDown = {
+        onScalePercentChange((clamped - step).coerceIn(min, max))
+    }
+    val stepUp = {
+        onScalePercentChange((clamped + step).coerceIn(min, max))
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(22.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.AspectRatio,
+            contentDescription = "Skala UI",
+            tint = GlassPalette.PrismCyan,
+            modifier = Modifier.size(14.dp)
+        )
+        ScaleStepButton(
+            label = "-",
+            hitId = "popup:control:scale_down",
+            container = container,
+            onClick = stepDown
+        )
+        Slider(
+            value = clamped.toFloat(),
+            valueRange = min.toFloat()..max.toFloat(),
+            steps = ((max - min) / step) - 1,
+            onValueChange = { raw ->
+                val snapped = ((raw / step.toFloat()).roundToInt() * step).coerceIn(min, max)
+                if (snapped != clamped) {
+                    onScalePercentChange(snapped)
+                }
+            },
+            modifier = Modifier
+                .weight(1f)
+                .height(22.dp),
+            colors = SliderDefaults.colors(
+                thumbColor = GlassPalette.PrismCyan,
+                activeTrackColor = GlassPalette.PrismCyan,
+                inactiveTrackColor = Color.White.copy(alpha = 0.16f)
+            )
+        )
+        ScaleStepButton(
+            label = "+",
+            hitId = "popup:control:scale_up",
+            container = container,
+            onClick = stepUp
+        )
+        Text(
+            text = "$clamped%",
+            color = GlassPalette.TextSecondary,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            modifier = Modifier.width(32.dp)
+        )
+    }
+}
+
+@Composable
+private fun ScaleStepButton(
+    label: String,
+    hitId: String,
+    container: AppContainer,
+    onClick: () -> Unit
+) {
+    DisposableEffect(hitId) {
+        onDispose { container.hitTestRegistry.unregister(hitId) }
+    }
+    Box(
+        modifier = Modifier
+            .size(18.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color.White.copy(alpha = 0.09f))
+            .border(0.5.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(6.dp))
+            .onGloballyPositioned { coords ->
+                val pos = coords.positionOnScreen()
+                container.hitTestRegistry.register(
+                    OverlayHitTarget(
+                        id = hitId,
+                        rect = PixelRect(
+                            pos.x.roundToInt(),
+                            pos.y.roundToInt(),
+                            (pos.x + coords.size.width).roundToInt(),
+                            (pos.y + coords.size.height).roundToInt()
+                        ),
+                        zLayer = AppContainer.Z_POPUP + 2,
+                        hoverContext = HoverContext.CLICKABLE,
+                        onClick = onClick
+                    )
+                )
+            }
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = GlassPalette.TextPrimary,
+            fontSize = 11.sp,
+            lineHeight = 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
         )
     }
 }

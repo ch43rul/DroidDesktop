@@ -62,6 +62,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -162,6 +164,7 @@ class AppContainer(context: Context) {
     private var pendingTrackpadMode: Boolean? = null
     @Volatile
     private var pendingTrackpadTimestampMs: Long = 0L
+    private var lastObservedUiScale: Float = Float.NaN
 
     val tilingCoordinator: AutoTilingCoordinator = AutoTilingCoordinator(
         platformActions = object : TilingPlatformActions {
@@ -171,6 +174,20 @@ class AppContainer(context: Context) {
 
             override fun resizeTask(taskId: Int, bounds: PixelRect) {
                 if (daemonBridge.isReady) {
+                    daemonBridge.resizeTask(taskId, bounds.left, bounds.top, bounds.right, bounds.bottom)
+                }
+            }
+
+            override fun ensureFreeformMode(taskId: Int, bounds: PixelRect) {
+                if (daemonBridge.isReady) {
+                    daemonBridge.setTaskWindowingMode(
+                        taskId,
+                        WINDOWING_MODE_FREEFORM,
+                        bounds.left,
+                        bounds.top,
+                        bounds.right,
+                        bounds.bottom
+                    )
                     daemonBridge.resizeTask(taskId, bounds.left, bounds.top, bounds.right, bounds.bottom)
                 }
             }
@@ -201,7 +218,7 @@ class AppContainer(context: Context) {
                 daemonBridge.getVisibleTasks { tasks ->
                     onResult(
                         tasks.filter {
-                            it.packageName.isNotBlank() && it.packageName != appContext.packageName
+                            it.packageName.isNotBlank() && !isIgnoredSystemTaskPackage(it.packageName)
                         }
                     )
                 }
@@ -222,7 +239,8 @@ class AppContainer(context: Context) {
         initialConstraints = buildConstraints(
             context = appContext,
             widthPx = _currentDisplaySize.value.first,
-            heightPx = _currentDisplaySize.value.second
+            heightPx = _currentDisplaySize.value.second,
+            uiScale = settingsStore.settingsFlow.value.uiScale
         ),
         initialLayoutMode = settingsStore.settingsFlow.value.layoutMode
     )
@@ -380,6 +398,24 @@ class AppContainer(context: Context) {
                 overlayTrackpadController.setAcceleration(settings.pointerAcceleration)
                 overlayTrackpadController.setEdgeScrollStripDp(settings.edgeScrollStripDp)
 
+                val scaleChanged = settings.uiScale != lastObservedUiScale
+                lastObservedUiScale = settings.uiScale
+                taskbarOverlay.updateUiScale(settings.uiScale)
+                cursorOverlay?.setUiScale(settings.uiScale)
+                val constraints = buildConstraints(
+                    context = appContext,
+                    widthPx = _currentDisplaySize.value.first,
+                    heightPx = _currentDisplaySize.value.second,
+                    uiScale = settings.uiScale
+                )
+                if (constraints != tilingCoordinator.constraints.value) {
+                    tilingCoordinator.updateConstraints(constraints)
+                }
+                if (scaleChanged) {
+                    syncTrackpadSafeInsets(appContext, lastOverlayWindowManager)
+                    refreshWindowChromeNow()
+                }
+
                 syncOverlayTrackpadAndCursorState()
                 syncSystemCursorVisibility()
             }
@@ -415,20 +451,33 @@ class AppContainer(context: Context) {
 
         appScope.launch {
             combine(
-                tilingCoordinator.chromeEligibleSlots,
-                tilingCoordinator.allWindows,
-                tilingCoordinator.focusedWindowId,
-                tilingCoordinator.swapPreviewTargetId,
-                shaderEngine.effectivePreset
-            ) { slots, windows, focusedId, swapId, preset ->
-                ChromeSnapshot(slots, windows.associateBy { it.id }, focusedId, swapId, preset)
+                combine(
+                    tilingCoordinator.chromeEligibleSlots,
+                    tilingCoordinator.allWindows,
+                    tilingCoordinator.focusedWindowId,
+                    tilingCoordinator.swapPreviewTargetId,
+                    shaderEngine.effectivePreset
+                ) { slots, windows, focusedId, swapId, preset ->
+                    ChromeSnapshot(
+                        slots = slots,
+                        windowsById = windows.associateBy { it.id },
+                        focusedWindowId = focusedId,
+                        swapPreviewTargetId = swapId,
+                        preset = preset,
+                        uiScale = settingsStore.settingsFlow.value.uiScale
+                    )
+                },
+                settingsStore.settingsFlow.map { it.uiScale }.distinctUntilChanged()
+            ) { snap, uiScale ->
+                snap.copy(uiScale = uiScale)
             }.collect { snap ->
                 windowChromeManager.updateChrome(
                     slots = snap.slots,
                     windowsById = snap.windowsById,
                     focusedWindowId = snap.focusedWindowId,
                     swapPreviewTargetId = snap.swapPreviewTargetId,
-                    qualityPreset = snap.preset
+                    qualityPreset = snap.preset,
+                    uiScale = snap.uiScale
                 )
             }
         }
@@ -552,6 +601,7 @@ class AppContainer(context: Context) {
         overlayTrackpadController.attach(windowManager)
         genieOverlay.attach(windowManager)
         windowChromeManager.attach(windowManager)
+        taskbarOverlay.updateUiScale(settings.uiScale)
         taskbarOverlay.attach(windowManager)
 
         val wizardOpen = _isSetupWizardOpen.value
@@ -584,6 +634,7 @@ class AppContainer(context: Context) {
         inputBridge.syncCursorPosition(cx, cy)
         cursorOverlay?.hide()
         cursorOverlay = LiquidCursorOverlay(hostContext, inputBridge.cursorUiState).also {
+            it.setUiScale(settingsStore.settingsFlow.value.uiScale)
             it.show()
         }
         bringCursorToFront()
@@ -787,7 +838,12 @@ class AppContainer(context: Context) {
         if (sizeChanged) {
             _currentDisplaySize.value = safeW to safeH
         }
-        val constraints = buildConstraints(context, safeW, safeH)
+        val constraints = buildConstraints(
+            context = context,
+            widthPx = safeW,
+            heightPx = safeH,
+            uiScale = settingsStore.settingsFlow.value.uiScale
+        )
         if (sizeChanged || constraints != tilingCoordinator.constraints.value) {
             tilingCoordinator.updateConstraints(constraints)
         }
@@ -803,7 +859,11 @@ class AppContainer(context: Context) {
         val density = context.resources.displayMetrics.density
         val statusBarInset = readStatusBarInsetPx(context, density)
         val navBarBottomPx = FloatingTaskbarOverlay.readSystemNavBarBottomPx(context, windowManager)
-        val taskbarReserved = FloatingTaskbarOverlay.taskbarReservedBottomPx(density, navBarBottomPx)
+        val taskbarReserved = FloatingTaskbarOverlay.taskbarReservedBottomPx(
+            density,
+            navBarBottomPx,
+            settingsStore.settingsFlow.value.uiScale
+        )
         overlayTrackpadController.updateSafeInsets(
             topPx = statusBarInset + (6f * density).roundToInt(),
             bottomPx = taskbarReserved
@@ -982,7 +1042,8 @@ class AppContainer(context: Context) {
             windowsById = tilingCoordinator.allWindows.value.associateBy { it.id },
             focusedWindowId = tilingCoordinator.focusedWindowId.value,
             swapPreviewTargetId = tilingCoordinator.swapPreviewTargetId.value,
-            qualityPreset = shaderEngine.effectivePreset.value
+            qualityPreset = shaderEngine.effectivePreset.value,
+            uiScale = settingsStore.settingsFlow.value.uiScale
         )
     }
 
@@ -1074,21 +1135,21 @@ class AppContainer(context: Context) {
                 title = window.label,
                 actions = listOf(
                     ContextMenuAction(
-                        label = if (window.isMaximized) "Restore Ukuran" else "Maximize",
+                        label = if (window.isMaximized) "Normal" else "Max",
                         icon = if (window.isMaximized) Icons.Rounded.FilterNone else Icons.Rounded.CropSquare,
                         onClick = { tilingCoordinator.toggleMaximizeWindow(windowId) }
                     ),
                     ContextMenuAction(
-                        label = "Minimize",
+                        label = "Min",
                         icon = Icons.Rounded.Remove,
                         onClick = { tilingCoordinator.minimizeWindow(windowId) }
                     ),
                     ContextMenuAction(
-                        label = if (isPinned) "Unpin dari Taskbar" else "Pin ke Taskbar",
+                        label = if (isPinned) "Unpin" else "Pin",
                         onClick = { settingsStore.togglePinPackage(window.packageName) }
                     ),
                     ContextMenuAction(
-                        label = "Tutup Window",
+                        label = "Tutup",
                         icon = Icons.Rounded.Close,
                         isDestructive = true,
                         onClick = { tilingCoordinator.closeWindow(windowId) }
@@ -1098,9 +1159,22 @@ class AppContainer(context: Context) {
         )
     }
 
+    private fun isIgnoredSystemTaskPackage(pkg: String): Boolean {
+        if (pkg == appContext.packageName) return true
+        if (pkg in IGNORED_SYSTEM_TASK_PACKAGES) return true
+        return pkg.contains("screencapture", ignoreCase = true) ||
+            pkg.contains("screenshot", ignoreCase = true)
+    }
+
     private fun launchAppWithBounds(pkg: String, cls: String, bounds: PixelRect) {
         if (daemonBridge.isReady) {
             daemonBridge.launchComponentInFreeform(pkg, cls, bounds.left, bounds.top, bounds.right, bounds.bottom)
+            appScope.launch {
+                delay(350L)
+                tilingCoordinator.syncFromPlatform()
+                delay(600L)
+                tilingCoordinator.syncFromPlatform()
+            }
             return
         }
         val intent = if (cls.isNotBlank()) {
@@ -1153,7 +1227,8 @@ class AppContainer(context: Context) {
         val windowsById: Map<String, ManagedWindow>,
         val focusedWindowId: String?,
         val swapPreviewTargetId: String?,
-        val preset: GlassQualityPreset
+        val preset: GlassQualityPreset,
+        val uiScale: Float
     )
 
     companion object {
@@ -1169,6 +1244,19 @@ class AppContainer(context: Context) {
         private const val DAEMON_TASK_POLL_INTERVAL_MS = 1200L
         private const val UNROUTED_CLICK_TOAST_THROTTLE_MS = 8000L
         private const val PENDING_TRACKPAD_TTL_MS = 500L
+
+        private val IGNORED_SYSTEM_TASK_PACKAGES = setOf(
+            "com.android.systemui",
+            "com.google.android.permissioncontroller",
+            "com.android.permissioncontroller",
+            "com.android.packageinstaller",
+            "com.google.android.packageinstaller",
+            "com.transsion.screencapture",
+            "com.transsion.screenshot",
+            "com.transsion.hilauncher",
+            "com.transsion.XOSLauncher",
+            "com.transsion.smartpanel"
+        )
 
         fun parseKeyboardScale(raw: String): KeyboardScale =
             KeyboardScale.entries.firstOrNull { it.name == raw } ?: KeyboardScale.STANDARD
@@ -1194,17 +1282,31 @@ class AppContainer(context: Context) {
             }
         }
 
-        private fun buildConstraints(context: Context, widthPx: Int, heightPx: Int): LayoutConstraints {
+        private fun buildConstraints(
+            context: Context,
+            widthPx: Int,
+            heightPx: Int,
+            uiScale: Float = SettingsStore.DEFAULT_UI_SCALE_PERCENT / 100f
+        ): LayoutConstraints {
+            val clampedScale = uiScale.coerceIn(
+                SettingsStore.MIN_UI_SCALE_PERCENT / 100f,
+                SettingsStore.MAX_UI_SCALE_PERCENT / 100f
+            )
             val density = context.resources.displayMetrics.density
             val statusBarInset = readStatusBarInsetPx(context, density)
             val navBarBottomPx = FloatingTaskbarOverlay.readSystemNavBarBottomPx(
                 context,
                 context.getSystemService(WindowManager::class.java)
             )
-            val taskbarReserved = FloatingTaskbarOverlay.taskbarReservedBottomPx(density, navBarBottomPx)
-            val titlebarHeight = (26f * density).roundToInt()
-            val gap = (5f * density).roundToInt()
-            val sidePadding = (5f * density).roundToInt()
+            val taskbarReserved = FloatingTaskbarOverlay.taskbarReservedBottomPx(
+                density,
+                navBarBottomPx,
+                clampedScale
+            )
+            val titlebarHeight = (26f * density * clampedScale).roundToInt()
+                .coerceAtLeast((16f * density).roundToInt())
+            val gap = (5f * density * clampedScale).roundToInt().coerceAtLeast(2)
+            val sidePadding = gap
             return LayoutConstraints(
                 displayWidth = widthPx,
                 displayHeight = heightPx,

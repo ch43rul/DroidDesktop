@@ -29,6 +29,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 
@@ -58,6 +59,7 @@ object DroidDesktopDaemonMain {
     private const val DOUBLE_CLICK_GAP_MS = 35L
     private const val LAUNCH_RESIZE_ATTEMPTS = 15
     private const val LAUNCH_RESIZE_POLL_MS = 70L
+    private const val XOS_SETTLE_DELAY_MS = 260L
 
     private val reflectionLock = Any()
     private val inputLock = Any()
@@ -286,6 +288,21 @@ object DroidDesktopDaemonMain {
                     val mode = parts[2].toIntOrNull()
                     if (taskId == null || mode == null) {
                         "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else if (parts.size >= 7) {
+                        val l = parts[3].toIntOrNull()
+                        val t = parts[4].toIntOrNull()
+                        val r = parts[5].toIntOrNull()
+                        val b = parts[6].toIntOrNull()
+                        if (l == null || t == null || r == null || b == null) {
+                            "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                        } else if (r > l && b > t) {
+                            setTaskWindowingMode(taskId, mode, Rect(l, t, r, b))
+                            resizeTask(taskId, l, t, r, b)
+                            DaemonProtocol.RESP_OK to false
+                        } else {
+                            setTaskWindowingMode(taskId, mode)
+                            DaemonProtocol.RESP_OK to false
+                        }
                     } else {
                         setTaskWindowingMode(taskId, mode)
                         DaemonProtocol.RESP_OK to false
@@ -536,12 +553,31 @@ object DroidDesktopDaemonMain {
         // Poll briefly so WindowManager registers the newly launched task before resizing.
         for (attempt in 0 until LAUNCH_RESIZE_ATTEMPTS) {
             val matching = queryRawTasks(MAX_TASKS)
-                .firstOrNull { !it.isHomeOrRecents && it.packageName == pkg }
+                .filter { !it.isHomeOrRecents && it.packageName == pkg }
+                .sortedWith(compareByDescending<TaskSnapshot> { it.isVisible }.thenByDescending { it.taskId })
+                .firstOrNull()
             if (matching != null) {
                 if (matching.windowingMode != WINDOWING_MODE_FREEFORM) {
                     setTaskWindowingMode(matching.taskId, WINDOWING_MODE_FREEFORM, targetBounds)
                 }
                 resizeTask(matching.taskId, left, top, right, bottom)
+
+                // XOS 14 post-animation settle check: re-apply once if WM reverted mode or bounds.
+                SystemClock.sleep(XOS_SETTLE_DELAY_MS)
+                val settled = queryRawTasks(MAX_TASKS).firstOrNull { it.taskId == matching.taskId }
+                if (settled != null) {
+                    val needsMode = settled.windowingMode != WINDOWING_MODE_FREEFORM
+                    val drifted = abs(settled.bounds.left - targetBounds.left) > 12 ||
+                        abs(settled.bounds.top - targetBounds.top) > 12 ||
+                        abs(settled.bounds.right - targetBounds.right) > 12 ||
+                        abs(settled.bounds.bottom - targetBounds.bottom) > 12
+                    if (needsMode || drifted) {
+                        if (needsMode) {
+                            setTaskWindowingMode(settled.taskId, WINDOWING_MODE_FREEFORM, targetBounds)
+                        }
+                        resizeTask(settled.taskId, left, top, right, bottom)
+                    }
+                }
                 return
             }
             if (attempt < LAUNCH_RESIZE_ATTEMPTS - 1) {

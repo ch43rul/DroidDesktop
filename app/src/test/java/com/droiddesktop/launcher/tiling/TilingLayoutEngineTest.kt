@@ -523,4 +523,278 @@ class TilingLayoutEngineTest {
         coordinator.syncFromPlatform()
         assertTrue(coordinator.chromeEligibleSlots.value.isEmpty())
     }
+
+    @Test
+    fun syncFromPlatform_freeformMode_neverShrinksWindowAcrossRepeatedPolls() {
+        val actions = FakeTilingPlatformActions()
+        var nowMs = 2_000L
+        val coordinator = AutoTilingCoordinator(
+            platformActions = actions,
+            initialConstraints = landscape,
+            initialLayoutMode = TilingLayoutMode.FREEFORM,
+            clockMs = { nowMs }
+        )
+        coordinator.setPrivilegedTilingActive(true)
+
+        val app1 = AppInfo("com.example.freeform", "Main", "FreeformApp")
+        coordinator.launchApp(app1)
+
+        val initialSlot = coordinator.activeSlots.value.single()
+        val expectedFull = initialSlot.fullSlotRect
+        val expectedContent = initialSlot.appContentRect
+        assertTrue(expectedFull.height > expectedContent.height)
+
+        // Initial poll attaches taskId=101; clear the bind resize before repeating polls.
+        actions.visibleTasks = listOf(
+            DaemonTaskInfo(
+                taskId = 101,
+                packageName = app1.packageName,
+                bounds = expectedContent,
+                windowingMode = DaemonTaskInfo.WINDOWING_MODE_FREEFORM
+            )
+        )
+        coordinator.syncFromPlatform()
+        actions.resizedTasks.clear()
+
+        // 5 repeated polls reporting Android's appContentRect must never shrink or re-resize.
+        repeat(5) {
+            nowMs += 500L
+            val currentContent = coordinator.activeSlots.value.single().appContentRect
+            actions.visibleTasks = listOf(
+                DaemonTaskInfo(
+                    taskId = 101,
+                    packageName = app1.packageName,
+                    bounds = currentContent,
+                    windowingMode = DaemonTaskInfo.WINDOWING_MODE_FREEFORM
+                )
+            )
+            coordinator.syncFromPlatform()
+            val slot = coordinator.activeSlots.value.single()
+            assertEquals(expectedFull, slot.fullSlotRect)
+            assertEquals(expectedContent, slot.appContentRect)
+            assertTrue("Freeform poll must not trigger resize loop", actions.resizedTasks.isEmpty())
+        }
+    }
+
+    @Test
+    fun syncFromPlatform_tilingMode_enforcesSplitBoundsUpToMaxRetriesWithoutLooping() {
+        val actions = FakeTilingPlatformActions()
+        var nowMs = 3_000L
+        val coordinator = AutoTilingCoordinator(
+            platformActions = actions,
+            initialConstraints = landscape,
+            initialLayoutMode = TilingLayoutMode.ADAPTIVE_MASTER_STACK,
+            clockMs = { nowMs }
+        )
+        coordinator.setPrivilegedTilingActive(true)
+
+        val app1 = AppInfo("com.example.left", "Main", "Left")
+        val app2 = AppInfo("com.example.right", "Main", "Right")
+        coordinator.launchApp(app1)
+        coordinator.launchApp(app2)
+
+        val slots = coordinator.activeSlots.value
+        assertEquals(2, slots.size)
+        val leftSlot = slots[0]
+        val rightSlot = slots[1]
+
+        // Bind both tasks at their proper split bounds first.
+        actions.visibleTasks = listOf(
+            DaemonTaskInfo(201, app1.packageName, leftSlot.appContentRect, DaemonTaskInfo.WINDOWING_MODE_FREEFORM),
+            DaemonTaskInfo(202, app2.packageName, rightSlot.appContentRect, DaemonTaskInfo.WINDOWING_MODE_FREEFORM)
+        )
+        coordinator.syncFromPlatform()
+        actions.resizedTasks.clear()
+
+        // Simulate XOS 14 repeatedly reporting wrong centered bounds for task 202.
+        val wrongCentered = PixelRect(300, 200, 900, 800)
+        actions.visibleTasks = listOf(
+            DaemonTaskInfo(201, app1.packageName, leftSlot.appContentRect, DaemonTaskInfo.WINDOWING_MODE_FREEFORM),
+            DaemonTaskInfo(202, app2.packageName, wrongCentered, DaemonTaskInfo.WINDOWING_MODE_FREEFORM)
+        )
+
+        repeat(5) {
+            nowMs += 500L
+            coordinator.syncFromPlatform()
+        }
+
+        val enforcedForRight = actions.resizedTasks.filter { it.first == 202 }
+        val enforcedForLeft = actions.resizedTasks.filter { it.first == 201 }
+        assertEquals(AutoTilingCoordinator.MAX_SPLIT_ENFORCE_RETRIES, enforcedForRight.size)
+        assertTrue(enforcedForRight.all { it.second == rightSlot.appContentRect })
+        assertTrue(enforcedForLeft.isEmpty())
+    }
+
+    @Test
+    fun launchAndMinimize_focusesRemainingVisibleTiledWindows() {
+        val eventLog = ArrayList<String>()
+        val recordingActions = object : TilingPlatformActions {
+            var visibleTasks: List<DaemonTaskInfo> = emptyList()
+
+            override fun launchFreeform(pkg: String, cls: String, bounds: PixelRect) {
+                eventLog.add("launch:$pkg")
+            }
+
+            override fun resizeTask(taskId: Int, bounds: PixelRect) {
+                eventLog.add("resize:$taskId")
+            }
+
+            override fun focusTask(taskId: Int) {
+                eventLog.add("focus:$taskId")
+            }
+
+            override fun minimizeTask(taskId: Int) {
+                eventLog.add("minimize:$taskId")
+            }
+
+            override fun closeTask(taskId: Int) {
+                eventLog.add("close:$taskId")
+            }
+
+            override fun queryVisibleTasks(onResult: (tasks: List<DaemonTaskInfo>) -> Unit) {
+                onResult(visibleTasks)
+            }
+
+            override fun playGenieOpen(targetRect: PixelRect, iconX: Float, iconY: Float, label: String) = Unit
+
+            override fun playGenieMinimize(sourceRect: PixelRect, iconX: Float, iconY: Float, label: String) = Unit
+
+            override fun onDesktopVisibilityChanged(isDesktopVisible: Boolean) {
+                eventLog.add("desktop:$isDesktopVisible")
+            }
+        }
+
+        var nowMs = 4_000L
+        val coordinator = AutoTilingCoordinator(
+            platformActions = recordingActions,
+            initialConstraints = landscape,
+            initialLayoutMode = TilingLayoutMode.ADAPTIVE_MASTER_STACK,
+            clockMs = { nowMs }
+        )
+        coordinator.setPrivilegedTilingActive(true)
+
+        val app1 = AppInfo("com.example.one", "Main", "One")
+        val app2 = AppInfo("com.example.two", "Main", "Two")
+        val app3 = AppInfo("com.example.three", "Main", "Three")
+
+        coordinator.launchApp(app1)
+        nowMs += 100L
+        recordingActions.visibleTasks = listOf(
+            DaemonTaskInfo(301, app1.packageName, PixelRect(8, 120, 2392, 964), DaemonTaskInfo.WINDOWING_MODE_FREEFORM)
+        )
+        coordinator.syncFromPlatform()
+        eventLog.clear()
+
+        // Launching App2 must focus App1 BEFORE launching App2.
+        coordinator.launchApp(app2)
+        val focusApp1Idx = eventLog.indexOf("focus:301")
+        val launchApp2Idx = eventLog.indexOf("launch:${app2.packageName}")
+        assertTrue("Expected App1 focus before App2 launch: $eventLog", focusApp1Idx >= 0 && launchApp2Idx > focusApp1Idx)
+
+        nowMs += 100L
+        val twoSlots = coordinator.activeSlots.value
+        recordingActions.visibleTasks = listOf(
+            DaemonTaskInfo(301, app1.packageName, twoSlots[0].appContentRect, DaemonTaskInfo.WINDOWING_MODE_FREEFORM),
+            DaemonTaskInfo(302, app2.packageName, twoSlots[1].appContentRect, DaemonTaskInfo.WINDOWING_MODE_FREEFORM)
+        )
+        coordinator.syncFromPlatform()
+        eventLog.clear()
+
+        // Launching App3 focuses App1 then App2 (lastFocusedMs ascending) before launching App3.
+        coordinator.launchApp(app3)
+        val focusCallsBeforeLaunch = eventLog.takeWhile { !it.startsWith("launch:") }.filter { it.startsWith("focus:") }
+        assertEquals(listOf("focus:301", "focus:302"), focusCallsBeforeLaunch)
+
+        nowMs += 100L
+        val threeSlots = coordinator.activeSlots.value
+        recordingActions.visibleTasks = listOf(
+            DaemonTaskInfo(301, app1.packageName, threeSlots[0].appContentRect, DaemonTaskInfo.WINDOWING_MODE_FREEFORM),
+            DaemonTaskInfo(302, app2.packageName, threeSlots[1].appContentRect, DaemonTaskInfo.WINDOWING_MODE_FREEFORM),
+            DaemonTaskInfo(303, app3.packageName, threeSlots[2].appContentRect, DaemonTaskInfo.WINDOWING_MODE_FREEFORM)
+        )
+        coordinator.syncFromPlatform()
+        eventLog.clear()
+
+        // Minimizing App3 re-focuses App1 then App2 (ending on nextFocused without duplicates).
+        coordinator.minimizeWindow(app3.componentKey)
+        val minimizeIdx = eventLog.indexOf("minimize:303")
+        assertTrue(minimizeIdx >= 0)
+        val focusCallsAfterMinimize = eventLog.drop(minimizeIdx + 1).filter { it.startsWith("focus:") }
+        assertEquals(listOf("focus:301", "focus:302"), focusCallsAfterMinimize)
+    }
+
+    @Test
+    fun syncFromPlatform_marksVanishedTaskMinimizedAfterTwoMissingPolls() {
+        val desktopChanges = ArrayList<Boolean>()
+        val actions = object : TilingPlatformActions {
+            var visibleTasks: List<DaemonTaskInfo> = emptyList()
+            val minimizedTaskIds: MutableList<Int> = ArrayList()
+
+            override fun launchFreeform(pkg: String, cls: String, bounds: PixelRect) = Unit
+            override fun resizeTask(taskId: Int, bounds: PixelRect) = Unit
+            override fun focusTask(taskId: Int) = Unit
+            override fun minimizeTask(taskId: Int) {
+                minimizedTaskIds.add(taskId)
+            }
+            override fun closeTask(taskId: Int) = Unit
+            override fun queryVisibleTasks(onResult: (tasks: List<DaemonTaskInfo>) -> Unit) {
+                onResult(visibleTasks)
+            }
+            override fun playGenieOpen(targetRect: PixelRect, iconX: Float, iconY: Float, label: String) = Unit
+            override fun playGenieMinimize(sourceRect: PixelRect, iconX: Float, iconY: Float, label: String) = Unit
+            override fun onDesktopVisibilityChanged(isDesktopVisible: Boolean) {
+                desktopChanges.add(isDesktopVisible)
+            }
+        }
+
+        var nowMs = 6_000L
+        val coordinator = AutoTilingCoordinator(
+            platformActions = actions,
+            initialConstraints = landscape,
+            clockMs = { nowMs }
+        )
+        coordinator.setPrivilegedTilingActive(true)
+
+        val app = AppInfo("com.example.vanish", "Main", "Vanish")
+        coordinator.launchApp(app)
+
+        actions.visibleTasks = listOf(
+            DaemonTaskInfo(401, app.packageName, PixelRect(8, 120, 2392, 964), DaemonTaskInfo.WINDOWING_MODE_FREEFORM)
+        )
+        coordinator.syncFromPlatform()
+        assertEquals(1, coordinator.visibleWindows.value.size)
+        desktopChanges.clear()
+
+        // Missing poll #1: window stays visible.
+        nowMs += 500L
+        actions.visibleTasks = emptyList()
+        coordinator.syncFromPlatform()
+        assertEquals(1, coordinator.visibleWindows.value.size)
+        assertTrue(coordinator.minimizedWindows.value.isEmpty())
+        assertTrue(desktopChanges.isEmpty())
+
+        // Reappearing resets missing count so a single transient miss later won't minimize.
+        nowMs += 500L
+        actions.visibleTasks = listOf(
+            DaemonTaskInfo(401, app.packageName, PixelRect(8, 120, 2392, 964), DaemonTaskInfo.WINDOWING_MODE_FREEFORM)
+        )
+        coordinator.syncFromPlatform()
+        assertEquals(1, coordinator.visibleWindows.value.size)
+
+        // Two consecutive missing polls mark the window minimized without calling minimizeTask.
+        nowMs += 500L
+        actions.visibleTasks = emptyList()
+        coordinator.syncFromPlatform()
+        assertEquals(1, coordinator.visibleWindows.value.size)
+
+        nowMs += 500L
+        coordinator.syncFromPlatform()
+        assertTrue(coordinator.visibleWindows.value.isEmpty())
+        assertEquals(1, coordinator.minimizedWindows.value.size)
+        assertTrue(coordinator.minimizedWindows.value.single().isMinimized)
+        assertTrue(coordinator.activeSlots.value.isEmpty())
+        assertNull(coordinator.focusedWindowId.value)
+        assertTrue(actions.minimizedTaskIds.isEmpty())
+        assertEquals(listOf(true), desktopChanges)
+    }
 }

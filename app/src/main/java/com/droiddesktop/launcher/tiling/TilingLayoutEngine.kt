@@ -165,15 +165,15 @@ object TilingLayoutEngine {
         if (usableArea.isEmpty()) return usableArea
 
         val isLandscape = constraints.displayWidth >= constraints.displayHeight
-        val widthRatio = if (isLandscape) 0.56f else 0.84f
-        val heightRatio = if (isLandscape) 0.72f else 0.48f
+        val widthRatio = if (isLandscape) 0.56f else 0.86f
+        val heightRatio = if (isLandscape) 0.74f else 0.46f
 
         val windowW = (usableArea.width * widthRatio).roundToInt()
             .coerceIn(min(DEFAULT_MIN_FREEFORM_WIDTH, usableArea.width), usableArea.width)
         val windowH = (usableArea.height * heightRatio).roundToInt()
             .coerceIn(min(DEFAULT_MIN_FREEFORM_HEIGHT, usableArea.height), usableArea.height)
 
-        val baseStep = max(24, constraints.titlebarHeightPx / 2).coerceAtMost(48)
+        val baseStep = max(56, constraints.titlebarHeightPx).coerceAtMost(96)
         val maxOffsetX = ((usableArea.width - windowW) / 2).coerceAtLeast(0)
         val maxOffsetY = ((usableArea.height - windowH) / 2).coerceAtLeast(0)
         val centerOffset = index - (totalCount.coerceAtLeast(1) - 1) * 0.5f
