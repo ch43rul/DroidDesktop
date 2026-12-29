@@ -26,8 +26,8 @@ data class PixelRect(
     val right: Int,
     val bottom: Int
 ) {
-    val width: Int get() = (right - left).coerceAtLeast(0)
-    val height: Int get() = (bottom - top).coerceAtLeast(0)
+    val width: Int get() = (right.toLong() - left.toLong()).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+    val height: Int get() = (bottom.toLong() - top.toLong()).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
     val centerX: Float get() = left + width * 0.5f
     val centerY: Float get() = top + height * 0.5f
 
@@ -35,7 +35,8 @@ data class PixelRect(
         x >= left && x <= right && y >= top && y <= bottom
 
     fun intersects(other: PixelRect): Boolean =
-        left < other.right && right > other.left && top < other.bottom && bottom > other.top
+        !isEmpty() && !other.isEmpty() &&
+            left < other.right && right > other.left && top < other.bottom && bottom > other.top
 
     fun isEmpty(): Boolean = width <= 0 || height <= 0
 }
@@ -79,6 +80,17 @@ data class OpenWindowPlan(
 )
 
 /**
+ * Safe insets for all four screen edges combining `statusBars()`, `navigationBars()`,
+ * and `displayCutout()` (excluding IME).
+ */
+data class SystemSafeInsets(
+    val left: Int = 0,
+    val top: Int = 0,
+    val right: Int = 0,
+    val bottom: Int = 0
+)
+
+/**
  * Geometry constraints fed into the pure layout solver.
  */
 data class LayoutConstraints(
@@ -88,5 +100,10 @@ data class LayoutConstraints(
     val taskbarReservedBottomPx: Int,
     val titlebarHeightPx: Int,
     val gapPx: Int,
-    val sidePaddingPx: Int = gapPx
+    val sidePaddingPx: Int = gapPx,
+    val leftInsetPx: Int = 0,
+    val rightInsetPx: Int = 0,
+    val bottomInsetPx: Int = 0,
+    val minTileWidthPx: Int = TilingLayoutEngine.DEFAULT_MIN_FREEFORM_WIDTH,
+    val minTileHeightPx: Int = TilingLayoutEngine.DEFAULT_MIN_FREEFORM_HEIGHT
 )

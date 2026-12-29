@@ -35,19 +35,33 @@ import androidx.compose.ui.unit.dp
 import com.droiddesktop.launcher.ui.theme.GlassPalette
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+
+private class LiquidGlassDrawCache {
+    var preset: GlassQualityPreset? = null
+    var widthPx: Float = -1f
+    var heightPx: Float = -1f
+    var cornerPx: Float = -1f
+    var tintArgb: Int = 0
+    var qTiltX: Int = Int.MIN_VALUE
+    var qTiltY: Int = Int.MIN_VALUE
+    var qCursorX: Int = Int.MIN_VALUE
+    var qCursorY: Int = Int.MIN_VALUE
+    var cachedEffect: RenderEffect? = null
+    var cachedSheen: LinearGradient? = null
+    var sheenTiltX: Int = Int.MIN_VALUE
+    var sheenTiltY: Int = Int.MIN_VALUE
+    var sheenW: Float = -1f
+    var sheenH: Float = -1f
+}
 
 /**
- * Applies DroidDesktop's optical Liquid Glass surface treatment:
- * - **Ultra**: `REFRACTION_DISPERSION_7BAND_AGSL` chained over Gaussian frost blur.
- * - **Balanced**: `REFRACTION_DISPERSION_3BAND_AGSL` chained over Gaussian frost blur.
- * - **Eco**: fast Gaussian frost blur without heavy dispersion passes.
- * - **Live Fresnel specular rim**: reacts continuously to both gyroscope tilt and cursor spotlight
- *   from [shaderEngine].
+ * Applies DroidDesktop's optical Liquid Glass surface treatment without triggering Compose
+ * recompositions on high-frequency cursor or gyroscope updates.
  *
- * By default ([applyContentEffect] = `false`), the blur + Snell refraction `RenderEffect` runs on
- * an internal hardware backdrop `RenderNode` behind child composables so text and icons remain
- * razor sharp. Pass `applyContentEffect = true` only on decorative backing layers with no text
- * to apply the chained `RenderEffect` directly via `graphicsLayer`.
+ * Reads `shaderEngine.cursorPosition.value` and `shaderEngine.tiltVector.value` strictly inside
+ * the draw phase and caches `RenderEffect` and `LinearGradient` instances by geometry and
+ * quantized tilt/cursor state.
  */
 fun Modifier.liquidGlass(
     shaderEngine: LiquidGlassShaderEngine = LiquidGlassShaderEngine.shared,
@@ -60,8 +74,6 @@ fun Modifier.liquidGlass(
 ): Modifier = composed {
     val enginePreset by shaderEngine.effectivePreset.collectAsState()
     val effectivePreset = presetOverride ?: enginePreset
-    val cursorPos by shaderEngine.cursorPosition.collectAsState()
-    val tilt by shaderEngine.tiltVector.collectAsState()
 
     val optical = remember(effectivePreset) { LiquidGlassMath.opticalParamsFor(effectivePreset) }
     val density = LocalDensity.current
@@ -78,29 +90,12 @@ fun Modifier.liquidGlass(
     val sheenPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG) }
     val fresnelPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG) }
     val rectBuffer = remember { RectF() }
+    val drawCache = remember { LiquidGlassDrawCache() }
 
     DisposableEffect(backdropNode) {
         onDispose {
             runCatching { backdropNode.discardDisplayList() }
         }
-    }
-
-    val contentRenderEffect = if (applyContentEffect && layerWidth > 0 && layerHeight > 0) {
-        val localCursor = Offset(cursorPos.x - screenOrigin.x, cursorPos.y - screenOrigin.y)
-        val hasCursor = cursorPos != Offset.Zero
-        buildGlassRenderEffect(
-            shaderEngine = shaderEngine,
-            preset = effectivePreset,
-            optical = optical,
-            width = layerWidth.toFloat(),
-            height = layerHeight.toFloat(),
-            cornerPx = cornerPx,
-            tintColor = tintColor,
-            tilt = tilt,
-            localCursor = if (hasCursor) localCursor else Offset(layerWidth * 0.5f, layerHeight * 0.5f)
-        )?.asComposeRenderEffect()
-    } else {
-        null
     }
 
     this
@@ -123,8 +118,27 @@ fun Modifier.liquidGlass(
                 this.ambientShadowColor = Color(0x66020814)
                 this.spotShadowColor = Color(0x883CA8FF)
             }
-            if (applyContentEffect) {
-                this.renderEffect = contentRenderEffect
+            if (applyContentEffect && layerWidth > 0 && layerHeight > 0) {
+                val cursorPos = shaderEngine.cursorPosition.value
+                val tilt = shaderEngine.tiltVector.value
+                val hasCursor = cursorPos != Offset.Zero
+                val safeCursor = if (hasCursor) {
+                    Offset(cursorPos.x - screenOrigin.x, cursorPos.y - screenOrigin.y)
+                } else {
+                    Offset(layerWidth * 0.5f, layerHeight * 0.5f)
+                }
+                this.renderEffect = getOrBuildCachedRenderEffect(
+                    cache = drawCache,
+                    shaderEngine = shaderEngine,
+                    preset = effectivePreset,
+                    optical = optical,
+                    width = layerWidth.toFloat(),
+                    height = layerHeight.toFloat(),
+                    cornerPx = cornerPx,
+                    tintColor = tintColor,
+                    tilt = tilt,
+                    localCursor = safeCursor
+                )?.asComposeRenderEffect()
             }
         }
         .drawWithContent {
@@ -135,15 +149,22 @@ fun Modifier.liquidGlass(
                 return@drawWithContent
             }
 
+            // Read hot optical inputs strictly in draw phase (zero recomposition overhead).
+            val cursorPos = shaderEngine.cursorPosition.value
+            val tilt = shaderEngine.tiltVector.value
             val clampedRadius = min(cornerPx, min(w, h) * 0.5f)
-            val localCursor = Offset(cursorPos.x - screenOrigin.x, cursorPos.y - screenOrigin.y)
             val hasCursor = cursorPos != Offset.Zero
-            val safeCursor = if (hasCursor) localCursor else Offset(w * 0.5f, h * 0.5f)
+            val safeCursor = if (hasCursor) {
+                Offset(cursorPos.x - screenOrigin.x, cursorPos.y - screenOrigin.y)
+            } else {
+                Offset(w * 0.5f, h * 0.5f)
+            }
 
             if (!applyContentEffect) {
                 val nativeCanvas = drawContext.canvas.nativeCanvas
                 if (nativeCanvas.isHardwareAccelerated) {
-                    val effect = buildGlassRenderEffect(
+                    val effect = getOrBuildCachedRenderEffect(
+                        cache = drawCache,
                         shaderEngine = shaderEngine,
                         preset = effectivePreset,
                         optical = optical,
@@ -160,6 +181,7 @@ fun Modifier.liquidGlass(
                     val rec = backdropNode.beginRecording(iw, ih)
                     try {
                         drawOpticalSubstrate(
+                            cache = drawCache,
                             canvas = rec,
                             rect = rectBuffer,
                             width = w,
@@ -182,7 +204,6 @@ fun Modifier.liquidGlass(
                     )
                 }
             } else {
-                // Backing fill so refracting an empty Box still reveals optical glass tint.
                 drawRoundRect(
                     color = tintColor,
                     cornerRadius = CornerRadius(clampedRadius, clampedRadius)
@@ -191,7 +212,6 @@ fun Modifier.liquidGlass(
 
             drawContent()
 
-            // Live Schlick Fresnel specular rim reacting to gyroscope tilt + cursor spotlight.
             val nativeCanvas = drawContext.canvas.nativeCanvas
             val fresnelShader = if (
                 effectivePreset != GlassQualityPreset.ECO &&
@@ -252,6 +272,61 @@ fun applyCrossWindowBlur(params: WindowManager.LayoutParams, blurRadiusPx: Int) 
     }
 }
 
+private fun getOrBuildCachedRenderEffect(
+    cache: LiquidGlassDrawCache,
+    shaderEngine: LiquidGlassShaderEngine,
+    preset: GlassQualityPreset,
+    optical: GlassOpticalParams,
+    width: Float,
+    height: Float,
+    cornerPx: Float,
+    tintColor: Color,
+    tilt: Pair<Float, Float>,
+    localCursor: Offset
+): RenderEffect? {
+    val tintArgb = tintColor.toArgb()
+    val qTiltX = (tilt.first * 20f).roundToInt()
+    val qTiltY = (tilt.second * 20f).roundToInt()
+    val qCursorX = (localCursor.x / 16f).roundToInt()
+    val qCursorY = (localCursor.y / 16f).roundToInt()
+
+    if (cache.preset == preset &&
+        cache.widthPx == width &&
+        cache.heightPx == height &&
+        cache.cornerPx == cornerPx &&
+        cache.tintArgb == tintArgb &&
+        cache.qTiltX == qTiltX &&
+        cache.qTiltY == qTiltY &&
+        (preset == GlassQualityPreset.ECO || (cache.qCursorX == qCursorX && cache.qCursorY == qCursorY)) &&
+        cache.cachedEffect != null
+    ) {
+        return cache.cachedEffect
+    }
+
+    val built = buildGlassRenderEffect(
+        shaderEngine = shaderEngine,
+        preset = preset,
+        optical = optical,
+        width = width,
+        height = height,
+        cornerPx = cornerPx,
+        tintColor = tintColor,
+        tilt = (qTiltX / 20f) to (qTiltY / 20f),
+        localCursor = Offset(qCursorX * 16f, qCursorY * 16f)
+    )
+    cache.preset = preset
+    cache.widthPx = width
+    cache.heightPx = height
+    cache.cornerPx = cornerPx
+    cache.tintArgb = tintArgb
+    cache.qTiltX = qTiltX
+    cache.qTiltY = qTiltY
+    cache.qCursorX = qCursorX
+    cache.qCursorY = qCursorY
+    cache.cachedEffect = built
+    return built
+}
+
 private fun buildGlassRenderEffect(
     shaderEngine: LiquidGlassShaderEngine,
     preset: GlassQualityPreset,
@@ -310,6 +385,7 @@ private fun buildGlassRenderEffect(
 }
 
 private fun drawOpticalSubstrate(
+    cache: LiquidGlassDrawCache,
     canvas: android.graphics.Canvas,
     rect: RectF,
     width: Float,
@@ -325,23 +401,35 @@ private fun drawOpticalSubstrate(
     basePaint.color = tintColor.copy(alpha = (tintColor.alpha + 0.16f).coerceAtMost(0.92f)).toArgb()
     canvas.drawRoundRect(rect, cornerPx, cornerPx, basePaint)
 
-    // Subtle internal caustic band so blur + 7-band/3-band Snell refraction disperse real gradients.
-    val shiftX = tilt.first * width * 0.18f
-    val shiftY = tilt.second * height * 0.18f
-    sheenPaint.shader = LinearGradient(
-        shiftX,
-        shiftY,
-        width + shiftX,
-        height + shiftY,
-        intArrayOf(
-            GlassPalette.PrismCyan.copy(alpha = 0.24f).toArgb(),
-            GlassPalette.GlassSurfaceElevated.copy(alpha = 0.14f).toArgb(),
-            GlassPalette.PrismViolet.copy(alpha = 0.20f).toArgb(),
-            Color.Transparent.toArgb()
-        ),
-        floatArrayOf(0f, 0.34f, 0.72f, 1f),
-        Shader.TileMode.CLAMP
-    )
+    val qTiltX = (tilt.first * 20f).roundToInt()
+    val qTiltY = (tilt.second * 20f).roundToInt()
+    var grad = cache.cachedSheen
+    if (grad == null || cache.sheenTiltX != qTiltX || cache.sheenTiltY != qTiltY ||
+        cache.sheenW != width || cache.sheenH != height
+    ) {
+        val shiftX = (qTiltX / 20f) * width * 0.18f
+        val shiftY = (qTiltY / 20f) * height * 0.18f
+        grad = LinearGradient(
+            shiftX,
+            shiftY,
+            width + shiftX,
+            height + shiftY,
+            intArrayOf(
+                GlassPalette.PrismCyan.copy(alpha = 0.24f).toArgb(),
+                GlassPalette.GlassSurfaceElevated.copy(alpha = 0.14f).toArgb(),
+                GlassPalette.PrismViolet.copy(alpha = 0.20f).toArgb(),
+                Color.Transparent.toArgb()
+            ),
+            floatArrayOf(0f, 0.34f, 0.72f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        cache.cachedSheen = grad
+        cache.sheenTiltX = qTiltX
+        cache.sheenTiltY = qTiltY
+        cache.sheenW = width
+        cache.sheenH = height
+    }
+    sheenPaint.shader = grad
     canvas.drawRoundRect(rect, cornerPx, cornerPx, sheenPaint)
 }
 

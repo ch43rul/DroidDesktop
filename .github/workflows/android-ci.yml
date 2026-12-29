@@ -17,6 +17,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -27,26 +29,45 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Make gradlew executable
-        run: chmod +x gradlew
+      - name: Make scripts executable
+        run: chmod +x gradlew scripts/check_invariants.sh
 
-      - name: Run unit tests and build APKs
-        run: ./gradlew testDebugUnitTest assembleDebug assembleRelease --stacktrace
+      - name: Run unit tests, lint, and build APKs
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --stacktrace
 
-      - name: Prepare versioned APK filenames
+      - name: Verify regression invariants
+        run: bash scripts/check_invariants.sh
+
+      - name: Prepare versioned APK filenames and test summary
         id: apks
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="v0.1.0-alpha"
+            VER_NAME="$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')"
+            TAG="v${VER_NAME}"
           fi
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk "dist/DroidDesktop-${TAG}-release.apk"
           cp app/build/outputs/apk/debug/app-debug.apk "dist/DroidDesktop-${TAG}-debug.apk"
+          TEST_SUMMARY="$(python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          files = glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml")
+          total = failed = errors = skipped = 0
+          for f in files:
+              root = ET.parse(f).getroot()
+              total += int(root.attrib.get("tests", 0))
+              failed += int(root.attrib.get("failures", 0))
+              errors += int(root.attrib.get("errors", 0))
+              skipped += int(root.attrib.get("skipped", 0))
+          print(f"{total - failed - errors - skipped} / {total}")
+          PY
+          )"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "tests=${TEST_SUMMARY}" >> "${GITHUB_OUTPUT}"
           echo "rel_sha=$(sha256sum "dist/DroidDesktop-${TAG}-release.apk" | awk '{print $1}')" >> "${GITHUB_OUTPUT}"
           echo "dbg_sha=$(sha256sum "dist/DroidDesktop-${TAG}-debug.apk" | awk '{print $1}')" >> "${GITHUB_OUTPUT}"
+          echo "rel_bytes=$(wc -c < "dist/DroidDesktop-${TAG}-release.apk" | tr -d ' ')" >> "${GITHUB_OUTPUT}"
           ls -lh dist/
 
       - name: Upload Release APK artifact (R8)
@@ -68,31 +89,26 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.apks.outputs.tag }}
+          TESTS: ${{ steps.apks.outputs.tests }}
           REL_SHA: ${{ steps.apks.outputs.rel_sha }}
           DBG_SHA: ${{ steps.apks.outputs.dbg_sha }}
+          REL_BYTES: ${{ steps.apks.outputs.rel_bytes }}
         run: |
           REL_APK="dist/DroidDesktop-${TAG}-release.apk"
           DBG_APK="dist/DroidDesktop-${TAG}-debug.apk"
           cat <<EOF > release_notes.md
-          Native Android 13+ Kotlin + Jetpack Compose + AGSL **Liquid Glass** desktop-mode launcher (no Linux, no Rust/JNI).
+          Native Android 13+ Kotlin + Jetpack Compose + AGSL **Liquid Glass** desktop-mode launcher (no Linux, no Shizuku, no AccessibilityService).
 
           ### Downloads
-          - **Recommended (R8 Release, compact & signed):** \`DroidDesktop-${TAG}-release.apk\`
+          - **Release APK (R8, compact & signed):** \`DroidDesktop-${TAG}-release.apk\` (${REL_BYTES} bytes)
             - SHA-256: \`${REL_SHA}\`
           - **Debug APK:** \`DroidDesktop-${TAG}-debug.apk\`
             - SHA-256: \`${DBG_SHA}\`
 
           ### Verification
-          - Unit Tests: **43 / 43 passing** (\`testDebugUnitTest\`)
-          - Launcher Icons: Adaptive \`v26\`/\`v33\` + raster PNG (\`mdpi\`–\`xxxhdpi\`)
-          - Branch separation: \`main\` = pure **DroidDesktop** Liquid Glass Launcher; \`canva-lite\` = **CanvaLite** archive
-
-          ### Install Note (Google Play Protect)
-          Because sideloaded apps declaring \`BIND_ACCESSIBILITY_SERVICE\` trigger Google Play Protect Enhanced Fraud Protection in Indonesia, install via:
-          \`\`\`bash
-          adb install DroidDesktop-${TAG}-release.apk
-          \`\`\`
-          (or via Shizuku / *Install with Options*, or temporarily disable Play Protect scan, install, then re-enable Play Protect).
+          - Unit Tests: **${TESTS} passing** (\`testDebugUnitTest\`)
+          - Lint: \`lintDebug\` passed
+          - Invariants: \`scripts/check_invariants.sh\` passed
           EOF
 
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
@@ -101,6 +117,6 @@ jobs:
           else
             gh release create "${TAG}" "${REL_APK}" "${DBG_APK}" \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "DroidDesktop ${TAG} (Liquid Glass Launcher)" \
+              --title "DroidDesktop ${TAG}" \
               --notes-file release_notes.md
           fi

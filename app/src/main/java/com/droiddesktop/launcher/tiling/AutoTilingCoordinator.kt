@@ -96,6 +96,9 @@ class AutoTilingCoordinator(
     private val _swapPreviewTargetId = MutableStateFlow<String?>(null)
     val swapPreviewTargetId: StateFlow<String?> = _swapPreviewTargetId.asStateFlow()
 
+    private val _platformZOrderTaskIds = MutableStateFlow<List<Int>>(emptyList())
+    val platformZOrderTaskIds: StateFlow<List<Int>> = _platformZOrderTaskIds.asStateFlow()
+
     fun setPrivilegedTilingActive(active: Boolean) {
         synchronized(lock) {
             if (_isPrivilegedTilingActive.value == active) return
@@ -686,7 +689,12 @@ class AutoTilingCoordinator(
                 right = baseBounds.right + dx,
                 bottom = baseBounds.bottom + dy
             )
-            val clamped = TilingLayoutEngine.clampToUsableArea(shifted, usableArea)
+            val clamped = TilingLayoutEngine.clampToUsableArea(
+                rect = shifted,
+                usableArea = usableArea,
+                minWidth = currentConstraints.minTileWidthPx,
+                minHeight = currentConstraints.minTileHeightPx
+            )
 
             val mutable = windows.toMutableList()
             mutable[targetIdx] = target.copy(freeformBounds = clamped)
@@ -702,7 +710,7 @@ class AutoTilingCoordinator(
         return resultSlot
     }
 
-    fun setWindowDragging(windowId: String, dragging: Boolean) {
+    fun setWindowDragging(windowId: String, dragging: Boolean, commitFinalResize: Boolean = true) {
         var finalResize: (() -> Unit)? = null
         synchronized(lock) {
             if (dragging) {
@@ -714,14 +722,122 @@ class AutoTilingCoordinator(
                 if (window != null && window.taskId >= 0) {
                     enforcedBoundsRetries.remove(window.taskId)
                 }
-                val slot = _activeSlots.value.find { it.windowId == windowId }
-                if (slot != null && slot.taskId >= 0) {
-                    enforcedBoundsRetries.remove(slot.taskId)
-                    finalResize = { platformActions.resizeTask(slot.taskId, slot.appContentRect) }
+                if (commitFinalResize) {
+                    val slot = _activeSlots.value.find { it.windowId == windowId }
+                    if (slot != null && slot.taskId >= 0) {
+                        enforcedBoundsRetries.remove(slot.taskId)
+                        finalResize = { platformActions.resizeTask(slot.taskId, slot.appContentRect) }
+                    }
                 }
             }
         }
         finalResize?.invoke()
+    }
+
+    fun commitFreeformBounds(
+        windowId: String,
+        bounds: PixelRect,
+        focusAfter: Boolean = true
+    ): TileSlot? {
+        val actions = ArrayList<() -> Unit>()
+        val resultSlot: TileSlot?
+        synchronized(lock) {
+            val targetIdx = windows.indexOfFirst { it.id == windowId && !it.isMinimized }
+            if (targetIdx < 0) return null
+            val target = windows[targetIdx]
+            val currentConstraints = _constraints.value
+            val usableArea = TilingLayoutEngine.computeUsableArea(currentConstraints)
+            val clamped = ResizeMath.clampRectToSafeArea(
+                rect = bounds,
+                safeArea = usableArea,
+                minWidth = currentConstraints.minTileWidthPx,
+                minHeight = currentConstraints.minTileHeightPx
+            )
+            val now = if (focusAfter) nextTimestampLocked() else target.lastFocusedMs
+            val mutable = windows.toMutableList()
+            mutable[targetIdx] = target.copy(
+                freeformBounds = clamped,
+                isMaximized = false,
+                lastFocusedMs = now
+            )
+            windows = mutable
+            if (focusAfter) {
+                _focusedWindowId.value = windowId
+                missingPollCounts.remove(windowId)
+                lastMissingPollTimeMs.remove(windowId)
+            }
+            val newSlots = publishLocked()
+            val slot = newSlots.find { it.windowId == windowId }
+            if (slot != null && slot.taskId >= 0) {
+                enforcedBoundsRetries.remove(slot.taskId)
+                actions.add { platformActions.resizeTask(slot.taskId, slot.appContentRect) }
+                if (focusAfter) {
+                    actions.add { platformActions.focusTask(slot.taskId) }
+                }
+            }
+            resultSlot = slot
+        }
+        actions.forEach { it() }
+        return resultSlot
+    }
+
+    fun convertToFreeformAndCommitBounds(windowId: String, bounds: PixelRect): TileSlot? {
+        val actions = ArrayList<() -> Unit>()
+        val resultSlot: TileSlot?
+        synchronized(lock) {
+            val targetExists = windows.any { it.id == windowId && !it.isMinimized }
+            if (!targetExists) return null
+
+            val prevSlotsById = _activeSlots.value.associateBy { it.windowId }
+            val currentConstraints = _constraints.value
+            val usableArea = TilingLayoutEngine.computeUsableArea(currentConstraints)
+            val clampedTarget = ResizeMath.clampRectToSafeArea(
+                rect = bounds,
+                safeArea = usableArea,
+                minWidth = currentConstraints.minTileWidthPx,
+                minHeight = currentConstraints.minTileHeightPx
+            )
+            val now = nextTimestampLocked()
+
+            windows = windows.map { w ->
+                when {
+                    w.id == windowId -> w.copy(
+                        freeformBounds = clampedTarget,
+                        isMaximized = false,
+                        lastFocusedMs = now
+                    )
+                    !w.isMinimized -> {
+                        val snapshot = prevSlotsById[w.id]?.fullSlotRect ?: w.freeformBounds
+                        w.copy(
+                            freeformBounds = snapshot,
+                            isMaximized = false
+                        )
+                    }
+                    else -> w
+                }
+            }
+            _layoutMode.value = TilingLayoutMode.FREEFORM
+            _focusedWindowId.value = windowId
+            missingPollCounts.remove(windowId)
+            lastMissingPollTimeMs.remove(windowId)
+
+            val newSlots = publishLocked()
+            val targetSlot = newSlots.find { it.windowId == windowId }
+            for (slot in newSlots) {
+                if (slot.taskId < 0) continue
+                val prev = prevSlotsById[slot.windowId]
+                if (slot.windowId == windowId || prev == null || prev.appContentRect != slot.appContentRect) {
+                    enforcedBoundsRetries.remove(slot.taskId)
+                    actions.add { platformActions.resizeTask(slot.taskId, slot.appContentRect) }
+                }
+            }
+            if (targetSlot != null && targetSlot.taskId >= 0) {
+                actions.add { platformActions.focusTask(targetSlot.taskId) }
+            }
+            resultSlot = targetSlot
+        }
+        actions.forEach { it() }
+        return resultSlot
     }
 
     fun setFreeformPosition(windowId: String, left: Int, top: Int): TileSlot? {
@@ -751,7 +867,12 @@ class AutoTilingCoordinator(
                 right = left + baseBounds.width,
                 bottom = top + baseBounds.height
             )
-            val clamped = TilingLayoutEngine.clampToUsableArea(positioned, usableArea)
+            val clamped = TilingLayoutEngine.clampToUsableArea(
+                rect = positioned,
+                usableArea = usableArea,
+                minWidth = currentConstraints.minTileWidthPx,
+                minHeight = currentConstraints.minTileHeightPx
+            )
 
             val mutable = windows.toMutableList()
             mutable[targetIdx] = target.copy(freeformBounds = clamped)
@@ -897,6 +1018,9 @@ class AutoTilingCoordinator(
                 val enqueuedResizeTaskIds = HashSet<Int>()
 
                 if (tasks.isEmpty()) {
+                    if (_platformZOrderTaskIds.value.isNotEmpty()) {
+                        _platformZOrderTaskIds.value = emptyList()
+                    }
                     if (confirmedFreeformTaskIds.isNotEmpty() || rejectedFullscreenTaskIds.isNotEmpty()) {
                         confirmedFreeformTaskIds.clear()
                         rejectedFullscreenTaskIds.clear()
@@ -923,6 +1047,19 @@ class AutoTilingCoordinator(
                         publishLocked()
                     }
                 } else {
+                    val orderedTaskIds = tasks.withIndex()
+                        .filter { it.value.taskId >= 0 && it.value.packageName.isNotBlank() }
+                        .sortedWith(
+                            compareByDescending<IndexedValue<DaemonTaskInfo>> { it.value.isFocused }
+                                .thenBy { it.value.zOrderIndex }
+                                .thenBy { it.index }
+                        )
+                        .map { it.value.taskId }
+                        .distinct()
+                    if (_platformZOrderTaskIds.value != orderedTaskIds) {
+                        _platformZOrderTaskIds.value = orderedTaskIds
+                        chromeStateChanged = true
+                    }
                     val c = _constraints.value
 
                     for (info in tasks) {
@@ -1011,6 +1148,23 @@ class AutoTilingCoordinator(
                     val vanishedChanged = reconcileVanishedTasksLocked(seenTaskIds)
                     if (vanishedChanged) {
                         changed = true
+                    }
+
+                    val platformFocusedTaskId = tasks
+                        .filter { it.isFocused && it.taskId >= 0 }
+                        .minByOrNull { it.zOrderIndex }
+                        ?.taskId
+                    if (platformFocusedTaskId != null) {
+                        val focusedWin = windows.firstOrNull {
+                            !it.isMinimized && it.taskId == platformFocusedTaskId
+                        }
+                        if (focusedWin != null &&
+                            focusedWin.id !in activelyDraggingWindowIds &&
+                            _focusedWindowId.value != focusedWin.id
+                        ) {
+                            _focusedWindowId.value = focusedWin.id
+                            chromeStateChanged = true
+                        }
                     }
 
                     val newSlots = if (changed) {
@@ -1288,7 +1442,8 @@ class AutoTilingCoordinator(
 
     private fun defaultDockCenterLocked(): Pair<Float, Float> {
         val c = _constraints.value
-        val x = c.displayWidth * 0.5f
+        val usable = TilingLayoutEngine.computeUsableArea(c)
+        val x = usable.centerX
         val y = (c.displayHeight - c.taskbarReservedBottomPx * 0.5f).coerceAtLeast(0f)
         return x to y
     }

@@ -1,55 +1,25 @@
 package com.droiddesktop.launcher.shader
 
 import android.content.Context
-import android.graphics.LinearGradient
+import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RectF
-import android.graphics.RenderEffect
-import android.graphics.RenderNode
-import android.graphics.Shader
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.ComposeView
 import com.droiddesktop.launcher.tiling.PixelRect
-import com.droiddesktop.launcher.ui.OverlayLifecycleOwner
-import com.droiddesktop.launcher.ui.theme.GlassPalette
-import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.PI
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.sin
 
 /**
- * Non-touchable full-screen [WindowManager] overlay rendering DroidDesktop's 165ms curved
- * Bezier Genie funnel animation for window open and minimize transitions.
+ * Non-touchable full-screen native Canvas overlay rendering a crisp 80ms frame-synced
+ * Caustic Bloom rim & taskbar anchor pulse aligned directly to real window bounds.
  *
- * Uses [LiquidGlassMath.evaluateGenieCurve] paired with [LiquidGlassShaders.GENIE_WARP_AGSL]
- * shimmer and caustic edge glow in ULTRA/BALANCED tiers, and cleanly skips the shader pass
- * in [GlassQualityPreset.ECO].
+ * Replaces the previous 165ms ComposeView/RenderNode/GENIE_WARP_AGSL faux card to eliminate
+ * compositor stutter and stay well below the 90ms transition ceiling with zero allocations
+ * inside [onDraw].
  */
 class GenieEffectOverlay(
     private val context: Context,
@@ -57,31 +27,22 @@ class GenieEffectOverlay(
     private val onShown: (() -> Unit)? = null
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val nonceGen = AtomicLong(1L)
-    private val activeAnimations = mutableStateListOf<GenieRequest>()
-
     private var windowManager: WindowManager? = null
-    private var composeView: ComposeView? = null
-    private var lifecycleOwner: OverlayLifecycleOwner? = null
-    private var isAttached = false
+    private var bloomView: CausticBloomView? = null
 
     fun attach(windowManager: WindowManager) {
         runOnMain {
-            if (isAttached) {
-                detachInternal()
+            if (this.windowManager === windowManager && bloomView != null) {
+                return@runOnMain
             }
+            detachInternal()
             this.windowManager = windowManager
-            val owner = OverlayLifecycleOwner()
-            val view = ComposeView(context).apply {
+
+            val view = CausticBloomView(context, shaderEngine).apply {
+                isClickable = false
+                isFocusable = false
+                isFocusableInTouchMode = false
                 visibility = View.GONE
-                setContent {
-                    GenieOverlayContent(
-                        requests = activeAnimations,
-                        shaderEngine = shaderEngine,
-                        onRequestCompleted = { request -> completeRequest(request) },
-                        onAllIdle = { hideOverlayIfIdle() }
-                    )
-                }
             }
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -90,27 +51,24 @@ class GenieEffectOverlay(
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.TOP or Gravity.START
+                gravity = Gravity.TOP or Gravity.LEFT
+                windowAnimations = 0
                 layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                title = "DroidDesktopGenieOverlay"
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                title = "DroidDesktopCausticBloom"
             }
 
-            owner.attachTo(view)
             val added = runCatching {
                 windowManager.addView(view, params)
                 true
             }.getOrDefault(false)
-
             if (added) {
-                lifecycleOwner = owner
-                composeView = view
-                isAttached = true
+                bloomView = view
             } else {
-                owner.destroy()
                 this.windowManager = null
             }
         }
@@ -127,14 +85,7 @@ class GenieEffectOverlay(
         label: String,
         onFinished: () -> Unit = {}
     ) {
-        enqueueAnimation(
-            rect = targetRect,
-            iconX = iconX,
-            iconY = iconY,
-            label = label,
-            isOpening = true,
-            onFinished = onFinished
-        )
+        enqueueBloom(targetRect, iconX, iconY, isOpening = true, onFinished = onFinished)
     }
 
     fun playMinimize(
@@ -144,82 +95,38 @@ class GenieEffectOverlay(
         label: String,
         onFinished: () -> Unit = {}
     ) {
-        enqueueAnimation(
-            rect = sourceRect,
-            iconX = iconX,
-            iconY = iconY,
-            label = label,
-            isOpening = false,
-            onFinished = onFinished
-        )
+        enqueueBloom(sourceRect, iconX, iconY, isOpening = false, onFinished = onFinished)
     }
 
-    private fun enqueueAnimation(
+    private fun enqueueBloom(
         rect: PixelRect,
         iconX: Float,
         iconY: Float,
-        label: String,
         isOpening: Boolean,
         onFinished: () -> Unit
     ) {
         runOnMain {
-            val view = composeView
-            if (!isAttached || view == null || rect.isEmpty()) {
+            val view = bloomView
+            if (view == null || rect.isEmpty()) {
                 onFinished()
                 return@runOnMain
             }
-            while (activeAnimations.size >= MAX_CONCURRENT_ANIMATIONS) {
-                val evicted = activeAnimations.removeAt(0)
-                evicted.onFinished()
-            }
-            activeAnimations.add(
-                GenieRequest(
-                    nonce = nonceGen.getAndIncrement(),
-                    rect = rect,
-                    iconX = iconX,
-                    iconY = iconY,
-                    label = label,
-                    isOpening = isOpening,
-                    startTimeNanos = 0L,
-                    onFinished = onFinished
-                )
-            )
-            val wasHidden = view.visibility != View.VISIBLE
-            view.visibility = View.VISIBLE
-            if (wasHidden) {
-                onShown?.invoke()
-            }
-        }
-    }
-
-    private fun completeRequest(request: GenieRequest) {
-        if (activeAnimations.remove(request)) {
-            request.onFinished()
-        }
-    }
-
-    private fun hideOverlayIfIdle() {
-        if (activeAnimations.isEmpty()) {
-            composeView?.visibility = View.GONE
+            // Keep overlay attached below cursor without invoking onShown/bringCursorToFront churn.
+            view.enqueue(rect, iconX, iconY, isOpening, onFinished)
         }
     }
 
     private fun detachInternal() {
-        val pending = activeAnimations.toList()
-        activeAnimations.clear()
         val wm = windowManager
-        val view = composeView
-        val owner = lifecycleOwner
+        val view = bloomView
         windowManager = null
-        composeView = null
-        lifecycleOwner = null
-        isAttached = false
-
-        if (wm != null && view != null) {
-            runCatching { wm.removeViewImmediate(view) }
+        bloomView = null
+        if (view != null) {
+            view.clearAll()
+            if (wm != null) {
+                runCatching { wm.removeViewImmediate(view) }
+            }
         }
-        owner?.destroy()
-        pending.forEach { it.onFinished() }
     }
 
     private fun runOnMain(block: () -> Unit) {
@@ -231,335 +138,187 @@ class GenieEffectOverlay(
     }
 
     companion object {
-        const val GENIE_DURATION_MS = 165L
-        internal const val GENIE_DURATION_NANOS = GENIE_DURATION_MS * 1_000_000L
-        internal const val SLICE_COUNT = 16
-        private const val MAX_CONCURRENT_ANIMATIONS = 3
-        internal const val SHADER_BOUNDS_PAD_PX = 28f
+        const val GENIE_DURATION_MS = CausticBloomMath.CAUSTIC_BLOOM_DURATION_MS
     }
 }
 
-private class GenieRequest(
-    val nonce: Long,
-    val rect: PixelRect,
-    val iconX: Float,
-    val iconY: Float,
-    val label: String,
-    val isOpening: Boolean,
-    var startTimeNanos: Long,
-    val onFinished: () -> Unit
-)
+private class BloomSlot {
+    var active = false
+    var rect = PixelRect(0, 0, 0, 0)
+    var anchorX = 0f
+    var anchorY = 0f
+    var isOpening = true
+    var startTimeNanos = 0L
+    var onFinished: (() -> Unit)? = null
+}
 
-@Composable
-private fun GenieOverlayContent(
-    requests: List<GenieRequest>,
-    shaderEngine: LiquidGlassShaderEngine,
-    onRequestCompleted: (GenieRequest) -> Unit,
-    onAllIdle: () -> Unit
-) {
-    val preset by shaderEngine.effectivePreset.collectAsState()
-    val frameTickNanos = remember { mutableLongStateOf(0L) }
-    val hasActive = requests.isNotEmpty()
+private class CausticBloomView(
+    context: Context,
+    private val shaderEngine: LiquidGlassShaderEngine
+) : View(context) {
+    private val density: Float = context.resources.displayMetrics.density.coerceAtLeast(1f)
+    private val cornerRadiusPx: Float = 10f * density
+    private val rimStrokePx: Float = 2.2f * density
+    private val ecoStrokePx: Float = 1.25f * density
+    private val anchorStrokePx: Float = 1.8f * density
 
-    val funnelPath = remember { Path() }
-    val cardFillPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG) }
-    val cardStrokePaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE } }
-    val cardHeaderPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG) }
-    val cardLinePaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE } }
-    val labelPaint = remember {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textAlign = Paint.Align.CENTER
-            textSize = 34f
-            isFakeBoldText = true
-            color = GlassPalette.TextPrimary.toArgb()
-            setShadowLayer(8f, 0f, 2f, 0xCC02060D.toInt())
-        }
-    }
-    val rectBuffer = remember { RectF() }
-    val genieNodePool = remember { List(3) { RenderNode("GenieWarpSlot$it") } }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val rectBuffer = RectF()
+    private val slots = Array(CausticBloomMath.MAX_CONCURRENT_BLOOMS) { BloomSlot() }
 
-    DisposableEffect(genieNodePool) {
-        onDispose {
-            genieNodePool.forEach { node ->
-                runCatching { node.discardDisplayList() }
+    private var frameLoopScheduled = false
+    private val frameRunnable = object : Runnable {
+        override fun run() {
+            frameLoopScheduled = false
+            if (hasActiveSlots()) {
+                invalidate()
+            } else {
+                visibility = GONE
             }
         }
     }
 
-    LaunchedEffect(hasActive) {
-        if (!hasActive) {
-            onAllIdle()
-            return@LaunchedEffect
+    fun enqueue(
+        rect: PixelRect,
+        anchorX: Float,
+        anchorY: Float,
+        isOpening: Boolean,
+        onFinished: () -> Unit
+    ) {
+        var targetSlot: BloomSlot? = null
+        var oldestSlot: BloomSlot = slots[0]
+        for (slot in slots) {
+            if (!slot.active) {
+                targetSlot = slot
+                break
+            }
+            if (slot.startTimeNanos < oldestSlot.startTimeNanos) {
+                oldestSlot = slot
+            }
         }
-        while (requests.isNotEmpty()) {
-            withFrameNanos { nowNanos ->
-                frameTickNanos.longValue = nowNanos
-                val snapshot = requests.toList()
-                for (req in snapshot) {
-                    if (req.startTimeNanos == 0L) {
-                        req.startTimeNanos = nowNanos
-                    }
-                    val elapsed = nowNanos - req.startTimeNanos
-                    if (elapsed >= GenieEffectOverlay.GENIE_DURATION_NANOS) {
-                        onRequestCompleted(req)
-                    }
+        val chosen = targetSlot ?: oldestSlot.also { evicted ->
+            val cb = evicted.onFinished
+            evicted.onFinished = null
+            cb?.invoke()
+        }
+        chosen.active = true
+        chosen.rect = rect
+        chosen.anchorX = anchorX
+        chosen.anchorY = anchorY
+        chosen.isOpening = isOpening
+        chosen.startTimeNanos = SystemClock.elapsedRealtimeNanos()
+        chosen.onFinished = onFinished
+
+        if (visibility != VISIBLE) {
+            visibility = VISIBLE
+        }
+        invalidate()
+        scheduleNextFrame()
+    }
+
+    fun clearAll() {
+        removeCallbacks(frameRunnable)
+        frameLoopScheduled = false
+        for (slot in slots) {
+            if (slot.active) {
+                slot.active = false
+                val cb = slot.onFinished
+                slot.onFinished = null
+                cb?.invoke()
+            }
+        }
+        visibility = GONE
+    }
+
+    private fun hasActiveSlots(): Boolean {
+        for (slot in slots) {
+            if (slot.active) return true
+        }
+        return false
+    }
+
+    private fun scheduleNextFrame() {
+        if (!frameLoopScheduled) {
+            frameLoopScheduled = true
+            postOnAnimation(frameRunnable)
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val nowNanos = SystemClock.elapsedRealtimeNanos()
+        val isEco = shaderEngine.effectivePreset.value == GlassQualityPreset.ECO
+        var anyRemaining = false
+
+        for (slot in slots) {
+            if (!slot.active) continue
+            val elapsedNanos = (nowNanos - slot.startTimeNanos).coerceAtLeast(0L)
+            val progress = elapsedNanos.toFloat() / CausticBloomMath.CAUSTIC_BLOOM_DURATION_NANOS.toFloat()
+            if (progress >= 1f) {
+                slot.active = false
+                val cb = slot.onFinished
+                slot.onFinished = null
+                cb?.invoke()
+                continue
+            }
+            anyRemaining = true
+
+            val frame = CausticBloomMath.evaluate(
+                progressRaw = progress,
+                rect = slot.rect,
+                anchorX = slot.anchorX,
+                anchorY = slot.anchorY,
+                isOpening = slot.isOpening,
+                density = density
+            )
+            rectBuffer.set(frame.rectLeft, frame.rectTop, frame.rectRight, frame.rectBottom)
+
+            if (isEco) {
+                // Lightweight hairline border only in ECO mode.
+                strokePaint.color = withAlpha(
+                    if (slot.isOpening) COLOR_PRISM_CYAN else COLOR_PRISM_VIOLET,
+                    frame.rimAlpha * 0.75f
+                )
+                strokePaint.strokeWidth = ecoStrokePx
+                canvas.drawRoundRect(rectBuffer, cornerRadiusPx, cornerRadiusPx, strokePaint)
+            } else {
+                fillPaint.color = withAlpha(
+                    if (slot.isOpening) COLOR_PRISM_CYAN else COLOR_PRISM_VIOLET,
+                    frame.fillAlpha
+                )
+                canvas.drawRoundRect(rectBuffer, cornerRadiusPx, cornerRadiusPx, fillPaint)
+
+                strokePaint.color = withAlpha(
+                    if (slot.isOpening) COLOR_PRISM_CYAN else COLOR_PRISM_VIOLET,
+                    frame.rimAlpha
+                )
+                strokePaint.strokeWidth = rimStrokePx
+                canvas.drawRoundRect(rectBuffer, cornerRadiusPx, cornerRadiusPx, strokePaint)
+
+                if (frame.anchorRadiusPx > 1f && frame.anchorAlpha > 0.01f) {
+                    strokePaint.color = withAlpha(COLOR_HIGHLIGHT, frame.anchorAlpha)
+                    strokePaint.strokeWidth = anchorStrokePx
+                    canvas.drawCircle(slot.anchorX, slot.anchorY, frame.anchorRadiusPx, strokePaint)
                 }
             }
         }
-        onAllIdle()
-    }
 
-    Canvas(modifier = Modifier.fillMaxSize()) {
-        val nowNanos = frameTickNanos.longValue
-        if (requests.isEmpty() || nowNanos == 0L) return@Canvas
-
-        val canvasW = size.width
-        val canvasH = size.height
-        val nativeCanvas = drawContext.canvas.nativeCanvas
-        val useShader = preset != GlassQualityPreset.ECO && nativeCanvas.isHardwareAccelerated
-        val warpShader = if (useShader) {
-            shaderEngine.getOrCreateShader(
-                LiquidGlassShaders.KEY_GENIE_WARP,
-                LiquidGlassShaders.GENIE_WARP_AGSL
-            )
+        if (anyRemaining) {
+            scheduleNextFrame()
         } else {
-            null
-        }
-
-        val durationNanos = GenieEffectOverlay.GENIE_DURATION_MS * 1_000_000f
-        requests.forEachIndexed { idx, req ->
-            val elapsedNanos = if (req.startTimeNanos == 0L) 0L else (nowNanos - req.startTimeNanos).coerceAtLeast(0L)
-            val rawLinear = (elapsedNanos / durationNanos).coerceIn(0f, 1f)
-            // Ease-out quint for open bloom; smooth cubic pull for minimize drain.
-            val warpT = if (req.isOpening) {
-                val inv = 1f - rawLinear
-                (inv * inv * inv).coerceIn(0f, 1f)
-            } else {
-                LiquidGlassMath.smoothStep(0f, 1f, rawLinear)
-            }
-            val elapsedSec = elapsedNanos / 1_000_000_000f
-
-            val shaderRendered = if (warpShader != null) {
-                val slotNode = genieNodePool[idx % genieNodePool.size]
-                drawGenieWithShader(
-                    nativeCanvas = nativeCanvas,
-                    slotNode = slotNode,
-                    shader = warpShader,
-                    req = req,
-                    warpT = warpT,
-                    timeSec = elapsedSec,
-                    canvasW = canvasW,
-                    canvasH = canvasH,
-                    rectBuffer = rectBuffer,
-                    fillPaint = cardFillPaint,
-                    headerPaint = cardHeaderPaint,
-                    strokePaint = cardStrokePaint,
-                    linePaint = cardLinePaint
-                )
-            } else {
-                false
-            }
-
-            buildGeniePath(
-                path = funnelPath,
-                warpT = warpT,
-                windowRect = req.rect,
-                targetX = req.iconX,
-                targetY = req.iconY
-            )
-
-            val pulse = sin(warpT * PI.toFloat()).coerceIn(0f, 1f)
-            if (!shaderRendered) {
-                drawPath(
-                    path = funnelPath,
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            GlassPalette.GlassSurfaceElevated.copy(alpha = 0.72f * (1f - warpT * 0.45f)),
-                            GlassPalette.PrismCyan.copy(alpha = 0.34f * (0.4f + 0.6f * pulse)),
-                            GlassPalette.PrismViolet.copy(alpha = 0.28f * (0.35f + 0.65f * pulse))
-                        ),
-                        startY = min(req.rect.top.toFloat(), req.iconY),
-                        endY = max(req.rect.bottom.toFloat(), req.iconY)
-                    )
-                )
-            }
-
-            // Crisp luminous caustic funnel border framing both shader and Eco paths.
-            drawPath(
-                path = funnelPath,
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        GlassPalette.GlassBorderHighlight.copy(alpha = (0.78f - warpT * 0.45f).coerceIn(0f, 1f)),
-                        GlassPalette.PrismCyan.copy(alpha = (0.55f * (0.4f + 0.6f * pulse)).coerceIn(0f, 1f)),
-                        GlassPalette.PrismViolet.copy(alpha = (0.62f * (0.4f + 0.6f * pulse)).coerceIn(0f, 1f))
-                    ),
-                    startY = min(req.rect.top.toFloat(), req.iconY),
-                    endY = max(req.rect.bottom.toFloat(), req.iconY)
-                ),
-                style = Stroke(width = 2.2f + 1.4f * pulse, cap = StrokeCap.Round)
-            )
-
-            // Taskbar anchor caustic splash glow at (iconX, iconY).
-            val splashRadius = 18f + 46f * pulse
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        GlassPalette.PrismCyan.copy(alpha = 0.55f * pulse),
-                        GlassPalette.PrismViolet.copy(alpha = 0.18f * pulse),
-                        Color.Transparent
-                    ),
-                    center = Offset(req.iconX, req.iconY),
-                    radius = splashRadius
-                ),
-                radius = splashRadius,
-                center = Offset(req.iconX, req.iconY)
-            )
-
-            // Subtle label shimmer during the first half of the funnel transition.
-            if (req.label.isNotBlank() && warpT < 0.72f) {
-                val centerSlice = LiquidGlassMath.evaluateGenieCurve(
-                    t = warpT,
-                    v = 0.36f,
-                    windowRect = req.rect,
-                    targetX = req.iconX,
-                    targetY = req.iconY
-                )
-                val labelAlpha = ((1f - warpT / 0.72f) * 0.9f).coerceIn(0f, 1f)
-                labelPaint.alpha = (labelAlpha * 255f).toInt()
-                nativeCanvas.drawText(
-                    req.label,
-                    (centerSlice.left + centerSlice.right) * 0.5f,
-                    centerSlice.y,
-                    labelPaint
-                )
-            }
+            visibility = GONE
         }
     }
-}
 
-private fun drawGenieWithShader(
-    nativeCanvas: android.graphics.Canvas,
-    slotNode: RenderNode,
-    shader: android.graphics.RuntimeShader,
-    req: GenieRequest,
-    warpT: Float,
-    timeSec: Float,
-    canvasW: Float,
-    canvasH: Float,
-    rectBuffer: RectF,
-    fillPaint: Paint,
-    headerPaint: Paint,
-    strokePaint: Paint,
-    linePaint: Paint
-): Boolean {
-    val pad = GenieEffectOverlay.SHADER_BOUNDS_PAD_PX
-    val minX = (min(req.rect.left.toFloat(), req.iconX) - pad).coerceIn(0f, canvasW)
-    val minY = (min(req.rect.top.toFloat(), req.iconY) - pad).coerceIn(0f, canvasH)
-    val maxX = (max(req.rect.right.toFloat(), req.iconX) + pad).coerceIn(0f, canvasW)
-    val maxY = (max(req.rect.bottom.toFloat(), req.iconY) + pad).coerceIn(0f, canvasH)
-    val boxW = (maxX - minX).toInt()
-    val boxH = (maxY - minY).toInt()
-    if (boxW <= 2 || boxH <= 2) return false
+    private companion object {
+        val COLOR_PRISM_CYAN = 0xFF72E8FF.toInt()
+        val COLOR_PRISM_VIOLET = 0xFFA78BFA.toInt()
+        val COLOR_HIGHLIGHT = 0xFFDDF4FF.toInt()
 
-    val localLeft = req.rect.left - minX
-    val localTop = req.rect.top - minY
-    val localRight = req.rect.right - minX
-    val localBottom = req.rect.bottom - minY
-    val localTargetX = req.iconX - minX
-    val localTargetY = req.iconY - minY
-
-    return runCatching {
-        slotNode.setPosition(0, 0, boxW, boxH)
-        val rec = slotNode.beginRecording(boxW, boxH)
-        try {
-            rectBuffer.set(localLeft, localTop, localRight, localBottom)
-            fillPaint.shader = LinearGradient(
-                localLeft,
-                localTop,
-                localRight,
-                localBottom,
-                intArrayOf(
-                    GlassPalette.GlassSurfaceElevated.copy(alpha = 0.80f).toArgb(),
-                    Color(0xB80A192D).toArgb(),
-                    GlassPalette.PrismBlue.copy(alpha = 0.34f).toArgb()
-                ),
-                floatArrayOf(0f, 0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            rec.drawRoundRect(rectBuffer, 24f, 24f, fillPaint)
-
-            // Faux Liquid Glass titlebar ribbon inside the warped card.
-            val headerH = min(56f, (localBottom - localTop) * 0.16f)
-            if (localRight - localLeft > 24f && headerH > 12f) {
-                headerPaint.color = GlassPalette.PrismCyan.copy(alpha = 0.22f).toArgb()
-                rectBuffer.set(localLeft + 8f, localTop + 8f, localRight - 8f, localTop + headerH)
-                rec.drawRoundRect(rectBuffer, 16f, 16f, headerPaint)
-                rectBuffer.set(localLeft, localTop, localRight, localBottom)
-            }
-
-            // Subtle optical refraction ribs visible as the window warps.
-            linePaint.strokeWidth = 2f
-            linePaint.color = GlassPalette.GlassBorderSubtle.copy(alpha = 0.28f).toArgb()
-            val step = ((localBottom - localTop) / 6f).coerceAtLeast(18f)
-            var y = localTop + headerH + step
-            while (y < localBottom - 16f) {
-                rec.drawLine(localLeft + 24f, y, localRight - 24f, y, linePaint)
-                y += step
-            }
-
-            strokePaint.strokeWidth = 3f
-            strokePaint.color = GlassPalette.GlassBorderHighlight.copy(alpha = 0.65f).toArgb()
-            rec.drawRoundRect(rectBuffer, 24f, 24f, strokePaint)
-        } finally {
-            slotNode.endRecording()
+        fun withAlpha(rgbColor: Int, alpha: Float): Int {
+            val a = (alpha.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            return (a shl 24) or (rgbColor and 0x00FFFFFF)
         }
-
-        shader.setFloatUniform("uResolution", boxW.toFloat(), boxH.toFloat())
-        shader.setFloatUniform("uSourceRect", localLeft, localTop, localRight, localBottom)
-        shader.setFloatUniform("uTargetX", localTargetX)
-        shader.setFloatUniform("uTargetY", localTargetY)
-        shader.setFloatUniform("uProgress", warpT)
-        shader.setFloatUniform("uTime", timeSec)
-        shader.setFloatUniform(
-            "uAccentColor",
-            GlassPalette.PrismCyan.red,
-            GlassPalette.PrismCyan.green,
-            GlassPalette.PrismCyan.blue,
-            0.85f
-        )
-
-        slotNode.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "content"))
-        val save = nativeCanvas.save()
-        try {
-            nativeCanvas.translate(minX, minY)
-            nativeCanvas.drawRenderNode(slotNode)
-        } finally {
-            nativeCanvas.restoreToCount(save)
-        }
-        true
-    }.getOrDefault(false)
-}
-
-private fun buildGeniePath(
-    path: Path,
-    warpT: Float,
-    windowRect: PixelRect,
-    targetX: Float,
-    targetY: Float
-) {
-    val slices = GenieEffectOverlay.SLICE_COUNT
-    path.reset()
-    val first = LiquidGlassMath.evaluateGenieCurve(warpT, 0f, windowRect, targetX, targetY)
-    path.moveTo(first.left, first.y)
-    for (i in 1..slices) {
-        val v = i / slices.toFloat()
-        val s = LiquidGlassMath.evaluateGenieCurve(warpT, v, windowRect, targetX, targetY)
-        path.lineTo(s.left, s.y)
     }
-    for (i in slices downTo 0) {
-        val v = i / slices.toFloat()
-        val s = LiquidGlassMath.evaluateGenieCurve(warpT, v, windowRect, targetX, targetY)
-        path.lineTo(s.right, s.y)
-    }
-    path.close()
 }

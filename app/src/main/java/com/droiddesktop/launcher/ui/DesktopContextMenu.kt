@@ -10,11 +10,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -84,30 +87,44 @@ fun computeContextMenuBounds(
     screenHeightPx: Int,
     density: Float,
     bottomReservedPx: Int = 0,
-    uiScale: Float = 1f
+    uiScale: Float = 1f,
+    leftInsetPx: Int = 0,
+    rightInsetPx: Int = 0,
+    topInsetPx: Int = 0
 ): PixelRect {
     val effDensity = density * uiScale.coerceIn(0.50f, 1.25f)
+    val marginPx = (ContextMenuEdgeMarginDp.value * effDensity).roundToInt()
+    val safeLeftInset = leftInsetPx.coerceAtLeast(0)
+    val safeRightInset = rightInsetPx.coerceAtLeast(0)
+    val safeTopInset = topInsetPx.coerceAtLeast(0)
+    val maxAvailableWidth = (screenWidthPx - safeLeftInset - safeRightInset - marginPx * 2)
+        .coerceAtLeast(1)
     val widthPx = (ContextMenuWidthDp.value * effDensity).roundToInt()
-        .coerceAtMost((screenWidthPx - 12).coerceAtLeast(100))
+        .coerceAtMost(maxAvailableWidth)
     val titleHeightPx = if (!request.title.isNullOrBlank()) (20f * effDensity).roundToInt() else 0
     val rowsHeightPx = (request.actions.size * ContextMenuRowHeightDp.value * effDensity).roundToInt()
     val paddingPx = (8f * effDensity).roundToInt()
-    val heightPx = (titleHeightPx + rowsHeightPx + paddingPx).coerceAtLeast((28f * effDensity).roundToInt())
-    val marginPx = (ContextMenuEdgeMarginDp.value * effDensity).roundToInt()
+    val rawHeightPx = (titleHeightPx + rowsHeightPx + paddingPx).coerceAtLeast((28f * effDensity).roundToInt())
 
+    val safeLeft = safeLeftInset + marginPx
+    val safeRight = (screenWidthPx - safeRightInset - marginPx).coerceAtLeast(safeLeft)
+    val maxAvailableHeight = (screenHeightPx - safeTopInset - bottomReservedPx.coerceAtLeast(0) - marginPx * 2)
+        .coerceAtLeast(1)
+    val heightPx = rawHeightPx.coerceAtMost(maxAvailableHeight)
+    val safeTop = safeTopInset + marginPx
     val safeBottom = (screenHeightPx - bottomReservedPx.coerceAtLeast(0) - marginPx)
-        .coerceAtLeast(marginPx + heightPx)
-    val maxLeft = (screenWidthPx - widthPx - marginPx).coerceAtLeast(marginPx)
-    val maxTop = (safeBottom - heightPx).coerceAtLeast(marginPx)
+        .coerceAtLeast(safeTop)
+    val maxLeft = (safeRight - widthPx).coerceAtLeast(safeLeft)
+    val maxTop = (safeBottom - heightPx).coerceAtLeast(safeTop)
     val left: Int
     val top: Int
     if (request.anchorAbove) {
-        left = (request.x - widthPx * 0.5f).roundToInt().coerceIn(marginPx, maxLeft)
+        left = (request.x - widthPx * 0.5f).roundToInt().coerceIn(safeLeft, maxLeft)
         val anchorY = minOf(request.y.roundToInt(), safeBottom)
-        top = (anchorY - heightPx).coerceIn(marginPx, maxTop)
+        top = (anchorY - heightPx).coerceIn(safeTop, maxTop)
     } else {
-        left = request.x.roundToInt().coerceIn(marginPx, maxLeft)
-        top = request.y.roundToInt().coerceIn(marginPx, maxTop)
+        left = request.x.roundToInt().coerceIn(safeLeft, maxLeft)
+        top = request.y.roundToInt().coerceIn(safeTop, maxTop)
     }
     return PixelRect(left = left, top = top, right = left + widthPx, bottom = top + heightPx)
 }
@@ -127,19 +144,35 @@ fun DesktopContextMenu(
     useOwnOffset: Boolean = true,
     container: AppContainer? = null,
     bottomReservedPx: Int = 0,
-    uiScale: Float = 1f
+    uiScale: Float = 1f,
+    leftInsetPx: Int = 0,
+    rightInsetPx: Int = 0,
+    topInsetPx: Int = 0
 ) {
     val density = LocalDensity.current
     // Use unscaled display density here because computeContextMenuBounds applies uiScale itself.
     val rawDensity = LocalContext.current.resources.displayMetrics.density
-    val bounds = remember(request, screenWidthPx, screenHeightPx, rawDensity, bottomReservedPx, uiScale) {
+    val bounds = remember(
+        request,
+        screenWidthPx,
+        screenHeightPx,
+        rawDensity,
+        bottomReservedPx,
+        uiScale,
+        leftInsetPx,
+        rightInsetPx,
+        topInsetPx
+    ) {
         computeContextMenuBounds(
             request = request,
             screenWidthPx = screenWidthPx,
             screenHeightPx = screenHeightPx,
             density = rawDensity,
             bottomReservedPx = bottomReservedPx,
-            uiScale = uiScale
+            uiScale = uiScale,
+            leftInsetPx = leftInsetPx,
+            rightInsetPx = rightInsetPx,
+            topInsetPx = topInsetPx
         )
     }
     val shape = remember { RoundedCornerShape(10.dp) }
@@ -185,6 +218,7 @@ fun DesktopContextMenu(
     Box(
         modifier = positionedModifier
             .width(with(density) { bounds.width.toDp() })
+            .heightIn(max = with(density) { bounds.height.toDp() })
             .liquidGlass(
                 shaderEngine = shaderEngine,
                 cornerRadius = 10.dp,
@@ -200,7 +234,10 @@ fun DesktopContextMenu(
             }
             .padding(vertical = 3.dp, horizontal = 3.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
             if (!request.title.isNullOrBlank()) {
                 Text(
                     text = request.title,

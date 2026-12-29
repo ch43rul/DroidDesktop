@@ -21,7 +21,10 @@
 
 # Silence warnings for hidden Android framework reflection targets
 -dontwarn android.os.ServiceManager
+-dontwarn android.app.IActivityManager**
 -dontwarn android.app.IActivityTaskManager**
+-dontwarn android.app.IApplicationThread
+-dontwarn android.app.ProfilerInfo
 -dontwarn android.hardware.input.**
 
 # Keep reflection targets used by Android 13-17 window/input controllers

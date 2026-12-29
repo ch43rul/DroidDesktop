@@ -62,6 +62,7 @@ class LocalShellDaemonBridge(private val context: Context) {
     private val resizeDrainScheduled = ConcurrentHashMap<Int, AtomicBoolean>()
     private val pendingHoverCommand = AtomicReference<String?>(null)
     private val hoverDrainScheduled = AtomicBoolean(false)
+    private val lastSentPointerIcon = java.util.concurrent.atomic.AtomicInteger(Int.MIN_VALUE)
 
     @Volatile
     private var destroyed = false
@@ -310,8 +311,17 @@ class LocalShellDaemonBridge(private val context: Context) {
     }
 
     fun setSystemCursorVisibility(visible: Boolean) {
+        lastSentPointerIcon.set(Int.MIN_VALUE)
         val flag = if (visible) "1" else "0"
         dispatchCommand("${DaemonProtocol.CMD_SET_SYSTEM_CURSOR} $flag")
+    }
+
+    fun setSystemPointerIcon(iconType: Int) {
+        if (iconType !in DaemonProtocol.ALLOWED_POINTER_ICON_TYPES) return
+        if (destroyed || socketExecutor.isShutdown || !isReady) return
+        val prev = lastSentPointerIcon.getAndSet(iconType)
+        if (prev == iconType) return
+        dispatchCommand("${DaemonProtocol.CMD_SET_POINTER_ICON} $iconType")
     }
 
     fun injectMouseHover(x: Float, y: Float, displayId: Int = 0) {
@@ -387,7 +397,7 @@ class LocalShellDaemonBridge(private val context: Context) {
             parser = { response ->
                 if (response.startsWith(DaemonProtocol.RESP_OK)) {
                     val tokens = response.removePrefix(DaemonProtocol.RESP_OK).trim()
-                        .split(Regex("\\s+"))
+                        .split(WHITESPACE_REGEX)
                     val physical = tokens.getOrNull(0)?.toIntOrNull() ?: 0
                     val overrideDpi = tokens.getOrNull(1)?.toIntOrNull() ?: 0
                     physical to overrideDpi
@@ -399,12 +409,28 @@ class LocalShellDaemonBridge(private val context: Context) {
         )
     }
 
-    fun setDisplayDensity(dpi: Int) {
-        dispatchCommand("${DaemonProtocol.CMD_SET_DENSITY} ${dpi.coerceIn(160, 640)}")
+    fun resetDisplayDensity(onComplete: ((Boolean) -> Unit)? = null) {
+        dispatchCommand("${DaemonProtocol.CMD_SET_DENSITY} ${DensitySelfHealPolicy.RESET_ARG}") { resp ->
+            val ok = resp != null && resp.startsWith(DaemonProtocol.RESP_OK)
+            if (onComplete != null) {
+                mainHandler.post { onComplete(ok) }
+            }
+        }
     }
 
-    fun resetDisplayDensity() {
-        dispatchCommand("${DaemonProtocol.CMD_SET_DENSITY} reset")
+    fun setSystemCursorVisibilitySync(visible: Boolean, timeoutMs: Long = CURSOR_RESTORE_TIMEOUT_MS): Boolean {
+        if (destroyed || socketExecutor.isShutdown || !isReady) return false
+        val flag = if (visible) "1" else "0"
+        val cmd = "${DaemonProtocol.CMD_SET_SYSTEM_CURSOR} $flag"
+        val future = runCatching {
+            socketExecutor.submit<String?> { sendLineSync(cmd) }
+        }.getOrNull() ?: return false
+        return runCatching {
+            val resp = future.get(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+            resp != null && resp.startsWith(DaemonProtocol.RESP_OK)
+        }.onFailure {
+            future.cancel(true)
+        }.getOrDefault(false)
     }
 
     /**
@@ -421,6 +447,9 @@ class LocalShellDaemonBridge(private val context: Context) {
 
     fun destroy() {
         if (destroyed) return
+        if (isReady) {
+            setSystemCursorVisibilitySync(visible = true, timeoutMs = CURSOR_RESTORE_TIMEOUT_MS)
+        }
         destroyed = true
         discovery.stopDiscovery()
         closeActiveSocket()
@@ -794,9 +823,6 @@ class LocalShellDaemonBridge(private val context: Context) {
                         sendLineSync(
                             "${DaemonProtocol.CMD_RESIZE_TASK} $taskId ${rect[0]} ${rect[1]} ${rect[2]} ${rect[3]}"
                         )
-                        if (!destroyed && isReady && pendingResizeByTask.containsKey(taskId)) {
-                            runCatching { Thread.sleep(RESIZE_DRAIN_PACING_MS) }
-                        }
                     }
                 } finally {
                     flag.set(false)
@@ -846,8 +872,8 @@ class LocalShellDaemonBridge(private val context: Context) {
 
     private fun closeActiveSocketLocked() {
         pendingResizeByTask.clear()
-        resizeDrainScheduled.clear()
         pendingHoverCommand.set(null)
+        lastSentPointerIcon.set(Int.MIN_VALUE)
         runCatching { activeReader?.close() }
         runCatching { activeWriter?.close() }
         runCatching { activeSocket?.close() }
@@ -933,7 +959,7 @@ class LocalShellDaemonBridge(private val context: Context) {
 
     companion object {
         private const val TAG = "LocalShellDaemonBridge"
-        private const val PREFS_NAME = "droiddesktop_daemon_prefs"
+        const val PREFS_NAME = "droiddesktop_daemon_prefs"
         private const val KEY_PORT = "daemon_port"
         private const val KEY_TOKEN = "daemon_token"
         private const val KEY_PAIRED = "has_paired"
@@ -956,9 +982,10 @@ class LocalShellDaemonBridge(private val context: Context) {
         private const val HANDSHAKE_READ_TIMEOUT_MS = 3000
         private const val COMMAND_READ_TIMEOUT_MS = 5000
         private const val SOCKET_CONNECT_FUTURE_TIMEOUT_MS = 4500L
-        private const val RESIZE_DRAIN_PACING_MS = 12L
+        private const val CURSOR_RESTORE_TIMEOUT_MS = 250L
 
         private val HEX_DIGITS = "0123456789abcdef".toCharArray()
         private val SHELL_PROMPT_ONLY_REGEX = Regex("^\\S+\\s*[$#]$")
+        private val WHITESPACE_REGEX = Regex("\\s+")
     }
 }

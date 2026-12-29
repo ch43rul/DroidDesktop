@@ -44,6 +44,8 @@ data class DroidDesktopSettings(
     val pinnedPackages: List<String> = emptyList(),
     val desktopIconPositions: Map<String, Pair<Float, Float>> = emptyMap(),
     val keyboardScale: String = "STANDARD",
+    val keyboardCustomWidthRatio: Float? = null,
+    val keyboardCustomHeightRatio: Float? = null,
     val previousImeId: String? = null,
     val setupWizardDismissed: Boolean = false,
     val uiScalePercent: Int = SettingsStore.DEFAULT_UI_SCALE_PERCENT,
@@ -156,6 +158,21 @@ class SettingsStore(
         update { prefs -> prefs[Keys.KEYBOARD_SCALE] = normalized }
     }
 
+    fun setKeyboardCustomSizeRatio(widthRatio: Float?, heightRatio: Float?) {
+        update { prefs ->
+            if (widthRatio != null && widthRatio.isFinite() && widthRatio > 0f) {
+                prefs[Keys.KEYBOARD_CUSTOM_WIDTH_RATIO] = widthRatio.coerceIn(0.20f, 1.0f)
+            } else {
+                prefs.remove(Keys.KEYBOARD_CUSTOM_WIDTH_RATIO)
+            }
+            if (heightRatio != null && heightRatio.isFinite() && heightRatio > 0f) {
+                prefs[Keys.KEYBOARD_CUSTOM_HEIGHT_RATIO] = heightRatio.coerceIn(0.15f, 0.62f)
+            } else {
+                prefs.remove(Keys.KEYBOARD_CUSTOM_HEIGHT_RATIO)
+            }
+        }
+    }
+
     fun setPreviousImeId(imeId: String?) {
         update { prefs ->
             if (imeId.isNullOrBlank()) {
@@ -207,6 +224,10 @@ class SettingsStore(
             pinnedPackages = decodePackages(this[Keys.PINNED_PACKAGES]),
             desktopIconPositions = decodeIconPositions(this[Keys.DESKTOP_ICON_POSITIONS]),
             keyboardScale = this[Keys.KEYBOARD_SCALE] ?: "STANDARD",
+            keyboardCustomWidthRatio = this[Keys.KEYBOARD_CUSTOM_WIDTH_RATIO]
+                ?.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.20f, 1.0f),
+            keyboardCustomHeightRatio = this[Keys.KEYBOARD_CUSTOM_HEIGHT_RATIO]
+                ?.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.15f, 0.62f),
             previousImeId = this[Keys.PREVIOUS_IME_ID],
             setupWizardDismissed = this[Keys.SETUP_WIZARD_DISMISSED] ?: false,
             uiScalePercent = (this[Keys.UI_SCALE_PERCENT] ?: DEFAULT_UI_SCALE_PERCENT)
@@ -265,6 +286,8 @@ class SettingsStore(
         val PINNED_PACKAGES = stringPreferencesKey("pinned_packages")
         val DESKTOP_ICON_POSITIONS = stringPreferencesKey("desktop_icon_positions")
         val KEYBOARD_SCALE = stringPreferencesKey("keyboard_scale")
+        val KEYBOARD_CUSTOM_WIDTH_RATIO = floatPreferencesKey("keyboard_custom_width_ratio")
+        val KEYBOARD_CUSTOM_HEIGHT_RATIO = floatPreferencesKey("keyboard_custom_height_ratio")
         val PREVIOUS_IME_ID = stringPreferencesKey("previous_ime_id")
         val SETUP_WIZARD_DISMISSED = booleanPreferencesKey("setup_wizard_dismissed")
         val UI_SCALE_PERCENT = intPreferencesKey("ui_scale_percent")
@@ -274,7 +297,7 @@ class SettingsStore(
     companion object {
         const val MIN_UI_SCALE_PERCENT = 50
         const val MAX_UI_SCALE_PERCENT = 125
-        const val DEFAULT_UI_SCALE_PERCENT = 80
+        const val DEFAULT_UI_SCALE_PERCENT = 100
         const val UI_SCALE_STEP_PERCENT = 5
 
         private const val PACKAGE_DELIMITER = "\n"

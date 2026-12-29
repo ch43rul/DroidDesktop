@@ -39,11 +39,13 @@ class InputInjectionBridge(
     var onCursorMoved: ((Float, Float) -> Unit)? = null,
     var onThreeFingerTap: (() -> Unit)? = null,
     var onUnroutedClickWithoutDaemon: (() -> Unit)? = null,
-    var onUnroutedClick: ((Float, Float) -> Boolean)? = null
+    var onUnroutedClick: ((Float, Float) -> Boolean)? = null,
+    var onCursorShapeChanged: ((CursorShape) -> Unit)? = null
 ) {
     @Volatile
     private var inputBackend: InputBackend? = backend
 
+    private var lastNotifiedShape: CursorShape? = null
     private var activeDragTarget: OverlayHitTarget? = null
     private var activeDragInjectedToBackend: Boolean = false
     private var activePassThroughDrag: Boolean = false
@@ -98,6 +100,7 @@ class InputInjectionBridge(
                         shape = shape
                     )
                 }
+                notifyCursorShape(shape)
                 onCursorMoved?.invoke(action.x, action.y)
                 if (hit == null) {
                     val backend = inputBackend
@@ -135,6 +138,7 @@ class InputInjectionBridge(
                         clickRippleNonce = it.clickRippleNonce + 1L
                     )
                 }
+                notifyCursorShape(shape)
                 onCursorMoved?.invoke(action.x, action.y)
 
                 if (hit != null) {
@@ -173,6 +177,7 @@ class InputInjectionBridge(
                         clickRippleNonce = it.clickRippleNonce + 1L
                     )
                 }
+                notifyCursorShape(shape)
                 onCursorMoved?.invoke(action.x, action.y)
 
                 if (hit != null) {
@@ -211,6 +216,7 @@ class InputInjectionBridge(
                         clickRippleNonce = it.clickRippleNonce + 1L
                     )
                 }
+                notifyCursorShape(shape)
                 onCursorMoved?.invoke(action.x, action.y)
 
                 if (hit != null) {
@@ -248,6 +254,7 @@ class InputInjectionBridge(
                         rightClickHoldProgress = 0f
                     )
                 }
+                notifyCursorShape(action.shape)
                 onCursorMoved?.invoke(action.x, action.y)
 
                 val hit = hitTestRegistry.hitTest(action.x, action.y)
@@ -278,6 +285,7 @@ class InputInjectionBridge(
                         shape = action.shape
                     )
                 }
+                notifyCursorShape(action.shape)
                 onCursorMoved?.invoke(action.x, action.y)
 
                 val target = activeDragTarget
@@ -298,6 +306,7 @@ class InputInjectionBridge(
                         shape = shape
                     )
                 }
+                notifyCursorShape(shape)
                 onCursorMoved?.invoke(action.x, action.y)
 
                 val target = activeDragTarget
@@ -329,6 +338,7 @@ class InputInjectionBridge(
                         shape = CursorShape.SCROLL_BADGE
                     )
                 }
+                notifyCursorShape(CursorShape.SCROLL_BADGE)
 
                 val hit = hitTestRegistry.hitTest(action.x, action.y)
                 val backend = inputBackend ?: return
@@ -345,16 +355,27 @@ class InputInjectionBridge(
         }
     }
 
+    private fun notifyCursorShape(shape: CursorShape) {
+        if (shape != lastNotifiedShape) {
+            lastNotifiedShape = shape
+            onCursorShapeChanged?.invoke(shape)
+        }
+    }
+
     private fun shapeForHoverContext(context: HoverContext): CursorShape = when (context) {
         HoverContext.DEFAULT -> CursorShape.ARROW
         HoverContext.CLICKABLE -> CursorShape.HAND_POINTER
         HoverContext.DRAGGABLE_CONTENT -> CursorShape.ARROW
         HoverContext.TRANSFORM_HANDLE -> CursorShape.FREE_TRANSFORM
         HoverContext.TEXT_INPUT -> CursorShape.TEXT_IBEAM
+        HoverContext.RESIZE_EW -> CursorShape.RESIZE_EW
+        HoverContext.RESIZE_NS -> CursorShape.RESIZE_NS
+        HoverContext.RESIZE_NWSE -> CursorShape.RESIZE_NWSE
+        HoverContext.RESIZE_NESW -> CursorShape.RESIZE_NESW
     }
 
     private companion object {
-        const val PASS_THROUGH_CLICK_MS = 140L
-        const val PASS_THROUGH_DOUBLE_CLICK_MS = 260L
+        const val PASS_THROUGH_CLICK_MS = 65L
+        const val PASS_THROUGH_DOUBLE_CLICK_MS = 155L
     }
 }

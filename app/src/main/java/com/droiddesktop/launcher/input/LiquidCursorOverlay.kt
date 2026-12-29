@@ -82,6 +82,7 @@ class LiquidCursorOverlay(
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
+                windowAnimations = 0
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 title = "DroidDesktopCursorOverlay"
@@ -187,6 +188,7 @@ private class LiquidCursorView(context: Context) : View(context) {
     private val diamondPath = Path()
     private val scrollUpPath = Path()
     private val scrollDownPath = Path()
+    private val resizeDoubleArrowPath = Path()
     private val holdRectF = RectF()
     private val scrollRectF = RectF()
     private val scrollShadowRectF = RectF()
@@ -195,6 +197,7 @@ private class LiquidCursorView(context: Context) : View(context) {
     private var arrowGradient: LinearGradient? = null
     private var handPointerGradient: LinearGradient? = null
     private var handGrabGradient: LinearGradient? = null
+    private var resizeGradient: LinearGradient? = null
     private var scrollBodyGradient: LinearGradient? = null
     private var scrollRimGradient: LinearGradient? = null
     private val holdSweepGradient = SweepGradient(0f, 0f, HOLD_SWEEP_COLORS, null)
@@ -308,6 +311,10 @@ private class LiquidCursorView(context: Context) : View(context) {
                 CursorShape.FREE_TRANSFORM -> drawFreeTransformCursor(canvas, scale)
                 CursorShape.TEXT_IBEAM -> drawTextIBeamCursor(canvas, scale)
                 CursorShape.SCROLL_BADGE -> drawScrollBadgeCursor(canvas, scale)
+                CursorShape.RESIZE_EW -> drawResizeDoubleArrowCursor(canvas, 0f, scale)
+                CursorShape.RESIZE_NS -> drawResizeDoubleArrowCursor(canvas, 90f, scale)
+                CursorShape.RESIZE_NWSE -> drawResizeDoubleArrowCursor(canvas, 45f, scale)
+                CursorShape.RESIZE_NESW -> drawResizeDoubleArrowCursor(canvas, -45f, scale)
             }
         } finally {
             canvas.restore()
@@ -430,6 +437,30 @@ private class LiquidCursorView(context: Context) : View(context) {
 
         val holdRadius = 19f * s
         holdRectF.set(-holdRadius, -holdRadius, holdRadius, holdRadius)
+
+        val halfLen = 11.5f * s
+        val head = 4.6f * s
+        val wing = 4.2f * s
+        val shaft = 1.4f * s
+        resizeDoubleArrowPath.apply {
+            reset()
+            moveTo(-halfLen, 0f)
+            lineTo(-halfLen + head, -wing)
+            lineTo(-halfLen + head, -shaft)
+            lineTo(halfLen - head, -shaft)
+            lineTo(halfLen - head, -wing)
+            lineTo(halfLen, 0f)
+            lineTo(halfLen - head, wing)
+            lineTo(halfLen - head, shaft)
+            lineTo(-halfLen + head, shaft)
+            lineTo(-halfLen + head, wing)
+            close()
+        }
+        resizeGradient = LinearGradient(
+            -halfLen, -wing, halfLen, wing,
+            COLOR_SPECULAR_TOP, withAlpha(COLOR_PRISM_CYAN, 0.92f),
+            Shader.TileMode.CLAMP
+        )
     }
 
     private fun drawClickRipple(
@@ -637,6 +668,18 @@ private class LiquidCursorView(context: Context) : View(context) {
 
         // Down chevron.
         canvas.drawPath(scrollDownPath, strokePaint)
+    }
+
+    private fun drawResizeDoubleArrowCursor(canvas: Canvas, angleDeg: Float, s: Float) {
+        canvas.save()
+        if (angleDeg != 0f) {
+            canvas.rotate(angleDeg)
+        }
+        try {
+            drawShadowedLiquidPath(canvas, resizeDoubleArrowPath, resizeGradient, s)
+        } finally {
+            canvas.restore()
+        }
     }
 
     private fun drawShadowedLiquidPath(

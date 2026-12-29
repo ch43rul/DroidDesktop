@@ -21,10 +21,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.droiddesktop.launcher.DroidDesktopApp
 import com.droiddesktop.launcher.core.AppContainer
+import com.droiddesktop.launcher.core.DisplayInsetsReader
 import com.droiddesktop.launcher.shader.WallpaperMode
 import com.droiddesktop.launcher.ui.theme.DroidDesktopTheme
 
@@ -66,6 +68,20 @@ class DesktopActivity : ComponentActivity() {
         )
         WindowCompat.setDecorFitsSystemWindows(window, false)
         configureTranslucentSystemBars()
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { view, windowInsetsCompat ->
+            val platformInsets = windowInsetsCompat.toWindowInsets()
+            if (platformInsets != null) {
+                val safeInsets = DisplayInsetsReader.updateFromViewInsets(view, platformInsets)
+                val wm = getSystemService(WindowManager::class.java)
+                val bounds = wm?.let { runCatching { it.currentWindowMetrics.bounds }.getOrNull() }
+                val w = bounds?.width()?.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+                val h = bounds?.height()?.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+                if (w > 0 && h > 0) {
+                    container.updateDisplayMetrics(this@DesktopActivity, w, h, safeInsets)
+                }
+            }
+            windowInsetsCompat
+        }
 
         // Start foreground overlay service, load apps, OTG monitor, and built-in ADB daemon bridge.
         DesktopOverlayForegroundService.start(this)
@@ -195,12 +211,13 @@ class DesktopActivity : ComponentActivity() {
 
     private fun pushCurrentDisplayMetrics() {
         val wm = getSystemService(WindowManager::class.java)
+        val insets = DisplayInsetsReader.read(this, wm)
         val bounds = wm?.let { runCatching { it.currentWindowMetrics.bounds }.getOrNull() }
         if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
-            container.updateDisplayMetrics(this, bounds.width(), bounds.height())
+            container.updateDisplayMetrics(this, bounds.width(), bounds.height(), insets)
         } else {
             val dm = resources.displayMetrics
-            container.updateDisplayMetrics(this, dm.widthPixels, dm.heightPixels)
+            container.updateDisplayMetrics(this, dm.widthPixels, dm.heightPixels, insets)
         }
     }
 

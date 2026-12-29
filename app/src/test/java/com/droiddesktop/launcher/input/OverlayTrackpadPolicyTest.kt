@@ -243,4 +243,43 @@ class OverlayTrackpadPolicyTest {
             assertTrue("height must be >= 1 for size=$size", tiny.height >= 1)
         }
     }
+
+    @Test
+    fun computeSafeTrackpadRectSupportsAsymmetricNavBarAndCutoutInsets() {
+        val rightNavBar = OverlayTrackpadPolicy.computeSafeTrackpadRect(
+            displayWidth = 2400,
+            displayHeight = 1080,
+            topInsetPx = 72,
+            bottomInsetPx = 128,
+            leftInsetPx = 55,
+            rightInsetPx = 144
+        )
+        assertEquals(PixelRect(left = 55, top = 72, right = 2256, bottom = 952), rightNavBar)
+
+        val leftCutout = OverlayTrackpadPolicy.computeSafeTrackpadRect(
+            displayWidth = 2400,
+            displayHeight = 1080,
+            topInsetPx = 64,
+            bottomInsetPx = 120,
+            leftInsetPx = 96,
+            rightInsetPx = 55
+        )
+        assertEquals(PixelRect(left = 96, top = 64, right = 2345, bottom = 960), leftCutout)
+    }
+
+    @Test
+    fun computeSafeTrackpadRectPreservesRealizableLeftAndTopInsetsAboveOneThird() {
+        val largeLeft = OverlayTrackpadPolicy.computeSafeTrackpadRect(
+            displayWidth = 599,
+            displayHeight = 480,
+            topInsetPx = 200,
+            bottomInsetPx = 0,
+            leftInsetPx = 200,
+            rightInsetPx = 0
+        )
+        assertEquals(200, largeLeft.left)
+        assertEquals(200, largeLeft.top)
+        assertEquals(599, largeLeft.right)
+        assertEquals(480, largeLeft.bottom)
+    }
 }

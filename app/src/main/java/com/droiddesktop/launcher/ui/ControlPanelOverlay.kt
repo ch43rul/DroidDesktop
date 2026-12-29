@@ -103,8 +103,18 @@ fun ControlPanelOverlay(
     val displaySize by container.currentDisplaySize.collectAsState()
 
     val isDaemonConnected = daemonState == DaemonConnectionState.CONNECTED
-    val isNullImeActive = remember(daemonState) { container.isNullImeActive() }
-    val isDefaultHome = remember { container.isDefaultHome() }
+    var isNullImeActive by remember { mutableStateOf(false) }
+    var isDefaultHome by remember { mutableStateOf(false) }
+    LaunchedEffect(daemonState) {
+        val imeActive = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            container.isNullImeActive()
+        }
+        val homeActive = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            container.isDefaultHome()
+        }
+        isNullImeActive = imeActive
+        isDefaultHome = homeActive
+    }
 
     val daemonDotColor = when {
         isDaemonConnected -> GlassPalette.PrismEmerald

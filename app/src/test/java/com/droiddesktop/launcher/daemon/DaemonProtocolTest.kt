@@ -177,4 +177,82 @@ class DaemonProtocolTest {
         assertEquals(listOf(launched), decoded)
         assertTrue(decoded.single().isFreeform)
     }
+
+    @Test
+    fun encodeDecodeTaskListPreservesFocusAndZOrderAndLegacySevenFields() {
+        val tasks = listOf(
+            DaemonTaskInfo(
+                taskId = 201,
+                packageName = "com.google.android.apps.docs",
+                bounds = PixelRect(800, 60, 2240, 960),
+                windowingMode = DaemonTaskInfo.WINDOWING_MODE_FREEFORM,
+                isFocused = true,
+                zOrderIndex = 0
+            ),
+            DaemonTaskInfo(
+                taskId = 202,
+                packageName = "com.android.documentsui",
+                bounds = PixelRect(20, 60, 1200, 960),
+                windowingMode = DaemonTaskInfo.WINDOWING_MODE_FREEFORM,
+                isFocused = false,
+                zOrderIndex = 1
+            )
+        )
+
+        val encoded = DaemonProtocol.encodeTaskList(tasks)
+        val decoded = DaemonProtocol.decodeTaskList(encoded)
+        assertEquals(tasks, decoded)
+        assertTrue(decoded[0].isFocused)
+        assertEquals(0, decoded[0].zOrderIndex)
+        assertFalse(decoded[1].isFocused)
+        assertEquals(1, decoded[1].zOrderIndex)
+
+        val legacyPayload = "301,com.legacy.app,10,20,500,600,5"
+        val legacyDecoded = DaemonProtocol.decodeTaskList(legacyPayload).single()
+        assertEquals(301, legacyDecoded.taskId)
+        assertEquals("com.legacy.app", legacyDecoded.packageName)
+        assertFalse(legacyDecoded.isFocused)
+        assertEquals(0, legacyDecoded.zOrderIndex)
+    }
+
+    @Test
+    fun encodeStripsCrLfAndDecodeTrimsAllNineFields() {
+        val encoded = DaemonProtocol.encodeTaskList(
+            listOf(
+                DaemonTaskInfo(
+                    taskId = 42,
+                    packageName = "com.evil\r\nINJECTED\nLINE\rONLY",
+                    bounds = PixelRect(10, 20, 800, 600),
+                    windowingMode = DaemonTaskInfo.WINDOWING_MODE_FREEFORM,
+                    isFocused = true,
+                    zOrderIndex = 3
+                )
+            )
+        )
+        assertFalse(encoded.contains('\r'))
+        assertFalse(encoded.contains('\n'))
+        assertEquals("com.evilINJECTEDLINEONLY", DaemonProtocol.decodeTaskList(encoded).single().packageName)
+
+        val padded = " 114 , com.ws.app , 10 , 20 , 500 , 600 , 5 , 1 , 3 "
+        val decoded = DaemonProtocol.decodeTaskList(padded).single()
+        assertEquals(114, decoded.taskId)
+        assertEquals("com.ws.app", decoded.packageName)
+        assertEquals(PixelRect(10, 20, 500, 600), decoded.bounds)
+        assertEquals(5, decoded.windowingMode)
+        assertTrue(decoded.isFocused)
+        assertEquals(3, decoded.zOrderIndex)
+    }
+
+    @Test
+    fun pointerIconCommand_allowsOnlyExpectedAndroidTypes() {
+        assertEquals("SET_POINTER_ICON", DaemonProtocol.CMD_SET_POINTER_ICON)
+        assertTrue(0 in DaemonProtocol.ALLOWED_POINTER_ICON_TYPES)
+        assertTrue(1000 in DaemonProtocol.ALLOWED_POINTER_ICON_TYPES)
+        assertTrue(1014 in DaemonProtocol.ALLOWED_POINTER_ICON_TYPES)
+        assertTrue(1015 in DaemonProtocol.ALLOWED_POINTER_ICON_TYPES)
+        assertTrue(1016 in DaemonProtocol.ALLOWED_POINTER_ICON_TYPES)
+        assertTrue(1017 in DaemonProtocol.ALLOWED_POINTER_ICON_TYPES)
+        assertFalse(9999 in DaemonProtocol.ALLOWED_POINTER_ICON_TYPES)
+        assertFalse(-1 in DaemonProtocol.ALLOWED_POINTER_ICON_TYPES)
+    }
 }

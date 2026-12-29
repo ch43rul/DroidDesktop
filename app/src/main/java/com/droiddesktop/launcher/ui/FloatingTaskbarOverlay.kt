@@ -12,7 +12,6 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -32,6 +31,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -85,6 +85,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droiddesktop.launcher.core.AppContainer
 import com.droiddesktop.launcher.core.AppInfo
+import com.droiddesktop.launcher.core.DisplayInsetsReader
 import com.droiddesktop.launcher.core.SettingsStore
 import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.input.HoverContext
@@ -93,6 +94,7 @@ import com.droiddesktop.launcher.shader.applyCrossWindowBlur
 import com.droiddesktop.launcher.shader.liquidGlass
 import com.droiddesktop.launcher.tiling.ManagedWindow
 import com.droiddesktop.launcher.tiling.PixelRect
+import com.droiddesktop.launcher.tiling.SystemSafeInsets
 import com.droiddesktop.launcher.tiling.TilingLayoutMode
 import com.droiddesktop.launcher.ui.theme.DroidDesktopTheme
 import com.droiddesktop.launcher.ui.theme.GlassPalette
@@ -153,6 +155,7 @@ class FloatingTaskbarOverlay(
 
     private var lastDisplayWidth = 1080
     private var lastDisplayHeight = 2400
+    private var lastInsets: SystemSafeInsets = SystemSafeInsets()
     private var uiScale: Float = SettingsStore.DEFAULT_UI_SCALE_PERCENT / 100f
 
     private val _isAttachedFlow = MutableStateFlow(false)
@@ -164,32 +167,62 @@ class FloatingTaskbarOverlay(
     val taskbarReservedBottomPx: Int
         get() = Companion.taskbarReservedBottomPx(
             context.resources.displayMetrics.density,
-            readSystemNavBarBottomPx(context, windowManager),
+            DisplayInsetsReader.read(context, windowManager).bottom,
             uiScale
         )
 
+    private var pendingTaskbarRefresh: Runnable? = null
+    private var pendingPopupRefresh: Runnable? = null
+
     private fun scheduleTaskbarHitRefresh(view: ComposeView) {
+        pendingTaskbarRefresh?.let {
+            view.removeCallbacks(it)
+            mainHandler.removeCallbacks(it)
+        }
         val refresh = Runnable {
             if (taskbarView === view && view.visibility == View.VISIBLE) {
                 view.requestLayout()
                 taskbarHitEpoch.intValue++
             }
         }
+        pendingTaskbarRefresh = refresh
         view.post(refresh)
-        mainHandler.postDelayed(refresh, 60L)
-        mainHandler.postDelayed(refresh, 180L)
+        mainHandler.postDelayed(refresh, 48L)
     }
 
     private fun schedulePopupHitRefresh(view: ComposeView) {
+        pendingPopupRefresh?.let {
+            view.removeCallbacks(it)
+            mainHandler.removeCallbacks(it)
+        }
         val refresh = Runnable {
             if (popupView === view && view.visibility == View.VISIBLE) {
                 view.requestLayout()
                 popupHitEpoch.intValue++
             }
         }
+        pendingPopupRefresh = refresh
         view.post(refresh)
-        mainHandler.postDelayed(refresh, 60L)
-        mainHandler.postDelayed(refresh, 180L)
+        mainHandler.postDelayed(refresh, 48L)
+    }
+
+    private fun applyTaskbarBounds(
+        wm: WindowManager,
+        tView: ComposeView,
+        tParams: WindowManager.LayoutParams,
+        insets: SystemSafeInsets
+    ) {
+        val rawDensity = context.resources.displayMetrics.density
+        val safeW = (lastDisplayWidth - insets.left - insets.right).coerceAtLeast(240)
+        val pillWidth = (safeW * TASKBAR_WIDTH_FRACTION).roundToInt()
+            .coerceIn(minOf(240, safeW), safeW)
+        tParams.gravity = Gravity.BOTTOM or Gravity.LEFT
+        tParams.width = pillWidth
+        tParams.height = (TASKBAR_HEIGHT_DP * rawDensity * uiScale).roundToInt()
+        tParams.x = insets.left + (safeW - pillWidth) / 2
+        tParams.y = insets.bottom + (TASKBAR_BOTTOM_MARGIN_DP * rawDensity * uiScale).roundToInt()
+        runCatching { wm.updateViewLayout(tView, tParams) }
+        scheduleTaskbarHitRefresh(tView)
     }
 
     fun updateUiScale(scale: Float) {
@@ -201,18 +234,13 @@ class FloatingTaskbarOverlay(
             if (uiScale == clamped) return@runOnMain
             uiScale = clamped
             val wm = windowManager ?: return@runOnMain
-            val rawDensity = context.resources.displayMetrics.density
-            val navBarBottomPx = readSystemNavBarBottomPx(context, wm)
+            val insets = DisplayInsetsReader.read(context, wm)
+            lastInsets = insets
 
             val tView = taskbarView
             val tParams = taskbarParams
             if (tView != null && tParams != null) {
-                tParams.width = (lastDisplayWidth * TASKBAR_WIDTH_FRACTION).roundToInt().coerceAtLeast(240)
-                tParams.height = (TASKBAR_HEIGHT_DP * rawDensity * uiScale).roundToInt()
-                tParams.x = 0
-                tParams.y = navBarBottomPx + (TASKBAR_BOTTOM_MARGIN_DP * rawDensity * uiScale).roundToInt()
-                runCatching { wm.updateViewLayout(tView, tParams) }
-                scheduleTaskbarHitRefresh(tView)
+                applyTaskbarBounds(wm, tView, tParams, insets)
             }
 
             if (!isHiddenForWizard && lastPopupSnapshot.anyVisible) {
@@ -232,6 +260,7 @@ class FloatingTaskbarOverlay(
             val (initW, initH) = container.currentDisplaySize.value
             lastDisplayWidth = initW.coerceAtLeast(320)
             lastDisplayHeight = initH.coerceAtLeast(320)
+            lastInsets = DisplayInsetsReader.read(context, windowManager)
             uiScale = container.effectiveOverlayUiScale.value.coerceIn(
                 SettingsStore.MIN_UI_SCALE_PERCENT / 100f,
                 SettingsStore.MAX_UI_SCALE_PERCENT / 100f
@@ -257,7 +286,7 @@ class FloatingTaskbarOverlay(
             val params = createTaskbarLayoutParams(
                 windowType = overlayType,
                 displayWidth = lastDisplayWidth,
-                navBarBottomPx = readSystemNavBarBottomPx(context, windowManager)
+                insets = lastInsets
             )
             if (isHiddenForWizard) {
                 params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -347,17 +376,12 @@ class FloatingTaskbarOverlay(
                 container.hitTestRegistry.unregisterByPrefix("context:")
             } else {
                 if (tView != null && tParams != null) {
-                    val rawDensity = context.resources.displayMetrics.density
-                    val navBarBottomPx = readSystemNavBarBottomPx(context, wm)
+                    val insets = DisplayInsetsReader.read(context, wm)
+                    lastInsets = insets
                     tParams.flags = tParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                    tParams.width = (lastDisplayWidth * TASKBAR_WIDTH_FRACTION).roundToInt().coerceAtLeast(240)
-                    tParams.height = (TASKBAR_HEIGHT_DP * rawDensity * uiScale).roundToInt()
-                    tParams.x = 0
-                    tParams.y = navBarBottomPx + (TASKBAR_BOTTOM_MARGIN_DP * rawDensity * uiScale).roundToInt()
                     tView.visibility = View.VISIBLE
                     tOwner?.onResume()
-                    runCatching { wm.updateViewLayout(tView, tParams) }
-                    scheduleTaskbarHitRefresh(tView)
+                    applyTaskbarBounds(wm, tView, tParams, insets)
                 }
                 updatePopupWindowState(lastPopupSnapshot)
                 container.bringCursorToFront()
@@ -365,23 +389,18 @@ class FloatingTaskbarOverlay(
         }
     }
 
-    fun updateDisplaySize(widthPx: Int, heightPx: Int) {
+    fun updateDisplaySize(widthPx: Int, heightPx: Int, insets: SystemSafeInsets? = null) {
         runOnMain {
             lastDisplayWidth = widthPx.coerceAtLeast(320)
             lastDisplayHeight = heightPx.coerceAtLeast(320)
             val wm = windowManager ?: return@runOnMain
-            val rawDensity = context.resources.displayMetrics.density
-            val navBarBottomPx = readSystemNavBarBottomPx(context, wm)
+            val effectiveInsets = insets ?: DisplayInsetsReader.read(context, wm)
+            lastInsets = effectiveInsets
 
             val tView = taskbarView
             val tParams = taskbarParams
             if (tView != null && tParams != null) {
-                tParams.width = (lastDisplayWidth * TASKBAR_WIDTH_FRACTION).roundToInt().coerceAtLeast(240)
-                tParams.height = (TASKBAR_HEIGHT_DP * rawDensity * uiScale).roundToInt()
-                tParams.x = 0
-                tParams.y = navBarBottomPx + (TASKBAR_BOTTOM_MARGIN_DP * rawDensity * uiScale).roundToInt()
-                runCatching { wm.updateViewLayout(tView, tParams) }
-                scheduleTaskbarHitRefresh(tView)
+                applyTaskbarBounds(wm, tView, tParams, effectiveInsets)
             }
 
             if (!isHiddenForWizard && lastPopupSnapshot.anyVisible) {
@@ -451,31 +470,36 @@ class FloatingTaskbarOverlay(
         val wasVisible = pView.visibility == View.VISIBLE
         if (snapshot.anyVisible) {
             val rawDensity = context.resources.displayMetrics.density
-            val navBarBottomPx = readSystemNavBarBottomPx(context, wm)
-            val sideInsetPx = (lastDisplayWidth * 0.025f).roundToInt()
+            val insets = DisplayInsetsReader.read(context, wm)
+            lastInsets = insets
+            val safeW = (lastDisplayWidth - insets.left - insets.right).coerceAtLeast(1)
+            val sideInsetPx = (safeW * 0.025f).roundToInt()
                 .coerceAtLeast((8f * rawDensity * uiScale).roundToInt())
-            val popupBottomOffsetPx = navBarBottomPx +
+            val popupBottomOffsetPx = insets.bottom +
                 ((TASKBAR_HEIGHT_DP + TASKBAR_BOTTOM_MARGIN_DP + 6f) * rawDensity * uiScale).roundToInt()
 
             val focusableForSearch: Boolean
             when {
                 snapshot.contextMenu != null -> {
                     val bounds = computeContextMenuBounds(
-                        snapshot.contextMenu,
-                        lastDisplayWidth,
-                        lastDisplayHeight,
-                        rawDensity,
+                        request = snapshot.contextMenu,
+                        screenWidthPx = lastDisplayWidth,
+                        screenHeightPx = lastDisplayHeight,
+                        density = rawDensity,
                         bottomReservedPx = taskbarReservedBottomPx,
-                        uiScale = uiScale
+                        uiScale = uiScale,
+                        leftInsetPx = insets.left,
+                        rightInsetPx = insets.right,
+                        topInsetPx = insets.top
                     )
                     if (snapshot.contextMenu.anchorAbove) {
-                        pParams.gravity = Gravity.BOTTOM or Gravity.START
+                        pParams.gravity = Gravity.BOTTOM or Gravity.LEFT
                         pParams.width = bounds.width
                         pParams.height = WindowManager.LayoutParams.WRAP_CONTENT
                         pParams.x = bounds.left
                         pParams.y = popupBottomOffsetPx
                     } else {
-                        pParams.gravity = Gravity.TOP or Gravity.START
+                        pParams.gravity = Gravity.TOP or Gravity.LEFT
                         pParams.width = bounds.width
                         pParams.height = WindowManager.LayoutParams.WRAP_CONTENT
                         pParams.x = bounds.left
@@ -484,18 +508,18 @@ class FloatingTaskbarOverlay(
                     focusableForSearch = false
                 }
                 snapshot.startOpen -> {
-                    pParams.gravity = Gravity.BOTTOM or Gravity.START
+                    pParams.gravity = Gravity.BOTTOM or Gravity.LEFT
                     pParams.width = WindowManager.LayoutParams.WRAP_CONTENT
                     pParams.height = WindowManager.LayoutParams.WRAP_CONTENT
-                    pParams.x = sideInsetPx
+                    pParams.x = insets.left + sideInsetPx
                     pParams.y = popupBottomOffsetPx
                     focusableForSearch = true
                 }
                 else -> {
-                    pParams.gravity = Gravity.BOTTOM or Gravity.END
+                    pParams.gravity = Gravity.BOTTOM or Gravity.RIGHT
                     pParams.width = WindowManager.LayoutParams.WRAP_CONTENT
                     pParams.height = WindowManager.LayoutParams.WRAP_CONTENT
-                    pParams.x = sideInsetPx
+                    pParams.x = insets.right + sideInsetPx
                     pParams.y = popupBottomOffsetPx
                     focusableForSearch = false
                 }
@@ -511,9 +535,6 @@ class FloatingTaskbarOverlay(
             pView.visibility = View.VISIBLE
             pOwner.onResume()
             schedulePopupHitRefresh(pView)
-            if (!wasVisible) {
-                container.bringCursorToFront()
-            }
         } else {
             pParams.width = WindowManager.LayoutParams.WRAP_CONTENT
             pParams.height = WindowManager.LayoutParams.WRAP_CONTENT
@@ -530,12 +551,14 @@ class FloatingTaskbarOverlay(
     private fun createTaskbarLayoutParams(
         windowType: Int,
         displayWidth: Int,
-        navBarBottomPx: Int
+        insets: SystemSafeInsets
     ): WindowManager.LayoutParams {
         val rawDensity = context.resources.displayMetrics.density
-        val pillWidth = (displayWidth * TASKBAR_WIDTH_FRACTION).roundToInt().coerceAtLeast(240)
+        val safeW = (displayWidth - insets.left - insets.right).coerceAtLeast(240)
+        val pillWidth = (safeW * TASKBAR_WIDTH_FRACTION).roundToInt()
+            .coerceIn(minOf(240, safeW), safeW)
         val pillHeight = (TASKBAR_HEIGHT_DP * rawDensity * uiScale).roundToInt()
-        val bottomOffset = navBarBottomPx + (TASKBAR_BOTTOM_MARGIN_DP * rawDensity * uiScale).roundToInt()
+        val bottomOffset = insets.bottom + (TASKBAR_BOTTOM_MARGIN_DP * rawDensity * uiScale).roundToInt()
         val params = WindowManager.LayoutParams(
             pillWidth,
             pillHeight,
@@ -545,11 +568,12 @@ class FloatingTaskbarOverlay(
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            x = 0
+            gravity = Gravity.BOTTOM or Gravity.LEFT
+            x = insets.left + (safeW - pillWidth) / 2
             y = bottomOffset
             fitInsetsTypes = 0
             fitInsetsSides = 0
+            windowAnimations = 0
             layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             title = "DroidDesktopTaskbar"
@@ -571,9 +595,10 @@ class FloatingTaskbarOverlay(
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.START
+            gravity = Gravity.BOTTOM or Gravity.LEFT
             fitInsetsTypes = 0
             fitInsetsSides = 0
+            windowAnimations = 0
             layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             title = "DroidDesktopPopups"
@@ -595,17 +620,8 @@ class FloatingTaskbarOverlay(
         const val TASKBAR_CORNER_RADIUS_DP = 18f
         const val TASKBAR_WIDTH_FRACTION = 0.95f
 
-        fun readSystemNavBarBottomPx(context: Context, windowManager: WindowManager? = null): Int {
-            val wm = windowManager ?: context.getSystemService(WindowManager::class.java)
-            val inset = wm?.let {
-                runCatching {
-                    it.currentWindowMetrics.windowInsets
-                        .getInsets(WindowInsets.Type.navigationBars())
-                        .bottom
-                }.getOrDefault(0)
-            } ?: 0
-            return inset.coerceAtLeast(0)
-        }
+        fun readSystemNavBarBottomPx(context: Context, windowManager: WindowManager? = null): Int =
+            DisplayInsetsReader.readSystemNavBarBottomPx(context, windowManager)
 
         fun taskbarReservedBottomPx(
             density: Float,
@@ -624,8 +640,16 @@ private fun TaskbarPopupHostContent(container: AppContainer) {
     val controlOpen by container.isControlPanelOpen.collectAsState()
     val contextMenu by container.contextMenuState.collectAsState()
     val displaySize by container.currentDisplaySize.collectAsState()
+    val safeInsets by container.safeInsets.collectAsState()
     val effectiveUiScale by container.effectiveOverlayUiScale.collectAsState()
     val context = LocalContext.current
+
+    val rawDensity = context.resources.displayMetrics.density
+    val safeW = (displaySize.first - safeInsets.left - safeInsets.right).coerceAtLeast(1)
+    val sideInsetPx = (safeW * 0.025f).roundToInt()
+        .coerceAtLeast((8f * rawDensity * effectiveUiScale).roundToInt())
+    val maxPopupWidthPx = (safeW - sideInsetPx * 2).coerceAtLeast(1)
+    val maxPopupWidthDp = (maxPopupWidthPx / rawDensity).dp
 
     when {
         contextMenu != null -> {
@@ -639,11 +663,17 @@ private fun TaskbarPopupHostContent(container: AppContainer) {
                 useOwnOffset = false,
                 container = container,
                 bottomReservedPx = container.taskbarOverlay.taskbarReservedBottomPx,
-                uiScale = effectiveUiScale
+                uiScale = effectiveUiScale,
+                leftInsetPx = safeInsets.left,
+                rightInsetPx = safeInsets.right,
+                topInsetPx = safeInsets.top
             )
         }
         startOpen -> {
-            StartMenuOverlay(container = container)
+            StartMenuOverlay(
+                container = container,
+                modifier = Modifier.widthIn(max = maxPopupWidthDp)
+            )
         }
         controlOpen -> {
             ControlPanelOverlay(
@@ -655,7 +685,8 @@ private fun TaskbarPopupHostContent(container: AppContainer) {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     }
                     runCatching { context.startActivity(intent) }
-                }
+                },
+                modifier = Modifier.widthIn(max = maxPopupWidthDp)
             )
         }
     }

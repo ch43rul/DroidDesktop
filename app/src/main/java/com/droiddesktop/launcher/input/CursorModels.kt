@@ -1,5 +1,7 @@
 package com.droiddesktop.launcher.input
 
+import com.droiddesktop.launcher.tiling.ResizeEdge
+
 /**
  * Visual desktop cursor silhouettes rendered by [LiquidCursorOverlay].
  */
@@ -9,7 +11,11 @@ enum class CursorShape {
     HAND_GRAB,
     FREE_TRANSFORM,
     TEXT_IBEAM,
-    SCROLL_BADGE
+    SCROLL_BADGE,
+    RESIZE_EW,
+    RESIZE_NS,
+    RESIZE_NWSE,
+    RESIZE_NESW
 }
 
 /**
@@ -21,7 +27,31 @@ enum class HoverContext {
     CLICKABLE,
     DRAGGABLE_CONTENT,
     TRANSFORM_HANDLE,
-    TEXT_INPUT
+    TEXT_INPUT,
+    RESIZE_EW,
+    RESIZE_NS,
+    RESIZE_NWSE,
+    RESIZE_NESW
+}
+
+fun ResizeEdge.toHoverContext(): HoverContext = when (this) {
+    ResizeEdge.LEFT, ResizeEdge.RIGHT -> HoverContext.RESIZE_EW
+    ResizeEdge.TOP, ResizeEdge.BOTTOM -> HoverContext.RESIZE_NS
+    ResizeEdge.TOP_LEFT, ResizeEdge.BOTTOM_RIGHT -> HoverContext.RESIZE_NWSE
+    ResizeEdge.TOP_RIGHT, ResizeEdge.BOTTOM_LEFT -> HoverContext.RESIZE_NESW
+    ResizeEdge.NONE -> HoverContext.DEFAULT
+}
+
+fun CursorShape.toAndroidPointerIconType(): Int = when (this) {
+    CursorShape.RESIZE_EW -> 1014
+    CursorShape.RESIZE_NS -> 1015
+    CursorShape.RESIZE_NESW -> 1016
+    CursorShape.RESIZE_NWSE -> 1017
+    CursorShape.HAND_POINTER -> 1002
+    CursorShape.HAND_GRAB -> 1021
+    CursorShape.TEXT_IBEAM -> 1008
+    CursorShape.FREE_TRANSFORM -> 1013
+    CursorShape.ARROW, CursorShape.SCROLL_BADGE -> 1000
 }
 
 /**

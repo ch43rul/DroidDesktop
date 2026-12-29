@@ -57,8 +57,6 @@ fun LiquidMeshWallpaper(
     val context = LocalContext.current
     val isDesktopVisible by shaderEngine.isDesktopVisible.collectAsState()
     val effectivePreset by shaderEngine.effectivePreset.collectAsState()
-    val cursorPos by shaderEngine.cursorPosition.collectAsState()
-    val tilt by shaderEngine.tiltVector.collectAsState()
 
     val maxBitmapDim = remember(context) {
         val dm = context.resources.displayMetrics
@@ -121,9 +119,7 @@ fun LiquidMeshWallpaper(
                     modifier = modifier,
                     shaderEngine = shaderEngine,
                     isDesktopVisible = isDesktopVisible,
-                    effectivePreset = effectivePreset,
-                    cursorPos = cursorPos,
-                    tilt = tilt
+                    effectivePreset = effectivePreset
                 )
             }
         }
@@ -167,9 +163,7 @@ fun LiquidMeshWallpaper(
                 modifier = modifier,
                 shaderEngine = shaderEngine,
                 isDesktopVisible = isDesktopVisible,
-                effectivePreset = effectivePreset,
-                cursorPos = cursorPos,
-                tilt = tilt
+                effectivePreset = effectivePreset
             )
         }
     }
@@ -180,9 +174,7 @@ private fun LiquidMeshCanvas(
     modifier: Modifier,
     shaderEngine: LiquidGlassShaderEngine,
     isDesktopVisible: Boolean,
-    effectivePreset: GlassQualityPreset,
-    cursorPos: Offset,
-    tilt: Pair<Float, Float>
+    effectivePreset: GlassQualityPreset
 ) {
     val shader = remember(shaderEngine) {
         shaderEngine.getOrCreateShader(
@@ -228,6 +220,8 @@ private fun LiquidMeshCanvas(
         if (w <= 0f || h <= 0f) return@Canvas
 
         val t = timeSec.floatValue
+        val cursorPos = shaderEngine.cursorPosition.value
+        val tilt = shaderEngine.tiltVector.value
         val nativeCanvas = drawContext.canvas.nativeCanvas
         val renderedShader = if (shader != null && nativeCanvas.isHardwareAccelerated) {
             runCatching {

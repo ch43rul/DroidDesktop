@@ -18,6 +18,7 @@ import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.droiddesktop.launcher.DroidDesktopApp
 import com.droiddesktop.launcher.R
+import com.droiddesktop.launcher.core.DisplayInsetsReader
 
 /**
  * Persistent foreground service keeping the 95% Liquid Glass taskbar, freeform window chrome
@@ -82,7 +83,6 @@ class DesktopOverlayForegroundService : Service() {
         if (container?.isNullImeActive() == true) {
             container.restorePreviousIme()
         }
-        container?.resetSystemDensityIfApplied()
         container?.sensorTiltTracker?.stop()
         super.onDestroy()
     }
@@ -90,13 +90,14 @@ class DesktopOverlayForegroundService : Service() {
     private fun pushCurrentDisplayMetrics() {
         val container = (application as? DroidDesktopApp)?.container ?: return
         val wm = getSystemService(WindowManager::class.java)
+        val insets = DisplayInsetsReader.read(this, wm)
         val bounds = wm?.let { runCatching { it.currentWindowMetrics.bounds }.getOrNull() }
         if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
-            container.updateDisplayMetrics(this, bounds.width(), bounds.height())
+            container.updateDisplayMetrics(this, bounds.width(), bounds.height(), insets)
         } else {
             val dm = resources.displayMetrics
             if (dm.widthPixels > 0 && dm.heightPixels > 0) {
-                container.updateDisplayMetrics(this, dm.widthPixels, dm.heightPixels)
+                container.updateDisplayMetrics(this, dm.widthPixels, dm.heightPixels, insets)
             }
         }
     }

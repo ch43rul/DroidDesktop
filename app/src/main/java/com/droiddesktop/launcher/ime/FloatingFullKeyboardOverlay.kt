@@ -63,8 +63,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -78,7 +81,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.droiddesktop.launcher.core.DisplayInsetsReader
+import com.droiddesktop.launcher.tiling.GhostFrameOverlay
 import com.droiddesktop.launcher.tiling.PixelRect
+import com.droiddesktop.launcher.tiling.ResizeEdge
+import com.droiddesktop.launcher.tiling.ResizeMath
+import com.droiddesktop.launcher.tiling.SystemSafeInsets
 import com.droiddesktop.launcher.ui.OverlayLifecycleOwner
 import com.droiddesktop.launcher.ui.theme.DroidDesktopTheme
 import com.droiddesktop.launcher.ui.theme.GlassPalette
@@ -88,6 +96,14 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+/**
+ * Screen-space resize handle strip exposed for trackpad cursor hit-testing on the keyboard.
+ */
+data class KeyboardResizeHandle(
+    val edge: ResizeEdge,
+    val rect: PixelRect
+)
 
 /**
  * Decoupled key/hardware dispatch callback implemented by the host shell so the IME overlay
@@ -100,89 +116,171 @@ interface KeyboardKeyDispatcher {
 }
 
 /**
- * Draggable, resizable Liquid Glass Full 100% ANSI + Multimedia floating keyboard overlay.
+ * Draggable, freeform-resizable Liquid Glass Full 100% ANSI + Multimedia floating keyboard overlay.
  *
- * Shown strictly on demand via [setVisible]. While visible, reports its live screen [PixelRect]
- * via [onBoundsChanged] so the full-screen trackpad delegates direct finger touches natively
- * inside the keyboard; reports `null` whenever hidden or destroyed.
+ * Respects all four system bar / cutout edges via [KeyboardBoundsMath] so `WIDE` Full Keyboard
+ * never overflows behind landscape navigation bars, drives move & resize via [GhostFrameOverlay]
+ * with a single `updateViewLayout()` commit on release, and exposes corner/edge resize handles
+ * for both direct touch and trackpad double-arrow cursor scaling.
  */
 class FloatingFullKeyboardOverlay(
     private val context: Context,
     private val dispatcher: KeyboardKeyDispatcher,
     private val onBoundsChanged: (PixelRect?) -> Unit,
     private val onVisibilityChanged: (Boolean) -> Unit = {},
-    private val onScaleSelectedPersist: (KeyboardScale) -> Unit = {}
+    private val onScaleSelectedPersist: (KeyboardScale) -> Unit = {},
+    private val ghostFrameOverlay: GhostFrameOverlay? = null,
+    private val onResizeHandlesChanged: (List<KeyboardResizeHandle>, PixelRect?) -> Unit = { _, _ -> },
+    private val onCustomSizeRatioPersisted: (Float?, Float?) -> Unit = { _, _ -> }
 ) {
 
     private companion object {
         const val INITIAL_REPEAT_DELAY_MS = 420L
         const val REPEAT_INTERVAL_MS = 55L
         const val BRIGHTNESS_STEP = 0.08f
-        const val BLUR_BEHIND_RADIUS_PX = 26
         const val BOTTOM_TASKBAR_CLEARANCE_DP = 48f
-        const val MIN_HEIGHT_SIMPLE_DP = 168f
-        const val MIN_HEIGHT_DP = 186f
-        const val MIN_WIDTH_DP = 280f
-        const val MAX_HEIGHT_FRACTION = 0.62f
         const val HEADER_DRAG_HEIGHT_DP = 30f
         const val HEADER_CONTROLS_FIXED_DP = 73f
         const val HEADER_CONTROLS_TEXT_DP = 102f
         const val HEADER_MIN_DRAG_ZONE_DP = 36f
+        const val RESIZE_EDGE_DP = 12f
+        const val RESIZE_CORNER_DP = 28f
+
+        val SHELL_SHAPE = RoundedCornerShape(16.dp)
+        val HEADER_SHAPE = RoundedCornerShape(8.dp)
+        val SWITCHER_SHAPE = RoundedCornerShape(6.dp)
+        val SWITCHER_PILL_SHAPE = RoundedCornerShape(4.5.dp)
+        val MODIFIER_PILL_SHAPE = RoundedCornerShape(5.dp)
+        val KEY_SHAPE_COMPACT = RoundedCornerShape(4.dp)
+        val KEY_SHAPE_STANDARD = RoundedCornerShape(6.dp)
+
+        val SHELL_BRUSH = Brush.verticalGradient(
+            colors = listOf(
+                Color(0xDC0A1729),
+                Color(0xE8071120)
+            )
+        )
+        val SHELL_BORDER_BRUSH = Brush.verticalGradient(
+            colors = listOf(
+                GlassPalette.GlassBorderHighlight,
+                GlassPalette.GlassBorderSubtle,
+                Color(0x2A72E8FF)
+            )
+        )
     }
 
     private inner class KeyboardDragHostLayout(context: Context) : FrameLayout(context) {
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
         private var dragStartRawX = 0f
         private var dragStartRawY = 0f
-        private var dragStartWinX = 0
-        private var dragStartWinY = 0
+        private var initialBounds = PixelRect(0, 0, 0, 0)
+        private var previewBounds = PixelRect(0, 0, 0, 0)
         private var isDragging = false
         private var inHeaderDragZone = false
+        private var resizeEdge = ResizeEdge.NONE
+        private var isResizing = false
 
-        private fun resetDragState() {
+        private fun resetGesture() {
             inHeaderDragZone = false
             isDragging = false
+            resizeEdge = ResizeEdge.NONE
+            isResizing = false
+        }
+
+        private fun computeHeaderControlsRect(winW: Int, winH: Int, density: Float): PixelRect {
+            val fontFactor = context.resources.configuration.fontScale.coerceIn(1f, 1.5f)
+            val controlsReservePx = (HEADER_CONTROLS_FIXED_DP * density +
+                HEADER_CONTROLS_TEXT_DP * density * fontFactor).roundToInt()
+            val headerBottom = (HEADER_DRAG_HEIGHT_DP * density).roundToInt().coerceAtMost(winH)
+            val left = (winW - controlsReservePx).coerceAtLeast((HEADER_MIN_DRAG_ZONE_DP * density).roundToInt())
+            return PixelRect(left, 0, winW, headerBottom)
         }
 
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
             val density = context.resources.displayMetrics.density
-            val headerDragBottomPx = HEADER_DRAG_HEIGHT_DP * density
-            val fontFactor = context.resources.configuration.fontScale.coerceIn(1f, 1.5f)
-            val controlsReservePx = HEADER_CONTROLS_FIXED_DP * density +
-                HEADER_CONTROLS_TEXT_DP * density * fontFactor
-            val maxDragX = (width - controlsReservePx).coerceAtLeast(HEADER_MIN_DRAG_ZONE_DP * density)
+            val params = this@FloatingFullKeyboardOverlay.layoutParams ?: return false
+            val curW = if (lastWidthPx > 0) lastWidthPx else width.coerceAtLeast(params.width)
+            val curH = if (lastHeightPx > 0) lastHeightPx else height.coerceAtLeast(params.height)
+            val controlsRect = computeHeaderControlsRect(curW, curH, density)
 
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    val insideHeader = ev.y in 0f..headerDragBottomPx && ev.x in 0f..maxDragX
-                    if (insideHeader) {
-                        val params = this@FloatingFullKeyboardOverlay.layoutParams
+                    val localBounds = PixelRect(0, 0, curW, curH)
+                    val edgePx = (RESIZE_EDGE_DP * density).roundToInt().coerceAtLeast(10)
+                    val cornerPx = (RESIZE_CORNER_DP * density).roundToInt().coerceAtLeast(24)
+                    val hitEdge = ResizeMath.hitTestResizeEdge(
+                        x = ev.x,
+                        y = ev.y,
+                        bounds = localBounds,
+                        edgeThicknessPx = edgePx,
+                        cornerSizePx = cornerPx,
+                        excludeRects = listOf(controlsRect)
+                    )
+                    if (hitEdge != ResizeEdge.NONE) {
                         dragStartRawX = ev.rawX
                         dragStartRawY = ev.rawY
-                        dragStartWinX = params?.x ?: 0
-                        dragStartWinY = params?.y ?: 0
+                        initialBounds = PixelRect(params.x, params.y, params.x + curW, params.y + curH)
+                        previewBounds = initialBounds
+                        resizeEdge = hitEdge
+                        isResizing = false
+                        inHeaderDragZone = false
+                        isDragging = false
+                        return false
+                    }
+
+                    val headerDragBottomPx = HEADER_DRAG_HEIGHT_DP * density
+                    val insideHeader = ev.y in 0f..headerDragBottomPx && ev.x in 0f..controlsRect.left.toFloat()
+                    if (insideHeader) {
+                        dragStartRawX = ev.rawX
+                        dragStartRawY = ev.rawY
+                        initialBounds = PixelRect(params.x, params.y, params.x + curW, params.y + curH)
+                        previewBounds = initialBounds
                         inHeaderDragZone = true
                         isDragging = false
+                        resizeEdge = ResizeEdge.NONE
+                        isResizing = false
                     } else {
-                        resetDragState()
+                        resetGesture()
                     }
                     return false
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    if (inHeaderDragZone && !isDragging) {
-                        val dist = hypot(ev.rawX - dragStartRawX, ev.rawY - dragStartRawY)
-                        if (dist > touchSlop) {
-                            isDragging = true
-                            parent?.requestDisallowInterceptTouchEvent(true)
-                            return true
-                        }
+                    val dist = hypot(ev.rawX - dragStartRawX, ev.rawY - dragStartRawY)
+                    if (resizeEdge != ResizeEdge.NONE && !isResizing && dist > touchSlop * 0.5f) {
+                        isResizing = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        ghostFrameOverlay?.show(
+                            initialRect = initialBounds,
+                            label = currentScale.displayName,
+                            activeEdge = resizeEdge,
+                            pointerX = ev.rawX,
+                            pointerY = ev.rawY,
+                            showTouchCursorBadge = true
+                        )
+                        return true
+                    }
+                    if (inHeaderDragZone && !isDragging && dist > touchSlop) {
+                        isDragging = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        ghostFrameOverlay?.show(
+                            initialRect = initialBounds,
+                            label = currentScale.displayName,
+                            activeEdge = ResizeEdge.NONE,
+                            pointerX = ev.rawX,
+                            pointerY = ev.rawY,
+                            showTouchCursorBadge = false
+                        )
+                        return true
                     }
                     return false
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    resetDragState()
+                    if (isResizing || isDragging) {
+                        commitGhostGesture(wasResize = isResizing)
+                    }
+                    resetGesture()
                     return false
                 }
 
@@ -193,32 +291,72 @@ class FloatingFullKeyboardOverlay(
         override fun onTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    // Claim non-clickable header touches so subsequent ACTION_MOVE events reach us.
-                    return inHeaderDragZone
+                    return inHeaderDragZone || resizeEdge != ResizeEdge.NONE
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    if (inHeaderDragZone && !isDragging) {
-                        val dist = hypot(ev.rawX - dragStartRawX, ev.rawY - dragStartRawY)
-                        if (dist > touchSlop) {
-                            isDragging = true
-                            parent?.requestDisallowInterceptTouchEvent(true)
-                        }
+                    val dist = hypot(ev.rawX - dragStartRawX, ev.rawY - dragStartRawY)
+                    if (resizeEdge != ResizeEdge.NONE && !isResizing && dist > touchSlop * 0.5f) {
+                        isResizing = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        ghostFrameOverlay?.show(
+                            initialRect = initialBounds,
+                            label = currentScale.displayName,
+                            activeEdge = resizeEdge,
+                            pointerX = ev.rawX,
+                            pointerY = ev.rawY,
+                            showTouchCursorBadge = true
+                        )
+                    } else if (inHeaderDragZone && !isDragging && dist > touchSlop) {
+                        isDragging = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        ghostFrameOverlay?.show(
+                            initialRect = initialBounds,
+                            label = currentScale.displayName,
+                            activeEdge = ResizeEdge.NONE,
+                            pointerX = ev.rawX,
+                            pointerY = ev.rawY,
+                            showTouchCursorBadge = false
+                        )
                     }
-                    if (!isDragging) return super.onTouchEvent(ev)
-                    val targetX = dragStartWinX + (ev.rawX - dragStartRawX).roundToInt()
-                    val targetY = dragStartWinY + (ev.rawY - dragStartRawY).roundToInt()
-                    moveTo(targetX, targetY)
+
+                    if (!isResizing && !isDragging) return super.onTouchEvent(ev)
+                    val dx = (ev.rawX - dragStartRawX).roundToInt()
+                    val dy = (ev.rawY - dragStartRawY).roundToInt()
+                    val nextBounds = computeConstrainedDelta(initialBounds, resizeEdge, dx, dy)
+                    previewBounds = nextBounds
+                    if (ghostFrameOverlay != null) {
+                        ghostFrameOverlay.update(
+                            previewRect = nextBounds,
+                            activeEdge = if (isResizing) resizeEdge else ResizeEdge.NONE,
+                            pointerX = ev.rawX,
+                            pointerY = ev.rawY
+                        )
+                    } else {
+                        commitBoundsImmediate(nextBounds, persistRatio = isResizing)
+                    }
                     return true
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val handled = isDragging || inHeaderDragZone
-                    resetDragState()
+                    val active = isResizing || isDragging
+                    val wasResize = isResizing
+                    if (active) {
+                        commitGhostGesture(wasResize)
+                    }
+                    val handled = active || inHeaderDragZone || resizeEdge != ResizeEdge.NONE
+                    resetGesture()
                     return if (handled) true else super.onTouchEvent(ev)
                 }
 
-                else -> return if (isDragging) true else super.onTouchEvent(ev)
+                else -> return if (isResizing || isDragging) true else super.onTouchEvent(ev)
+            }
+        }
+
+        private fun commitGhostGesture(wasResize: Boolean) {
+            ghostFrameOverlay?.hide()
+            if (!previewBounds.isEmpty() && previewBounds != initialBounds) {
+                commitBoundsImmediate(previewBounds, persistRatio = wasResize)
             }
         }
     }
@@ -234,10 +372,22 @@ class FloatingFullKeyboardOverlay(
     private var lastReportedBounds: PixelRect? = null
     private var lastWidthPx: Int = 0
     private var lastHeightPx: Int = 0
+    private var cachedSafeInsets: SystemSafeInsets = DisplayInsetsReader.read(context, windowManager)
+
+    private var customWidthRatio: Float? = null
+    private var customHeightRatio: Float? = null
 
     private var hasCustomPosition = false
     private var savedX = 0
     private var savedY = 0
+
+    // External trackpad cursor gesture state.
+    private var extStartRawX = 0f
+    private var extStartRawY = 0f
+    private var extInitialBounds = PixelRect(0, 0, 0, 0)
+    private var extPreviewBounds = PixelRect(0, 0, 0, 0)
+    private var extResizeEdge = ResizeEdge.NONE
+    private var extIsDragging = false
 
     private var currentScale by mutableStateOf(KeyboardScale.STANDARD)
     private var modifierState by mutableStateOf(KeyboardModifierState())
@@ -251,6 +401,121 @@ class FloatingFullKeyboardOverlay(
 
     val isVisible: Boolean
         get() = visible
+
+    fun updateSafeInsets(insets: SystemSafeInsets) {
+        runOnMain {
+            if (cachedSafeInsets == insets) return@runOnMain
+            cachedSafeInsets = insets
+            val params = layoutParams ?: return@runOnMain
+            val (screenW, screenH) = currentScreenSize()
+            val density = context.resources.displayMetrics.density
+            val cur = PixelRect(params.x, params.y, params.x + lastWidthPx, params.y + lastHeightPx)
+            val clamped = KeyboardBoundsMath.clampBounds(cur, screenW, screenH, insets, currentScale, density)
+            commitBoundsImmediate(clamped, persistRatio = false)
+        }
+    }
+
+    fun setCustomSizeRatios(widthRatio: Float?, heightRatio: Float?) {
+        runOnMain {
+            val cleanW = widthRatio?.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.20f, 1.0f)
+            val cleanH = heightRatio?.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.15f, KeyboardBoundsMath.MAX_HEIGHT_FRACTION)
+            if (customWidthRatio == cleanW && customHeightRatio == cleanH) return@runOnMain
+            customWidthRatio = cleanW
+            customHeightRatio = cleanH
+        }
+    }
+
+    fun beginExternalResize(edge: ResizeEdge, rawX: Float, rawY: Float) {
+        runOnMain {
+            val params = layoutParams ?: return@runOnMain
+            extResizeEdge = edge
+            extIsDragging = false
+            extStartRawX = rawX
+            extStartRawY = rawY
+            extInitialBounds = PixelRect(params.x, params.y, params.x + lastWidthPx, params.y + lastHeightPx)
+            extPreviewBounds = extInitialBounds
+            ghostFrameOverlay?.show(
+                initialRect = extInitialBounds,
+                label = currentScale.displayName,
+                activeEdge = edge,
+                pointerX = rawX,
+                pointerY = rawY,
+                showTouchCursorBadge = false
+            )
+        }
+    }
+
+    fun updateExternalResize(edge: ResizeEdge, rawX: Float, rawY: Float) {
+        runOnMain {
+            if (extResizeEdge == ResizeEdge.NONE) return@runOnMain
+            val dx = (rawX - extStartRawX).roundToInt()
+            val dy = (rawY - extStartRawY).roundToInt()
+            val next = computeConstrainedDelta(extInitialBounds, edge, dx, dy)
+            extPreviewBounds = next
+            if (ghostFrameOverlay != null) {
+                ghostFrameOverlay.update(next, activeEdge = edge, pointerX = rawX, pointerY = rawY)
+            } else {
+                commitBoundsImmediate(next, persistRatio = true)
+            }
+        }
+    }
+
+    fun endExternalResize() {
+        runOnMain {
+            if (extResizeEdge == ResizeEdge.NONE) return@runOnMain
+            ghostFrameOverlay?.hide()
+            if (!extPreviewBounds.isEmpty() && extPreviewBounds != extInitialBounds) {
+                commitBoundsImmediate(extPreviewBounds, persistRatio = true)
+            }
+            extResizeEdge = ResizeEdge.NONE
+        }
+    }
+
+    fun beginExternalDrag(rawX: Float, rawY: Float) {
+        runOnMain {
+            val params = layoutParams ?: return@runOnMain
+            extIsDragging = true
+            extResizeEdge = ResizeEdge.NONE
+            extStartRawX = rawX
+            extStartRawY = rawY
+            extInitialBounds = PixelRect(params.x, params.y, params.x + lastWidthPx, params.y + lastHeightPx)
+            extPreviewBounds = extInitialBounds
+            ghostFrameOverlay?.show(
+                initialRect = extInitialBounds,
+                label = currentScale.displayName,
+                activeEdge = ResizeEdge.NONE,
+                pointerX = rawX,
+                pointerY = rawY,
+                showTouchCursorBadge = false
+            )
+        }
+    }
+
+    fun updateExternalDrag(rawX: Float, rawY: Float) {
+        runOnMain {
+            if (!extIsDragging) return@runOnMain
+            val dx = (rawX - extStartRawX).roundToInt()
+            val dy = (rawY - extStartRawY).roundToInt()
+            val next = computeConstrainedDelta(extInitialBounds, ResizeEdge.NONE, dx, dy)
+            extPreviewBounds = next
+            if (ghostFrameOverlay != null) {
+                ghostFrameOverlay.update(next, activeEdge = ResizeEdge.NONE, pointerX = rawX, pointerY = rawY)
+            } else {
+                commitBoundsImmediate(next, persistRatio = false)
+            }
+        }
+    }
+
+    fun endExternalDrag() {
+        runOnMain {
+            if (!extIsDragging) return@runOnMain
+            extIsDragging = false
+            ghostFrameOverlay?.hide()
+            if (!extPreviewBounds.isEmpty() && extPreviewBounds != extInitialBounds) {
+                commitBoundsImmediate(extPreviewBounds, persistRatio = false)
+            }
+        }
+    }
 
     fun setVisible(visible: Boolean) {
         runOnMain {
@@ -267,34 +532,39 @@ class FloatingFullKeyboardOverlay(
         }
     }
 
-    fun updateScale(scale: KeyboardScale) {
+    fun updateScale(scale: KeyboardScale, clearCustomRatio: Boolean = false) {
         runOnMain {
+            if (clearCustomRatio) {
+                customWidthRatio = null
+                customHeightRatio = null
+                onCustomSizeRatioPersisted(null, null)
+            }
             if (currentScale == scale && layoutParams == null) return@runOnMain
             currentScale = scale
-            val params = layoutParams ?: return@runOnMain
-            val host = hostContainer ?: return@runOnMain
+            if (layoutParams == null || hostContainer == null) return@runOnMain
             val (screenW, screenH) = currentScreenSize()
-            val prevBottom = params.y + params.height
-            val prevCenterX = params.x + params.width / 2
-            val (newW, newH) = computeWindowSize(screenW, screenH, scale)
-            params.width = newW
-            params.height = newH
-            val clamped = clampPosition(
-                x = prevCenterX - newW / 2,
-                y = prevBottom - newH,
-                width = newW,
-                height = newH,
+            val insets = resolveSafeInsets()
+            val density = context.resources.displayMetrics.density
+            val clearance = (BOTTOM_TASKBAR_CLEARANCE_DP * density).roundToInt()
+            val target = KeyboardBoundsMath.computeDefaultBounds(
                 screenW = screenW,
-                screenH = screenH
+                screenH = screenH,
+                insets = insets,
+                scale = scale,
+                density = density,
+                taskbarClearancePx = clearance,
+                customWidthRatio = customWidthRatio,
+                customHeightRatio = customHeightRatio
             )
-            params.x = clamped.first
-            params.y = clamped.second
-            savedX = params.x
-            savedY = params.y
-            lastWidthPx = newW
-            lastHeightPx = newH
-            runCatching { windowManager.updateViewLayout(host, params) }
-            emitBounds(params.x, params.y, newW, newH)
+            val prevParams = layoutParams!!
+            val anchored = PixelRect(
+                left = (prevParams.x + prevParams.width / 2) - target.width / 2,
+                top = (prevParams.y + prevParams.height) - target.height,
+                right = (prevParams.x + prevParams.width / 2) - target.width / 2 + target.width,
+                bottom = prevParams.y + prevParams.height
+            )
+            val clamped = KeyboardBoundsMath.clampBounds(anchored, screenW, screenH, insets, scale, density)
+            commitBoundsImmediate(clamped, persistRatio = false)
         }
     }
 
@@ -306,43 +576,47 @@ class FloatingFullKeyboardOverlay(
 
     private fun attachOverlay() {
         val (screenW, screenH) = currentScreenSize()
-        val (winW, winH) = computeWindowSize(screenW, screenH, currentScale)
+        val insets = resolveSafeInsets()
         val density = context.resources.displayMetrics.density
-        val navBarBottomPx = readNavBarBottomPx()
-        val statusBarTopPx = readStatusBarInsetPx()
-        val defaultX = ((screenW - winW) / 2).coerceAtLeast(0)
-        val defaultY = (screenH - winH - navBarBottomPx - (BOTTOM_TASKBAR_CLEARANCE_DP * density).roundToInt())
-            .coerceAtLeast(statusBarTopPx)
-        val (startX, startY) = if (hasCustomPosition) {
-            clampPosition(savedX, savedY, winW, winH, screenW, screenH)
+        val clearance = (BOTTOM_TASKBAR_CLEARANCE_DP * density).roundToInt()
+        val defaults = KeyboardBoundsMath.computeDefaultBounds(
+            screenW = screenW,
+            screenH = screenH,
+            insets = insets,
+            scale = currentScale,
+            density = density,
+            taskbarClearancePx = clearance,
+            customWidthRatio = customWidthRatio,
+            customHeightRatio = customHeightRatio
+        )
+        val initial = if (hasCustomPosition) {
+            KeyboardBoundsMath.clampBounds(
+                PixelRect(savedX, savedY, savedX + defaults.width, savedY + defaults.height),
+                screenW, screenH, insets, currentScale, density
+            )
         } else {
-            defaultX to defaultY
+            defaults
         }
 
         val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                WindowManager.LayoutParams.FLAG_BLUR_BEHIND
-            } else {
-                0
-            }
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
 
         val params = WindowManager.LayoutParams(
-            winW,
-            winH,
+            initial.width,
+            initial.height,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             flags,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = startX
-            y = startY
+            gravity = Gravity.TOP or Gravity.LEFT
+            x = initial.left
+            y = initial.top
             fitInsetsTypes = 0
             fitInsetsSides = 0
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                blurBehindRadius = BLUR_BEHIND_RADIUS_PX
-            }
+            windowAnimations = 0
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             title = "DroidDesktopFullKeyboard"
         }
 
@@ -355,7 +629,7 @@ class FloatingFullKeyboardOverlay(
                         scale = currentScale,
                         modifierState = modifierState,
                         onScaleSelected = { preset ->
-                            updateScale(preset)
+                            updateScale(preset, clearCustomRatio = true)
                             onScaleSelectedPersist(preset)
                         },
                         onClose = { setVisible(false) },
@@ -398,16 +672,19 @@ class FloatingFullKeyboardOverlay(
         hostContainer = host
         composeView = view
         layoutParams = params
-        lastWidthPx = winW
-        lastHeightPx = winH
-        savedX = startX
-        savedY = startY
+        lastWidthPx = initial.width
+        lastHeightPx = initial.height
+        savedX = initial.left
+        savedY = initial.top
         visible = true
-        emitBounds(startX, startY, winW, winH)
+        emitBounds(initial.left, initial.top, initial.width, initial.height)
     }
 
     private fun detachOverlay() {
         visible = false
+        ghostFrameOverlay?.hide()
+        extResizeEdge = ResizeEdge.NONE
+        extIsDragging = false
         heldModifierIds.clear()
         chordUsedModifiers.clear()
         modifierState = modifierState.consumeOneShotModifiers()
@@ -427,28 +704,66 @@ class FloatingFullKeyboardOverlay(
         owner?.destroy()
     }
 
-    private fun moveTo(targetX: Int, targetY: Int) {
+    private fun computeConstrainedDelta(
+        initial: PixelRect,
+        edge: ResizeEdge,
+        dx: Int,
+        dy: Int
+    ): PixelRect {
+        val (screenW, screenH) = currentScreenSize()
+        val insets = resolveSafeInsets()
+        val density = context.resources.displayMetrics.density
+        val safeArea = KeyboardBoundsMath.computeSafeArea(screenW, screenH, insets)
+        val (minW, minH) = KeyboardBoundsMath.minSizePx(safeArea, currentScale, density)
+        val maxH = KeyboardBoundsMath.maxHeightPx(safeArea, minH)
+        return ResizeMath.applyResizeDelta(
+            initialBounds = initial,
+            edge = edge,
+            dx = dx,
+            dy = dy,
+            safeArea = safeArea,
+            minWidth = minW,
+            minHeight = minH,
+            maxWidth = safeArea.width,
+            maxHeight = maxH
+        )
+    }
+
+    private fun commitBoundsImmediate(bounds: PixelRect, persistRatio: Boolean) {
         val params = layoutParams ?: return
         val host = hostContainer ?: return
         val (screenW, screenH) = currentScreenSize()
-        val width = if (lastWidthPx > 0) lastWidthPx else params.width
-        val height = if (lastHeightPx > 0) lastHeightPx else params.height
-        val (clampedX, clampedY) = clampPosition(
-            x = targetX,
-            y = targetY,
-            width = width,
-            height = height,
-            screenW = screenW,
-            screenH = screenH
-        )
-        if (clampedX == params.x && clampedY == params.y) return
-        params.x = clampedX
-        params.y = clampedY
-        savedX = clampedX
-        savedY = clampedY
+        val insets = resolveSafeInsets()
+        val density = context.resources.displayMetrics.density
+        val clamped = KeyboardBoundsMath.clampBounds(bounds, screenW, screenH, insets, currentScale, density)
+
+        val changed = params.x != clamped.left ||
+            params.y != clamped.top ||
+            params.width != clamped.width ||
+            params.height != clamped.height
+        params.x = clamped.left
+        params.y = clamped.top
+        params.width = clamped.width
+        params.height = clamped.height
+        savedX = clamped.left
+        savedY = clamped.top
+        lastWidthPx = clamped.width
+        lastHeightPx = clamped.height
         hasCustomPosition = true
-        runCatching { windowManager.updateViewLayout(host, params) }
-        emitBounds(clampedX, clampedY, width, height)
+
+        if (changed) {
+            runCatching { windowManager.updateViewLayout(host, params) }
+        }
+        if (persistRatio) {
+            val safeArea = KeyboardBoundsMath.computeSafeArea(screenW, screenH, insets)
+            val wRatio = (clamped.width.toFloat() / safeArea.width.coerceAtLeast(1).toFloat()).coerceIn(0.20f, 1.0f)
+            val hRatio = (clamped.height.toFloat() / safeArea.height.coerceAtLeast(1).toFloat())
+                .coerceIn(0.15f, KeyboardBoundsMath.MAX_HEIGHT_FRACTION)
+            customWidthRatio = wRatio
+            customHeightRatio = hRatio
+            onCustomSizeRatioPersisted(wRatio, hRatio)
+        }
+        emitBounds(clamped.left, clamped.top, clamped.width, clamped.height)
     }
 
     private fun handleKeyDown(spec: KeySpec) {
@@ -627,6 +942,31 @@ class FloatingFullKeyboardOverlay(
         if (rect != lastReportedBounds) {
             lastReportedBounds = rect
             onBoundsChanged(rect)
+            val density = context.resources.displayMetrics.density
+            val edgePx = (RESIZE_EDGE_DP * density).roundToInt().coerceAtLeast(10)
+            val cornerPx = (RESIZE_CORNER_DP * density).roundToInt().coerceAtLeast(24)
+            val fontFactor = context.resources.configuration.fontScale.coerceIn(1f, 1.5f)
+            val controlsReservePx = (HEADER_CONTROLS_FIXED_DP * density +
+                HEADER_CONTROLS_TEXT_DP * density * fontFactor).roundToInt()
+            val headerBottom = (rect.top + (HEADER_DRAG_HEIGHT_DP * density).roundToInt()).coerceAtMost(rect.bottom)
+            val dragRight = (rect.right - controlsReservePx)
+                .coerceAtLeast(rect.left + (HEADER_MIN_DRAG_ZONE_DP * density).roundToInt())
+                .coerceAtMost(rect.right)
+            val dragRect = PixelRect(rect.left, rect.top, dragRight, headerBottom)
+            val halfMin = minOf(width, height) / 2
+            val e = edgePx.coerceIn(1, maxOf(1, halfMin))
+            val c = cornerPx.coerceIn(e, maxOf(e, halfMin))
+            val handles = listOf(
+                KeyboardResizeHandle(ResizeEdge.TOP_LEFT, PixelRect(rect.left, rect.top, rect.left + c, rect.top + c)),
+                KeyboardResizeHandle(ResizeEdge.TOP_RIGHT, PixelRect(rect.right - c, rect.top, rect.right, rect.top + c)),
+                KeyboardResizeHandle(ResizeEdge.BOTTOM_LEFT, PixelRect(rect.left, rect.bottom - c, rect.left + c, rect.bottom)),
+                KeyboardResizeHandle(ResizeEdge.BOTTOM_RIGHT, PixelRect(rect.right - c, rect.bottom - c, rect.right, rect.bottom)),
+                KeyboardResizeHandle(ResizeEdge.LEFT, PixelRect(rect.left, rect.top + c, rect.left + e, rect.bottom - c)),
+                KeyboardResizeHandle(ResizeEdge.RIGHT, PixelRect(rect.right - e, rect.top + c, rect.right, rect.bottom - c)),
+                KeyboardResizeHandle(ResizeEdge.TOP, PixelRect(rect.left + c, rect.top, rect.right - c, rect.top + e)),
+                KeyboardResizeHandle(ResizeEdge.BOTTOM, PixelRect(rect.left + c, rect.bottom - e, rect.right - c, rect.bottom))
+            ).filterNot { it.rect.isEmpty() }
+            onResizeHandlesChanged(handles, dragRect.takeUnless { it.isEmpty() })
         }
     }
 
@@ -634,6 +974,7 @@ class FloatingFullKeyboardOverlay(
         if (lastReportedBounds != null) {
             lastReportedBounds = null
             onBoundsChanged(null)
+            onResizeHandlesChanged(emptyList(), null)
         }
     }
 
@@ -642,50 +983,15 @@ class FloatingFullKeyboardOverlay(
         return bounds.width().coerceAtLeast(1) to bounds.height().coerceAtLeast(1)
     }
 
-    private fun computeWindowSize(screenW: Int, screenH: Int, scale: KeyboardScale): Pair<Int, Int> {
-        val density = context.resources.displayMetrics.density
-        val minW = (MIN_WIDTH_DP * density).roundToInt().coerceAtMost(screenW)
-        val minHeightDp = if (scale == KeyboardScale.COMPACT) MIN_HEIGHT_SIMPLE_DP else MIN_HEIGHT_DP
-        val minH = (minHeightDp * density).roundToInt().coerceAtMost(screenH)
-        val maxH = (screenH * MAX_HEIGHT_FRACTION).roundToInt().coerceAtLeast(minH)
-        val widthFraction = scale.widthFraction.coerceIn(0.75f, 0.98f)
-        val heightFraction = (scale.heightFraction * 0.88f).coerceIn(0.22f, 0.40f)
-        val width = (screenW * widthFraction).roundToInt().coerceIn(minW, screenW)
-        val height = (screenH * heightFraction).roundToInt().coerceIn(minH, maxH)
-        return width to height
-    }
-
-    private fun readStatusBarInsetPx(): Int {
-        val inset = runCatching {
-            windowManager.currentWindowMetrics.windowInsets
-                .getInsets(WindowInsets.Type.statusBars())
-                .top
-        }.getOrDefault(0)
-        if (inset > 0) return inset
-        val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
-        return if (resId > 0) {
-            runCatching { context.resources.getDimensionPixelSize(resId) }.getOrDefault(0)
-        } else {
-            0
-        }
-    }
-
-    private fun readNavBarBottomPx(): Int =
-        com.droiddesktop.launcher.ui.FloatingTaskbarOverlay
-            .readSystemNavBarBottomPx(context, windowManager)
-
-    private fun clampPosition(
-        x: Int,
-        y: Int,
-        width: Int,
-        height: Int,
-        screenW: Int,
-        screenH: Int
-    ): Pair<Int, Int> {
-        val minY = readStatusBarInsetPx().coerceIn(0, (screenH - height).coerceAtLeast(0))
-        val maxX = (screenW - width).coerceAtLeast(0)
-        val maxY = (screenH - height - readNavBarBottomPx()).coerceAtLeast(minY)
-        return x.coerceIn(0, maxX) to y.coerceIn(minY, maxY)
+    private fun resolveSafeInsets(): SystemSafeInsets {
+        val live = DisplayInsetsReader.read(context, windowManager)
+        cachedSafeInsets = SystemSafeInsets(
+            left = maxOf(live.left, 0),
+            top = maxOf(live.top, 0),
+            right = maxOf(live.right, 0),
+            bottom = maxOf(live.bottom, 0)
+        )
+        return cachedSafeInsets
     }
 
     private fun runOnMain(block: () -> Unit) {
@@ -707,30 +1013,33 @@ class FloatingFullKeyboardOverlay(
         onKeyUp: (KeySpec) -> Unit,
         onLayoutSizeChanged: (Int, Int) -> Unit
     ) {
-        val shape = RoundedCornerShape(16.dp)
-        val shellBrush = Brush.verticalGradient(
-            colors = listOf(
-                Color(0xD80A1729),
-                Color(0xE0071120)
-            )
-        )
-        val borderBrush = Brush.verticalGradient(
-            colors = listOf(
-                GlassPalette.GlassBorderHighlight,
-                GlassPalette.GlassBorderSubtle,
-                Color(0x2272E8FF)
-            )
-        )
-
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .onGloballyPositioned { coordinates ->
                     onLayoutSizeChanged(coordinates.size.width, coordinates.size.height)
                 }
-                .clip(shape)
-                .background(shellBrush)
-                .border(width = 1.dp, brush = borderBrush, shape = shape)
+                .clip(SHELL_SHAPE)
+                .background(SHELL_BRUSH)
+                .border(width = 1.dp, brush = SHELL_BORDER_BRUSH, shape = SHELL_SHAPE)
+                .drawWithContent {
+                    drawContent()
+                    // Subtle glowing L-shaped corner resize grips at bottom-left and bottom-right.
+                    val len = 18.dp.toPx().coerceAtMost(minOf(size.width, size.height) * 0.25f)
+                    val pad = 2.dp.toPx()
+                    val stroke = 2.2.dp.toPx()
+                    val glow = 4.4.dp.toPx()
+                    val glowColor = Color(0x4472E8FF)
+                    val gripColor = GlassPalette.PrismCyan
+                    drawLine(glowColor, Offset(pad, size.height - pad), Offset(pad + len, size.height - pad), glow, StrokeCap.Round)
+                    drawLine(glowColor, Offset(pad, size.height - pad - len), Offset(pad, size.height - pad), glow, StrokeCap.Round)
+                    drawLine(glowColor, Offset(size.width - pad - len, size.height - pad), Offset(size.width - pad, size.height - pad), glow, StrokeCap.Round)
+                    drawLine(glowColor, Offset(size.width - pad, size.height - pad - len), Offset(size.width - pad, size.height - pad), glow, StrokeCap.Round)
+                    drawLine(gripColor, Offset(pad, size.height - pad), Offset(pad + len, size.height - pad), stroke, StrokeCap.Round)
+                    drawLine(gripColor, Offset(pad, size.height - pad - len), Offset(pad, size.height - pad), stroke, StrokeCap.Round)
+                    drawLine(gripColor, Offset(size.width - pad - len, size.height - pad), Offset(size.width - pad, size.height - pad), stroke, StrokeCap.Round)
+                    drawLine(gripColor, Offset(size.width - pad, size.height - pad - len), Offset(size.width - pad, size.height - pad), stroke, StrokeCap.Round)
+                }
                 .padding(horizontal = 5.dp, vertical = 4.dp)
         ) {
             Column(
@@ -1301,9 +1610,9 @@ class FloatingFullKeyboardOverlay(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(22.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .clip(HEADER_SHAPE)
                 .background(Color(0x3D12263F))
-                .border(0.65.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(8.dp))
+                .border(0.65.dp, GlassPalette.GlassBorderSubtle, HEADER_SHAPE)
                 .padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -1346,9 +1655,9 @@ class FloatingFullKeyboardOverlay(
             // Scale switcher pills
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(SWITCHER_SHAPE)
                     .background(Color(0x40070C17))
-                    .border(0.5.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(6.dp))
+                    .border(0.5.dp, GlassPalette.GlassBorderSubtle, SWITCHER_SHAPE)
                     .padding(1.dp),
                 horizontalArrangement = Arrangement.spacedBy(1.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -1357,12 +1666,12 @@ class FloatingFullKeyboardOverlay(
                     val selected = preset == scale
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(4.5.dp))
+                            .clip(SWITCHER_PILL_SHAPE)
                             .background(if (selected) Color(0x5572E8FF) else Color.Transparent)
                             .border(
                                 width = if (selected) 0.6.dp else 0.dp,
                                 color = if (selected) GlassPalette.PrismCyan else Color.Transparent,
-                                shape = RoundedCornerShape(4.5.dp)
+                                shape = SWITCHER_PILL_SHAPE
                             )
                             .clickable { onScaleSelected(preset) }
                             .padding(horizontal = 5.dp, vertical = 1.dp),
@@ -1404,12 +1713,12 @@ class FloatingFullKeyboardOverlay(
     private fun ModifierPill(label: String, accent: Color, dim: Boolean = false) {
         Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(5.dp))
+                .clip(MODIFIER_PILL_SHAPE)
                 .background(if (dim) Color(0x280B1828) else accent.copy(alpha = 0.24f))
                 .border(
                     width = 0.65.dp,
                     color = if (dim) Color(0x44A7C0D8) else accent.copy(alpha = 0.85f),
-                    shape = RoundedCornerShape(5.dp)
+                    shape = MODIFIER_PILL_SHAPE
                 )
                 .padding(horizontal = 4.dp, vertical = 1.dp),
             contentAlignment = Alignment.Center
@@ -1476,8 +1785,7 @@ class FloatingFullKeyboardOverlay(
             spec.category == KeyCategory.MULTIMEDIA -> Color(0x55A78BFA)
             else -> GlassPalette.GlassBorderSubtle
         }
-        val cornerRadius = if (rowHeight < 26.dp) 4.dp else 6.dp
-        val shape = RoundedCornerShape(cornerRadius)
+        val shape = if (rowHeight < 26.dp) KEY_SHAPE_COMPACT else KEY_SHAPE_STANDARD
         val icon = keyIconFor(spec.keyCode)
 
         val resolvedPrimaryLabel = resolvePrimaryLabel(spec, modifierState)

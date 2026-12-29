@@ -57,14 +57,30 @@ object OverlayTrackpadPolicy {
         displayHeight: Int,
         topInsetPx: Int,
         bottomInsetPx: Int,
-        sideInsetPx: Int
+        sideInsetPx: Int = 0,
+        leftInsetPx: Int = sideInsetPx,
+        rightInsetPx: Int = sideInsetPx
     ): PixelRect {
         val safeW = displayWidth.coerceAtLeast(1)
         val safeH = displayHeight.coerceAtLeast(1)
-        val left = sideInsetPx.coerceIn(0, safeW / 3)
-        val right = (safeW - sideInsetPx).coerceIn(left + 1, safeW.coerceAtLeast(left + 1))
-        val top = topInsetPx.coerceIn(0, safeH / 3)
-        val bottom = (safeH - bottomInsetPx).coerceIn(top + 1, safeH.coerceAtLeast(top + 1))
+        val safeLeftIn = leftInsetPx.coerceAtLeast(0)
+        val safeRightIn = rightInsetPx.coerceAtLeast(0)
+        val safeTopIn = topInsetPx.coerceAtLeast(0)
+        val safeBottomIn = bottomInsetPx.coerceAtLeast(0)
+        val leftLimit = if (safeLeftIn.toLong() + safeRightIn.toLong() < safeW.toLong()) {
+            (safeW - 1).coerceAtLeast(0)
+        } else {
+            safeW / 3
+        }
+        val left = safeLeftIn.coerceIn(0, leftLimit)
+        val right = (safeW - safeRightIn).coerceIn(left + 1, safeW.coerceAtLeast(left + 1))
+        val topLimit = if (safeTopIn.toLong() + safeBottomIn.toLong() < safeH.toLong()) {
+            (safeH - 1).coerceAtLeast(0)
+        } else {
+            safeH / 3
+        }
+        val top = safeTopIn.coerceIn(0, topLimit)
+        val bottom = (safeH - safeBottomIn).coerceIn(top + 1, safeH.coerceAtLeast(top + 1))
         return PixelRect(left = left, top = top, right = right, bottom = bottom)
     }
 

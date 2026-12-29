@@ -1063,4 +1063,366 @@ class TilingLayoutEngineTest {
         assertTrue(coordinator.minimizedWindows.value.isEmpty())
         assertSlotsValid(coordinator.activeSlots.value, 4, landscape)
     }
+
+    @Test
+    fun computeUsableArea_respectsAsymmetricFourEdgeInsets() {
+        val rightNavBar = LayoutConstraints(
+            displayWidth = 2400,
+            displayHeight = 1080,
+            statusBarInsetPx = 72,
+            taskbarReservedBottomPx = 120,
+            titlebarHeightPx = 72,
+            gapPx = 12,
+            sidePaddingPx = 12,
+            leftInsetPx = 0,
+            rightInsetPx = 144,
+            bottomInsetPx = 0
+        )
+        val usableRight = TilingLayoutEngine.computeUsableArea(rightNavBar)
+        assertEquals(12, usableRight.left)
+        assertEquals(84, usableRight.top)
+        assertEquals(2244, usableRight.right)
+        assertEquals(948, usableRight.bottom)
+
+        val leftCutoutAndTallBottomInset = LayoutConstraints(
+            displayWidth = 2400,
+            displayHeight = 1080,
+            statusBarInsetPx = 64,
+            taskbarReservedBottomPx = 100,
+            titlebarHeightPx = 72,
+            gapPx = 10,
+            sidePaddingPx = 10,
+            leftInsetPx = 96,
+            rightInsetPx = 144,
+            bottomInsetPx = 160
+        )
+        val usableBoth = TilingLayoutEngine.computeUsableArea(leftCutoutAndTallBottomInset)
+        assertEquals(106, usableBoth.left)
+        assertEquals(74, usableBoth.top)
+        assertEquals(2246, usableBoth.right)
+        assertEquals(910, usableBoth.bottom)
+    }
+
+    @Test
+    fun equalColumns_landscapeWrapsToBalancedRowsRespecting240dpMinTileWidth() {
+        val densityCases = listOf(
+            720 to 15, // 240dp @ 3.0x
+            660 to 14  // 240dp @ 2.75x
+        )
+        for ((minW, gap) in densityCases) {
+            val constraints = LayoutConstraints(
+                displayWidth = 2400,
+                displayHeight = 1080,
+                statusBarInsetPx = 64,
+                taskbarReservedBottomPx = 128,
+                titlebarHeightPx = 72,
+                gapPx = gap,
+                sidePaddingPx = gap,
+                leftInsetPx = 0,
+                rightInsetPx = 144,
+                bottomInsetPx = 0,
+                minTileWidthPx = minW,
+                minTileHeightPx = (minW * 0.75f).toInt()
+            )
+            val usable = TilingLayoutEngine.computeUsableArea(constraints)
+
+            // 4 apps -> [2, 2]
+            val four = TilingLayoutEngine.computeSlots(makeWindows(4), TilingLayoutMode.EQUAL_COLUMNS, constraints)
+            assertSlotsValid(four, 4, constraints)
+            assertEquals(four[0].fullSlotRect.top, four[1].fullSlotRect.top)
+            assertEquals(four[2].fullSlotRect.top, four[3].fullSlotRect.top)
+            assertTrue(four[0].fullSlotRect.bottom <= four[2].fullSlotRect.top)
+            four.forEach { assertTrue("minW=$minW violated: ${it.fullSlotRect}", it.fullSlotRect.width >= minW) }
+
+            // 5 apps -> [3, 2]
+            val five = TilingLayoutEngine.computeSlots(makeWindows(5), TilingLayoutMode.EQUAL_COLUMNS, constraints)
+            assertSlotsValid(five, 5, constraints)
+            assertEquals(five[0].fullSlotRect.top, five[1].fullSlotRect.top)
+            assertEquals(five[1].fullSlotRect.top, five[2].fullSlotRect.top)
+            assertEquals(five[3].fullSlotRect.top, five[4].fullSlotRect.top)
+            assertTrue(five[0].fullSlotRect.bottom <= five[3].fullSlotRect.top)
+            five.forEach {
+                assertTrue("minW=$minW violated for 5 apps: ${it.fullSlotRect}", it.fullSlotRect.width >= minW)
+                assertTrue("Right nav bar overlap: ${it.fullSlotRect.right} > ${usable.right}", it.fullSlotRect.right <= usable.right)
+            }
+
+            // 6 apps -> [3, 3]
+            val six = TilingLayoutEngine.computeSlots(makeWindows(6), TilingLayoutMode.EQUAL_COLUMNS, constraints)
+            assertSlotsValid(six, 6, constraints)
+            assertEquals(six[0].fullSlotRect.top, six[1].fullSlotRect.top)
+            assertEquals(six[1].fullSlotRect.top, six[2].fullSlotRect.top)
+            assertEquals(six[3].fullSlotRect.top, six[4].fullSlotRect.top)
+            assertEquals(six[4].fullSlotRect.top, six[5].fullSlotRect.top)
+            six.forEach {
+                assertTrue("minW=$minW violated for 6 apps: ${it.fullSlotRect}", it.fullSlotRect.width >= minW)
+                assertTrue("Right nav bar overlap: ${it.fullSlotRect.right} > ${usable.right}", it.fullSlotRect.right <= usable.right)
+            }
+        }
+    }
+
+    @Test
+    fun equalColumns_degenerateNarrowDisplay_stacksVerticallyWithoutNegativeRects() {
+        val narrow = LayoutConstraints(
+            displayWidth = 500,
+            displayHeight = 400,
+            statusBarInsetPx = 10,
+            taskbarReservedBottomPx = 20,
+            titlebarHeightPx = 16,
+            gapPx = 8,
+            sidePaddingPx = 8,
+            minTileWidthPx = 720,
+            minTileHeightPx = 540
+        )
+        val slots = TilingLayoutEngine.computeSlots(makeWindows(4), TilingLayoutMode.EQUAL_COLUMNS, narrow)
+        assertSlotsValid(slots, 4, narrow)
+        val usable = TilingLayoutEngine.computeUsableArea(narrow)
+        for (i in slots.indices) {
+            assertEquals(usable.width, slots[i].fullSlotRect.width)
+            if (i > 0) {
+                assertTrue(slots[i - 1].fullSlotRect.bottom <= slots[i].fullSlotRect.top)
+            }
+        }
+    }
+
+    @Test
+    fun adaptiveMasterStack_narrowLandscape_wrapsBeforeViolatingMinTileWidth() {
+        val tight = LayoutConstraints(
+            displayWidth = 1800,
+            displayHeight = 1080,
+            statusBarInsetPx = 48,
+            taskbarReservedBottomPx = 108,
+            titlebarHeightPx = 64,
+            gapPx = 12,
+            sidePaddingPx = 12,
+            leftInsetPx = 0,
+            rightInsetPx = 144,
+            minTileWidthPx = 720,
+            minTileHeightPx = 540
+        )
+        val five = TilingLayoutEngine.computeSlots(makeWindows(5), TilingLayoutMode.ADAPTIVE_MASTER_STACK, tight)
+        assertSlotsValid(five, 5, tight)
+        // usableW = 1632 -> maxCols = 2 -> [2, 2, 1]
+        assertEquals(five[0].fullSlotRect.top, five[1].fullSlotRect.top)
+        assertEquals(five[2].fullSlotRect.top, five[3].fullSlotRect.top)
+        assertTrue(five[3].fullSlotRect.bottom <= five[4].fullSlotRect.top)
+        five.forEach { assertTrue("width=${it.fullSlotRect.width} < 720", it.fullSlotRect.width >= 720) }
+    }
+
+    @Test
+    fun freeform_clampsUsingDpAwareMinTileDimensions() {
+        val constraints = LayoutConstraints(
+            displayWidth = 2400,
+            displayHeight = 1080,
+            statusBarInsetPx = 48,
+            taskbarReservedBottomPx = 108,
+            titlebarHeightPx = 64,
+            gapPx = 8,
+            sidePaddingPx = 8,
+            rightInsetPx = 144,
+            minTileWidthPx = 720,
+            minTileHeightPx = 540
+        )
+        val tiny = ManagedWindow(
+            id = "tiny",
+            taskId = 1,
+            packageName = "com.example.tiny",
+            className = "Main",
+            label = "Tiny",
+            freeformBounds = PixelRect(100, 100, 200, 200)
+        )
+        val slot = TilingLayoutEngine.computeSlots(listOf(tiny), TilingLayoutMode.FREEFORM, constraints).single()
+        assertEquals(720, slot.fullSlotRect.width)
+        assertEquals(540, slot.fullSlotRect.height)
+        assertTrue(slot.fullSlotRect.right <= 2400 - 144 - 8)
+    }
+
+    @Test
+    fun syncFromPlatform_tracksFrontToBackZOrderAndFocusAndClearsOnEmpty() {
+        var visibleTasks: List<DaemonTaskInfo> = emptyList()
+        val coordinator = AutoTilingCoordinator(
+            platformActions = object : TilingPlatformActions {
+                override fun launchFreeform(pkg: String, cls: String, bounds: PixelRect) = Unit
+                override fun resizeTask(taskId: Int, bounds: PixelRect) = Unit
+                override fun focusTask(taskId: Int) = Unit
+                override fun minimizeTask(taskId: Int) = Unit
+                override fun closeTask(taskId: Int) = Unit
+                override fun queryVisibleTasks(onResult: (tasks: List<DaemonTaskInfo>) -> Unit) {
+                    onResult(visibleTasks)
+                }
+                override fun playGenieOpen(targetRect: PixelRect, iconX: Float, iconY: Float, label: String) = Unit
+                override fun playGenieMinimize(sourceRect: PixelRect, iconX: Float, iconY: Float, label: String) = Unit
+                override fun onDesktopVisibilityChanged(isDesktopVisible: Boolean) = Unit
+            },
+            initialConstraints = landscape
+        )
+        coordinator.setPrivilegedTilingActive(true)
+
+        visibleTasks = listOf(
+            DaemonTaskInfo(11, "com.example.back", PixelRect(0, 60, 1000, 900), DaemonTaskInfo.WINDOWING_MODE_FREEFORM, isFocused = false, zOrderIndex = 2),
+            DaemonTaskInfo(22, "com.example.top", PixelRect(500, 60, 1600, 900), DaemonTaskInfo.WINDOWING_MODE_FREEFORM, isFocused = true, zOrderIndex = 1),
+            DaemonTaskInfo(33, "com.example.mid", PixelRect(200, 60, 1200, 900), DaemonTaskInfo.WINDOWING_MODE_FREEFORM, isFocused = false, zOrderIndex = 0)
+        )
+        coordinator.syncFromPlatform()
+
+        assertEquals(listOf(22, 33, 11), coordinator.platformZOrderTaskIds.value)
+        assertEquals("com.example.top#22", coordinator.focusedWindowId.value)
+
+        visibleTasks = emptyList()
+        coordinator.syncFromPlatform()
+        assertTrue(coordinator.platformZOrderTaskIds.value.isEmpty())
+    }
+
+    @Test
+    fun adaptiveMasterStack_portraitPhones_wrapToSingleColumnMeetingMinTileWidth() {
+        val profiles = listOf(
+            720 to 15, // 1080x2400 @ 3.0x
+            660 to 14  // 1080x2400 @ 2.75x
+        )
+        for ((minW, gap) in profiles) {
+            val phonePortrait = LayoutConstraints(
+                displayWidth = 1080,
+                displayHeight = 2400,
+                statusBarInsetPx = 72,
+                taskbarReservedBottomPx = 288,
+                titlebarHeightPx = 78,
+                gapPx = gap,
+                sidePaddingPx = gap,
+                bottomInsetPx = 144,
+                minTileWidthPx = minW,
+                minTileHeightPx = (minW * 0.75f).toInt()
+            )
+            for (count in 3..6) {
+                val slots = TilingLayoutEngine.computeSlots(
+                    makeWindows(count),
+                    TilingLayoutMode.ADAPTIVE_MASTER_STACK,
+                    phonePortrait
+                )
+                assertSlotsValid(slots, count, phonePortrait)
+                slots.forEach { slot ->
+                    assertTrue(
+                        "Portrait minW=$minW count=$count violated: ${slot.fullSlotRect}",
+                        slot.fullSlotRect.width >= minW
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun pixelRect_intersectsRejectsEmptyAndWidthHeightAvoidOverflow() {
+        val inverted = PixelRect(left = 100, top = 100, right = 50, bottom = 50)
+        val zeroWidth = PixelRect(left = 100, top = 100, right = 100, bottom = 200)
+        val container = PixelRect(left = 0, top = 0, right = 200, bottom = 200)
+
+        assertTrue(inverted.isEmpty())
+        assertFalse(inverted.intersects(container))
+        assertFalse(container.intersects(inverted))
+        assertFalse(zeroWidth.intersects(container))
+
+        val huge = PixelRect(left = Int.MIN_VALUE, top = Int.MIN_VALUE, right = Int.MAX_VALUE, bottom = Int.MAX_VALUE)
+        assertEquals(Int.MAX_VALUE, huge.width)
+        assertEquals(Int.MAX_VALUE, huge.height)
+        assertFalse(huge.isEmpty())
+    }
+
+    @Test
+    fun coordinator_freeformMoveAndSetPositionUseMinTileDims_andFocusMatchesZOrderHead() {
+        val actions = FakeTilingPlatformActions()
+        val hiDpiLandscape = landscape.copy(
+            rightInsetPx = 144,
+            minTileWidthPx = 720,
+            minTileHeightPx = 540
+        )
+        val coordinator = AutoTilingCoordinator(
+            platformActions = actions,
+            initialConstraints = hiDpiLandscape,
+            initialLayoutMode = TilingLayoutMode.FREEFORM
+        )
+        coordinator.setPrivilegedTilingActive(true)
+
+        val app = AppInfo("com.example.minfreeform", "Main", "MinFree")
+        coordinator.launchApp(app)
+        actions.visibleTasks = listOf(
+            DaemonTaskInfo(10, app.packageName, PixelRect(100, 100, 400, 300), DaemonTaskInfo.WINDOWING_MODE_FREEFORM, isFocused = true, zOrderIndex = 9),
+            DaemonTaskInfo(20, "com.example.b", PixelRect(0, 60, 800, 600), DaemonTaskInfo.WINDOWING_MODE_FREEFORM, isFocused = true, zOrderIndex = 1)
+        )
+        coordinator.syncFromPlatform()
+
+        assertEquals(20, coordinator.platformZOrderTaskIds.value.first())
+        assertEquals("com.example.b#20", coordinator.focusedWindowId.value)
+
+        val moved = coordinator.moveFreeformWindow(app.componentKey, 50, 50)
+        assertNotNull(moved)
+        assertTrue(moved!!.fullSlotRect.width >= 720)
+        assertTrue(moved.fullSlotRect.height >= 540)
+
+        val positioned = coordinator.setFreeformPosition(app.componentKey, 20, 80)
+        assertNotNull(positioned)
+        assertTrue(positioned!!.fullSlotRect.width >= 720)
+        assertTrue(positioned.fullSlotRect.height >= 540)
+    }
+
+    @Test
+    fun coordinator_commitFreeformBoundsAndCommitFinalResizeFalseAvoidDuplicateIpc() {
+        val actions = FakeTilingPlatformActions()
+        val coordinator = AutoTilingCoordinator(
+            platformActions = actions,
+            initialConstraints = landscape,
+            initialLayoutMode = TilingLayoutMode.FREEFORM
+        )
+        coordinator.setPrivilegedTilingActive(true)
+        val app = AppInfo("com.example.commit", "Main", "Commit")
+        coordinator.launchApp(app)
+        actions.visibleTasks = listOf(
+            DaemonTaskInfo(77, app.packageName, PixelRect(100, 100, 700, 500), DaemonTaskInfo.WINDOWING_MODE_FREEFORM, isFocused = true, zOrderIndex = 0)
+        )
+        coordinator.syncFromPlatform()
+        actions.resizedTasks.clear()
+        actions.focusedTaskIds.clear()
+
+        coordinator.setWindowDragging(app.componentKey, true)
+        val target = PixelRect(220, 140, 1020, 680)
+        val committed = coordinator.commitFreeformBounds(app.componentKey, target, focusAfter = true)
+        assertNotNull(committed)
+        assertEquals(target, committed!!.fullSlotRect)
+        coordinator.setWindowDragging(app.componentKey, false, commitFinalResize = false)
+
+        assertEquals(1, actions.resizedTasks.size)
+        assertEquals(77, actions.resizedTasks[0].first)
+        assertEquals(committed.appContentRect, actions.resizedTasks[0].second)
+        assertEquals(listOf(77), actions.focusedTaskIds)
+    }
+
+    @Test
+    fun coordinator_convertToFreeformAndCommitBoundsSnapshotsSiblings() {
+        val actions = FakeTilingPlatformActions()
+        val coordinator = AutoTilingCoordinator(
+            platformActions = actions,
+            initialConstraints = landscape,
+            initialLayoutMode = TilingLayoutMode.EQUAL_COLUMNS
+        )
+        coordinator.setPrivilegedTilingActive(true)
+        val app1 = AppInfo("com.example.one", "Main", "One")
+        val app2 = AppInfo("com.example.two", "Main", "Two")
+        coordinator.launchApp(app1)
+        coordinator.launchApp(app2)
+        actions.visibleTasks = listOf(
+            DaemonTaskInfo(11, app1.packageName, PixelRect(0, 60, 1200, 900), DaemonTaskInfo.WINDOWING_MODE_FREEFORM, isFocused = false, zOrderIndex = 1),
+            DaemonTaskInfo(22, app2.packageName, PixelRect(1200, 60, 2400, 900), DaemonTaskInfo.WINDOWING_MODE_FREEFORM, isFocused = true, zOrderIndex = 0)
+        )
+        coordinator.syncFromPlatform()
+
+        val siblingSlotBefore = coordinator.activeSlots.value.first { it.windowId == app2.componentKey }.fullSlotRect
+        val newApp1Bounds = PixelRect(80, 120, 960, 760)
+        actions.resizedTasks.clear()
+
+        val updated = coordinator.convertToFreeformAndCommitBounds(app1.componentKey, newApp1Bounds)
+        assertNotNull(updated)
+        assertEquals(TilingLayoutMode.FREEFORM, coordinator.layoutMode.value)
+        assertEquals(newApp1Bounds, updated!!.fullSlotRect)
+
+        val siblingSlotAfter = coordinator.activeSlots.value.first { it.windowId == app2.componentKey }.fullSlotRect
+        assertEquals(siblingSlotBefore, siblingSlotAfter)
+        assertEquals(app1.componentKey, coordinator.focusedWindowId.value)
+    }
 }

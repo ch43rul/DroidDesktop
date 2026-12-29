@@ -163,4 +163,89 @@ class DesktopContextMenuBoundsTest {
         )
         assertTrue("Expected top (${bounds.top}) >= 0", bounds.top >= 0)
     }
+
+    @Test
+    fun asymmetricSideAndTopInsets_clampMenuStrictlyInsideSafeArea() {
+        val leftInset = 96
+        val rightInset = 144
+        val topInset = 72
+        val scale = 1.0f
+        val margin = (6f * density * scale).toInt()
+
+        val nearRight = computeContextMenuBounds(
+            request = ContextMenuRequest(x = screenW - 10f, y = 20f, actions = sampleActions(4), anchorAbove = false),
+            screenWidthPx = screenW,
+            screenHeightPx = screenH,
+            density = density,
+            bottomReservedPx = bottomReservedPx,
+            uiScale = scale,
+            leftInsetPx = leftInset,
+            rightInsetPx = rightInset,
+            topInsetPx = topInset
+        )
+        assertTrue("right=${nearRight.right} must clear right nav bar", nearRight.right <= screenW - rightInset - margin)
+        assertTrue("top=${nearRight.top} must clear status bar/cutout", nearRight.top >= topInset + margin)
+
+        val nearLeftAbove = computeContextMenuBounds(
+            request = ContextMenuRequest(x = 0f, y = 40f, actions = sampleActions(4), anchorAbove = true),
+            screenWidthPx = screenW,
+            screenHeightPx = screenH,
+            density = density,
+            bottomReservedPx = bottomReservedPx,
+            uiScale = scale,
+            leftInsetPx = leftInset,
+            rightInsetPx = rightInset,
+            topInsetPx = topInset
+        )
+        assertTrue("left=${nearLeftAbove.left} must clear left cutout", nearLeftAbove.left >= leftInset + margin)
+        assertTrue("top=${nearLeftAbove.top} must clear top inset", nearLeftAbove.top >= topInset + margin)
+    }
+
+    @Test
+    fun narrowAndShortHighScaleScreens_neverCrossExcludedEdges() {
+        val narrowHighScale = computeContextMenuBounds(
+            request = ContextMenuRequest(x = 400f, y = 100f, title = "Win", actions = sampleActions(4), anchorAbove = false),
+            screenWidthPx = 480,
+            screenHeightPx = 480,
+            density = 3.0f,
+            bottomReservedPx = 144,
+            uiScale = 1.25f,
+            leftInsetPx = 96,
+            rightInsetPx = 144,
+            topInsetPx = 72
+        )
+        assertTrue("left=${narrowHighScale.left} < 96", narrowHighScale.left >= 96)
+        assertTrue("right=${narrowHighScale.right} > 336", narrowHighScale.right <= 480 - 144)
+        assertTrue("top=${narrowHighScale.top} < 72", narrowHighScale.top >= 72)
+        assertTrue("bottom=${narrowHighScale.bottom} > 336", narrowHighScale.bottom <= 480 - 144)
+
+        val tinyWidth = computeContextMenuBounds(
+            request = ContextMenuRequest(x = 300f, y = 100f, title = "Win", actions = sampleActions(4), anchorAbove = false),
+            screenWidthPx = 320,
+            screenHeightPx = 640,
+            density = 3.0f,
+            bottomReservedPx = 144,
+            uiScale = 1.0f,
+            leftInsetPx = 96,
+            rightInsetPx = 144,
+            topInsetPx = 72
+        )
+        assertTrue("left=${tinyWidth.left} < 96", tinyWidth.left >= 96)
+        assertTrue("right=${tinyWidth.right} > 176", tinyWidth.right <= 320 - 144)
+        assertTrue("width must remain positive", tinyWidth.width >= 1)
+
+        val symmetricTight = computeContextMenuBounds(
+            request = ContextMenuRequest(x = 240f, y = 100f, title = "Win", actions = sampleActions(4), anchorAbove = false),
+            screenWidthPx = 480,
+            screenHeightPx = 720,
+            density = 3.0f,
+            bottomReservedPx = 180,
+            uiScale = 1.25f,
+            leftInsetPx = 200,
+            rightInsetPx = 200,
+            topInsetPx = 72
+        )
+        assertTrue("right=${symmetricTight.right} > 280", symmetricTight.right <= 480 - 200)
+        assertTrue("bottom=${symmetricTight.bottom} > 540", symmetricTight.bottom <= 720 - 180)
+    }
 }

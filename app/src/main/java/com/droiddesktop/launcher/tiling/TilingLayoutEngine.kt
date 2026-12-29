@@ -14,13 +14,17 @@ import kotlin.math.roundToInt
 object TilingLayoutEngine {
 
     const val MAX_VISIBLE_TILES: Int = 6
+    const val MIN_TILE_WIDTH_DP: Float = 240f
+    const val MIN_TILE_HEIGHT_DP: Float = 180f
 
-    private const val DEFAULT_MIN_FREEFORM_WIDTH = 240
-    private const val DEFAULT_MIN_FREEFORM_HEIGHT = 180
+    const val DEFAULT_MIN_FREEFORM_WIDTH = 240
+    const val DEFAULT_MIN_FREEFORM_HEIGHT = 180
 
     /**
      * Computes the safe desktop viewport excluding the status bar inset,
-     * the reserved bottom region for the 95% floating taskbar, and outer gaps.
+     * left/right navigation bar and display cutout insets, the reserved bottom
+     * region for the floating taskbar (or bottom inset, whichever is larger),
+     * and outer gaps.
      */
     fun computeUsableArea(constraints: LayoutConstraints): PixelRect {
         val displayW = constraints.displayWidth.coerceAtLeast(0)
@@ -28,10 +32,13 @@ object TilingLayoutEngine {
         val gap = constraints.gapPx.coerceAtLeast(0)
         val sidePadding = constraints.sidePaddingPx.coerceAtLeast(0)
         val statusBar = constraints.statusBarInsetPx.coerceAtLeast(0)
-        val taskbarBottom = constraints.taskbarReservedBottomPx.coerceAtLeast(0)
+        val leftInset = constraints.leftInsetPx.coerceAtLeast(0)
+        val rightInset = constraints.rightInsetPx.coerceAtLeast(0)
+        val bottomInset = constraints.bottomInsetPx.coerceAtLeast(0)
+        val taskbarBottom = max(bottomInset, constraints.taskbarReservedBottomPx.coerceAtLeast(0))
 
-        val left = sidePadding.coerceAtMost(displayW)
-        val right = (displayW - sidePadding).coerceAtLeast(left)
+        val left = (leftInset + sidePadding).coerceAtMost(displayW)
+        val right = (displayW - rightInset - sidePadding).coerceAtLeast(left)
         val top = (statusBar + gap).coerceAtMost(displayH)
         val bottom = (displayH - taskbarBottom - gap).coerceAtLeast(top)
 
@@ -67,19 +74,21 @@ object TilingLayoutEngine {
 
         val isLandscape = constraints.displayWidth >= constraints.displayHeight
         val gap = constraints.gapPx.coerceAtLeast(0)
+        val minTileW = constraints.minTileWidthPx.coerceAtLeast(1)
+        val minTileH = constraints.minTileHeightPx.coerceAtLeast(1)
 
         val rects = when (layoutMode) {
             TilingLayoutMode.ADAPTIVE_MASTER_STACK ->
-                solveAdaptiveMasterStack(candidates.size, usableArea, isLandscape, gap)
+                solveAdaptiveMasterStack(candidates.size, usableArea, isLandscape, gap, minTileW)
 
             TilingLayoutMode.EQUAL_COLUMNS ->
-                solveEqualColumns(candidates.size, usableArea, isLandscape, gap)
+                solveEqualColumns(candidates.size, usableArea, isLandscape, gap, minTileW)
 
             TilingLayoutMode.FREEFORM ->
                 candidates.mapIndexed { index, window ->
                     val raw = window.freeformBounds
                         ?: defaultFreeformBounds(index, candidates.size, constraints)
-                    clampToUsableArea(raw, usableArea)
+                    clampToUsableArea(raw, usableArea, minWidth = minTileW, minHeight = minTileH)
                 }
         }
 
@@ -168,10 +177,12 @@ object TilingLayoutEngine {
         val widthRatio = if (isLandscape) 0.56f else 0.86f
         val heightRatio = if (isLandscape) 0.74f else 0.46f
 
+        val minW = constraints.minTileWidthPx.coerceAtLeast(1)
+        val minH = constraints.minTileHeightPx.coerceAtLeast(1)
         val windowW = (usableArea.width * widthRatio).roundToInt()
-            .coerceIn(min(DEFAULT_MIN_FREEFORM_WIDTH, usableArea.width), usableArea.width)
+            .coerceIn(min(minW, usableArea.width), usableArea.width)
         val windowH = (usableArea.height * heightRatio).roundToInt()
-            .coerceIn(min(DEFAULT_MIN_FREEFORM_HEIGHT, usableArea.height), usableArea.height)
+            .coerceIn(min(minH, usableArea.height), usableArea.height)
 
         val baseStep = max(56, constraints.titlebarHeightPx).coerceAtMost(96)
         val maxOffsetX = ((usableArea.width - windowW) / 2).coerceAtLeast(0)
@@ -186,7 +197,9 @@ object TilingLayoutEngine {
 
         return clampToUsableArea(
             PixelRect(left, top, left + windowW, top + windowH),
-            usableArea
+            usableArea,
+            minWidth = minW,
+            minHeight = minH
         )
     }
 
@@ -248,48 +261,62 @@ object TilingLayoutEngine {
         count: Int,
         area: PixelRect,
         isLandscape: Boolean,
-        gap: Int
-    ): List<PixelRect> = when (count) {
-        1 -> listOf(area)
-
-        2 -> if (isLandscape) {
-            splitGrid(area, listOf(2), gap)
-        } else {
-            splitGrid(area, listOf(1, 1), gap)
+        gap: Int,
+        minTileWidthPx: Int
+    ): List<PixelRect> {
+        if (count >= 2) {
+            val maxCols = maxColumnsFor(area.width, gap, minTileWidthPx)
+            val requiredCols = when (count) {
+                2 -> if (isLandscape) 2 else 1
+                3, 4 -> 2
+                else -> if (isLandscape) 3 else 2
+            }
+            if (maxCols < requiredCols) {
+                return solveBalancedRows(count, area, gap, minTileWidthPx)
+            }
         }
+        return when (count) {
+            1 -> listOf(area)
 
-        3 -> if (isLandscape) {
-            // Master left 50% full height + 2 stacked right.
-            val cols = splitRange(area.left, area.right, 2, gap)
-            val rightRows = splitRange(area.top, area.bottom, 2, gap)
-            listOf(
-                PixelRect(cols[0].first, area.top, cols[0].second, area.bottom),
-                PixelRect(cols[1].first, rightRows[0].first, cols[1].second, rightRows[0].second),
-                PixelRect(cols[1].first, rightRows[1].first, cols[1].second, rightRows[1].second)
-            )
-        } else {
-            // Master top 50% full width + 2 side-by-side bottom columns.
-            val rows = splitRange(area.top, area.bottom, 2, gap)
-            val bottomCols = splitRange(area.left, area.right, 2, gap)
-            listOf(
-                PixelRect(area.left, rows[0].first, area.right, rows[0].second),
-                PixelRect(bottomCols[0].first, rows[1].first, bottomCols[0].second, rows[1].second),
-                PixelRect(bottomCols[1].first, rows[1].first, bottomCols[1].second, rows[1].second)
-            )
-        }
+            2 -> if (isLandscape) {
+                splitGrid(area, listOf(2), gap)
+            } else {
+                splitGrid(area, listOf(1, 1), gap)
+            }
 
-        4 -> splitGrid(area, listOf(2, 2), gap)
+            3 -> if (isLandscape) {
+                // Master left 50% full height + 2 stacked right.
+                val cols = splitRange(area.left, area.right, 2, gap)
+                val rightRows = splitRange(area.top, area.bottom, 2, gap)
+                listOf(
+                    PixelRect(cols[0].first, area.top, cols[0].second, area.bottom),
+                    PixelRect(cols[1].first, rightRows[0].first, cols[1].second, rightRows[0].second),
+                    PixelRect(cols[1].first, rightRows[1].first, cols[1].second, rightRows[1].second)
+                )
+            } else {
+                // Master top 50% full width + 2 side-by-side bottom columns.
+                val rows = splitRange(area.top, area.bottom, 2, gap)
+                val bottomCols = splitRange(area.left, area.right, 2, gap)
+                listOf(
+                    PixelRect(area.left, rows[0].first, area.right, rows[0].second),
+                    PixelRect(bottomCols[0].first, rows[1].first, bottomCols[0].second, rows[1].second),
+                    PixelRect(bottomCols[1].first, rows[1].first, bottomCols[1].second, rows[1].second)
+                )
+            }
 
-        5 -> if (isLandscape) {
-            splitGrid(area, listOf(3, 2), gap)
-        } else {
-            splitGrid(area, listOf(2, 2, 1), gap)
-        }
+            4 -> splitGrid(area, listOf(2, 2), gap)
 
-        else -> if (isLandscape) {
-            splitGrid(area, listOf(3, 3), gap)
-        } else {
-            splitGrid(area, listOf(2, 2, 2), gap)
+            5 -> if (isLandscape) {
+                splitGrid(area, listOf(3, 2), gap)
+            } else {
+                splitGrid(area, listOf(2, 2, 1), gap)
+            }
+
+            else -> if (isLandscape) {
+                splitGrid(area, listOf(3, 3), gap)
+            } else {
+                splitGrid(area, listOf(2, 2, 2), gap)
+            }
         }
     }
 
@@ -297,11 +324,37 @@ object TilingLayoutEngine {
         count: Int,
         area: PixelRect,
         isLandscape: Boolean,
-        gap: Int
+        gap: Int,
+        minTileWidthPx: Int
     ): List<PixelRect> = if (isLandscape) {
-        splitGrid(area, listOf(count), gap)
+        solveBalancedRows(count, area, gap, minTileWidthPx)
     } else {
         splitGrid(area, List(count) { 1 }, gap)
+    }
+
+    private fun maxColumnsFor(areaWidth: Int, gap: Int, minTileWidthPx: Int): Int {
+        val effectiveMinW = minTileWidthPx.coerceAtLeast(1)
+        val safeW = areaWidth.coerceAtLeast(0)
+        val safeGap = gap.coerceAtLeast(0)
+        return ((safeW + safeGap) / (effectiveMinW + safeGap)).coerceAtLeast(1)
+    }
+
+    private fun solveBalancedRows(
+        count: Int,
+        area: PixelRect,
+        gap: Int,
+        minTileWidthPx: Int
+    ): List<PixelRect> {
+        val cols = min(count, maxColumnsFor(area.width, gap, minTileWidthPx))
+        return if (cols >= count) {
+            splitGrid(area, listOf(count), gap)
+        } else {
+            val rows = (count + cols - 1) / cols
+            val base = count / rows
+            val rem = count % rows
+            val rowCounts = List(rows) { r -> base + if (r < rem) 1 else 0 }
+            splitGrid(area, rowCounts, gap)
+        }
     }
 
     private fun splitGrid(

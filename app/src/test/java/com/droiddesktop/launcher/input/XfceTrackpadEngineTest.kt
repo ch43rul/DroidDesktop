@@ -556,4 +556,34 @@ class XfceTrackpadEngineTest {
         assertEquals(1, primaryClicks)
         assertEquals(410f to 510f, lastClickCoords)
     }
+
+    @Test
+    fun engine_resizeHoverContextsEmitDirectionalDoubleArrowDragShapes() {
+        val cases = listOf(
+            HoverContext.RESIZE_EW to CursorShape.RESIZE_EW,
+            HoverContext.RESIZE_NS to CursorShape.RESIZE_NS,
+            HoverContext.RESIZE_NWSE to CursorShape.RESIZE_NWSE,
+            HoverContext.RESIZE_NESW to CursorShape.RESIZE_NESW
+        )
+        for ((hover, expectedShape) in cases) {
+            val engine = createEngine()
+            engine.onPointerDown(400f, 400f, 0L, hover)
+            engine.onPointerUp(400f, 400f, 40L)
+            engine.onPointerDown(400f, 400f, 160L, hover)
+            val promoted = engine.tick(295L, hover)
+            assertTrue("Expected DragStart for $hover", promoted.isNotEmpty())
+            val start = promoted.first() as TrackpadAction.DragStart
+            assertEquals(expectedShape, start.shape)
+        }
+    }
+
+    @Test
+    fun engine_clickableHoverContextEmitsLeftClickImmediatelyWithout125msWait() {
+        val engine = createEngine()
+        assertTrue(engine.onPointerDown(400f, 400f, 100L, HoverContext.CLICKABLE).isEmpty())
+        val upActions = engine.onPointerUp(400f, 400f, 140L)
+        assertEquals(1, upActions.size)
+        assertTrue(upActions[0] is TrackpadAction.LeftClick)
+        assertFalse(engine.needsTick)
+    }
 }

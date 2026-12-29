@@ -631,6 +631,10 @@ class XfceTrackpadEngine(
                         } else {
                             cancelPrefix + TrackpadAction.DoubleClick(cursorX, cursorY)
                         }
+                    } else if (pendingHoverContext == HoverContext.CLICKABLE) {
+                        pendingSingleTapAtMs = nowMs
+                        waitingSecondTapForDoubleClick = false
+                        cancelPrefix + TrackpadAction.LeftClick(cursorX, cursorY)
                     } else {
                         pendingSingleTapAtMs = nowMs
                         waitingSecondTapForDoubleClick = true
@@ -680,12 +684,13 @@ class XfceTrackpadEngine(
         pendingSingleTapAtMs = null
     }
 
-    private fun resolveDragShape(hoverContext: HoverContext): CursorShape {
-        return if (hoverContext == HoverContext.TRANSFORM_HANDLE) {
-            CursorShape.FREE_TRANSFORM
-        } else {
-            CursorShape.HAND_GRAB
-        }
+    private fun resolveDragShape(hoverContext: HoverContext): CursorShape = when (hoverContext) {
+        HoverContext.TRANSFORM_HANDLE -> CursorShape.FREE_TRANSFORM
+        HoverContext.RESIZE_EW -> CursorShape.RESIZE_EW
+        HoverContext.RESIZE_NS -> CursorShape.RESIZE_NS
+        HoverContext.RESIZE_NWSE -> CursorShape.RESIZE_NWSE
+        HoverContext.RESIZE_NESW -> CursorShape.RESIZE_NESW
+        else -> CursorShape.HAND_GRAB
     }
 
     private fun advanceCursor(dx: Float, dy: Float) {

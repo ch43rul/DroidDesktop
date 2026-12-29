@@ -1,7 +1,6 @@
 package com.droiddesktop.launcher.ui
 
 import android.graphics.Bitmap
-import android.view.WindowManager
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -14,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
@@ -43,6 +43,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -104,6 +105,7 @@ fun DesktopCanvas(
     val daemonState by container.daemonBridge.connectionState.collectAsState()
     val devStatus by container.daemonBridge.developerModeStatus.collectAsState()
     val taskbarAttached by container.taskbarAttached.collectAsState()
+    val safeInsets by container.safeInsets.collectAsState()
     val startOpen by container.isStartMenuOpen.collectAsState()
     val controlOpen by container.isControlPanelOpen.collectAsState()
     val contextMenu by container.contextMenuState.collectAsState()
@@ -118,20 +120,20 @@ fun DesktopCanvas(
         }
     }
     val statusBarTopPx = WindowInsets.statusBars.getTop(density)
-    val statusBarDp = if (statusBarTopPx > 0) with(density) { statusBarTopPx.toDp() } else fallbackStatusBarDp
-
-    val navBarBottomPx = remember(context, displaySize) {
-        FloatingTaskbarOverlay.readSystemNavBarBottomPx(
-            context,
-            context.getSystemService(WindowManager::class.java)
-        )
+    val statusBarDp = when {
+        statusBarTopPx > 0 -> with(density) { statusBarTopPx.toDp() }
+        safeInsets.top > 0 -> with(density) { safeInsets.top.toDp() }
+        else -> fallbackStatusBarDp
     }
+    val leftInsetDp = with(density) { safeInsets.left.toDp() }
+    val rightInsetDp = with(density) { safeInsets.right.toDp() }
+    val navBarBottomPx = safeInsets.bottom
 
     val iconCellW = with(density) { 56.dp.toPx() }
     val iconCellH = with(density) { 64.dp.toPx() }
     val topMarginPx = with(density) { (statusBarDp + 54.dp).toPx() }
-    val leftMarginPx = with(density) { 10.dp.toPx() }
-    val rightMarginPx = with(density) { 10.dp.toPx() }
+    val leftMarginPx = with(density) { (leftInsetDp + 10.dp).toPx() }
+    val rightMarginPx = with(density) { (rightInsetDp + 10.dp).toPx() }
     val reservedBottomPx = FloatingTaskbarOverlay
         .taskbarReservedBottomPx(
             context.resources.displayMetrics.density,
@@ -290,8 +292,8 @@ fun DesktopCanvas(
             isFreeformReady = devStatus.isFreeformReady,
             container = container,
             modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(start = 12.dp, top = statusBarDp + 6.dp)
+                .align(AbsoluteAlignment.TopLeft)
+                .absolutePadding(left = leftInsetDp + 12.dp, top = statusBarDp + 6.dp)
         )
 
         // Collision-free draggable desktop shortcut icons
@@ -317,7 +319,8 @@ fun DesktopCanvas(
         // Embedded fallback taskbar & popups ONLY when system overlay isn't attached yet
         if (!taskbarAttached) {
             val navBarBottomDp = with(density) { navBarBottomPx.toDp() }
-            val sideInsetDp = ((displaySize.first / density.density) * 0.025f).coerceAtLeast(8f).dp
+            val safeWidthDp = ((displaySize.first - safeInsets.left - safeInsets.right).coerceAtLeast(320)) / density.density
+            val sideInsetDp = (safeWidthDp * 0.025f).coerceAtLeast(8f).dp
             val popupBottomDp = navBarBottomDp +
                 (FloatingTaskbarOverlay.TASKBAR_HEIGHT_DP +
                     FloatingTaskbarOverlay.TASKBAR_BOTTOM_MARGIN_DP + 6f).dp
@@ -326,8 +329,8 @@ fun DesktopCanvas(
                 StartMenuOverlay(
                     container = container,
                     modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(start = sideInsetDp, bottom = popupBottomDp)
+                        .align(AbsoluteAlignment.BottomLeft)
+                        .absolutePadding(left = leftInsetDp + sideInsetDp, bottom = popupBottomDp)
                 )
             }
             if (controlOpen) {
@@ -335,8 +338,8 @@ fun DesktopCanvas(
                     container = container,
                     onPickGalleryWallpaper = onPickGalleryWallpaper,
                     modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = sideInsetDp, bottom = popupBottomDp)
+                        .align(AbsoluteAlignment.BottomRight)
+                        .absolutePadding(right = rightInsetDp + sideInsetDp, bottom = popupBottomDp)
                 )
             }
             contextMenu?.let { req ->
@@ -348,7 +351,10 @@ fun DesktopCanvas(
                     onDismiss = { container.dismissContextMenu() },
                     container = container,
                     bottomReservedPx = reservedBottomPx.roundToInt(),
-                    uiScale = effectiveUiScale
+                    uiScale = effectiveUiScale,
+                    leftInsetPx = safeInsets.left,
+                    rightInsetPx = safeInsets.right,
+                    topInsetPx = with(density) { statusBarDp.roundToPx() }
                 )
             }
 
@@ -356,6 +362,7 @@ fun DesktopCanvas(
                 container = container,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .absolutePadding(left = leftInsetDp, right = rightInsetDp)
                     .fillMaxWidth(FloatingTaskbarOverlay.TASKBAR_WIDTH_FRACTION)
                     .padding(bottom = navBarBottomDp + FloatingTaskbarOverlay.TASKBAR_BOTTOM_MARGIN_DP.dp)
             )
