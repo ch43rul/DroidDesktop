@@ -53,14 +53,18 @@ import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +73,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.ComposeView
@@ -105,6 +110,8 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
+val LocalHitRefreshEpoch = compositionLocalOf { 0 }
+
 private data class PopupUiSnapshot(
     val startOpen: Boolean = false,
     val controlOpen: Boolean = false,
@@ -138,6 +145,9 @@ class FloatingTaskbarOverlay(
     private var popupParams: WindowManager.LayoutParams? = null
     private var popupObserverJob: Job? = null
 
+    private val taskbarHitEpoch = mutableIntStateOf(0)
+    private val popupHitEpoch = mutableIntStateOf(0)
+
     private var isHiddenForWizard = false
     private var lastPopupSnapshot = PopupUiSnapshot()
 
@@ -157,6 +167,30 @@ class FloatingTaskbarOverlay(
             readSystemNavBarBottomPx(context, windowManager),
             uiScale
         )
+
+    private fun scheduleTaskbarHitRefresh(view: ComposeView) {
+        val refresh = Runnable {
+            if (taskbarView === view && view.visibility == View.VISIBLE) {
+                view.requestLayout()
+                taskbarHitEpoch.intValue++
+            }
+        }
+        view.post(refresh)
+        mainHandler.postDelayed(refresh, 60L)
+        mainHandler.postDelayed(refresh, 180L)
+    }
+
+    private fun schedulePopupHitRefresh(view: ComposeView) {
+        val refresh = Runnable {
+            if (popupView === view && view.visibility == View.VISIBLE) {
+                view.requestLayout()
+                popupHitEpoch.intValue++
+            }
+        }
+        view.post(refresh)
+        mainHandler.postDelayed(refresh, 60L)
+        mainHandler.postDelayed(refresh, 180L)
+    }
 
     fun updateUiScale(scale: Float) {
         val clamped = scale.coerceIn(
@@ -178,6 +212,7 @@ class FloatingTaskbarOverlay(
                 tParams.x = 0
                 tParams.y = navBarBottomPx + (TASKBAR_BOTTOM_MARGIN_DP * rawDensity * uiScale).roundToInt()
                 runCatching { wm.updateViewLayout(tView, tParams) }
+                scheduleTaskbarHitRefresh(tView)
             }
 
             if (!isHiddenForWizard && lastPopupSnapshot.anyVisible) {
@@ -197,7 +232,7 @@ class FloatingTaskbarOverlay(
             val (initW, initH) = container.currentDisplaySize.value
             lastDisplayWidth = initW.coerceAtLeast(320)
             lastDisplayHeight = initH.coerceAtLeast(320)
-            uiScale = container.settingsStore.settingsFlow.value.uiScale.coerceIn(
+            uiScale = container.effectiveOverlayUiScale.value.coerceIn(
                 SettingsStore.MIN_UI_SCALE_PERCENT / 100f,
                 SettingsStore.MAX_UI_SCALE_PERCENT / 100f
             )
@@ -210,9 +245,11 @@ class FloatingTaskbarOverlay(
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
                 visibility = if (isHiddenForWizard) View.GONE else View.VISIBLE
                 setContent {
-                    val settings by container.settingsStore.settingsFlow.collectAsState()
-                    DroidDesktopTheme(uiScale = settings.uiScale) {
-                        TaskbarPillContent(container = container)
+                    val effectiveUiScale by container.effectiveOverlayUiScale.collectAsState()
+                    CompositionLocalProvider(LocalHitRefreshEpoch provides taskbarHitEpoch.intValue) {
+                        DroidDesktopTheme(uiScale = effectiveUiScale) {
+                            TaskbarPillContent(container = container)
+                        }
                     }
                 }
             }
@@ -240,6 +277,8 @@ class FloatingTaskbarOverlay(
             taskbarParams = params
             if (isHiddenForWizard) {
                 owner.onPause()
+            } else {
+                scheduleTaskbarHitRefresh(view)
             }
 
             // 2) Card-sized popup host window (added SECOND so context menus/popups ALWAYS render above taskbar)
@@ -258,9 +297,11 @@ class FloatingTaskbarOverlay(
                     }
                 }
                 setContent {
-                    val settings by container.settingsStore.settingsFlow.collectAsState()
-                    DroidDesktopTheme(uiScale = settings.uiScale) {
-                        TaskbarPopupHostContent(container = container)
+                    val effectiveUiScale by container.effectiveOverlayUiScale.collectAsState()
+                    CompositionLocalProvider(LocalHitRefreshEpoch provides popupHitEpoch.intValue) {
+                        DroidDesktopTheme(uiScale = effectiveUiScale) {
+                            TaskbarPopupHostContent(container = container)
+                        }
                     }
                 }
             }
@@ -316,6 +357,7 @@ class FloatingTaskbarOverlay(
                     tView.visibility = View.VISIBLE
                     tOwner?.onResume()
                     runCatching { wm.updateViewLayout(tView, tParams) }
+                    scheduleTaskbarHitRefresh(tView)
                 }
                 updatePopupWindowState(lastPopupSnapshot)
                 container.bringCursorToFront()
@@ -339,6 +381,7 @@ class FloatingTaskbarOverlay(
                 tParams.x = 0
                 tParams.y = navBarBottomPx + (TASKBAR_BOTTOM_MARGIN_DP * rawDensity * uiScale).roundToInt()
                 runCatching { wm.updateViewLayout(tView, tParams) }
+                scheduleTaskbarHitRefresh(tView)
             }
 
             if (!isHiddenForWizard && lastPopupSnapshot.anyVisible) {
@@ -464,8 +507,13 @@ class FloatingTaskbarOverlay(
             } else {
                 pParams.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
             }
+            runCatching { wm.updateViewLayout(pView, pParams) }
             pView.visibility = View.VISIBLE
             pOwner.onResume()
+            schedulePopupHitRefresh(pView)
+            if (!wasVisible) {
+                container.bringCursorToFront()
+            }
         } else {
             pParams.width = WindowManager.LayoutParams.WRAP_CONTENT
             pParams.height = WindowManager.LayoutParams.WRAP_CONTENT
@@ -475,10 +523,7 @@ class FloatingTaskbarOverlay(
             pOwner.onPause()
             container.hitTestRegistry.unregisterByPrefix("popup:")
             container.hitTestRegistry.unregisterByPrefix("context:")
-        }
-        runCatching { wm.updateViewLayout(pView, pParams) }
-        if (snapshot.anyVisible && !wasVisible) {
-            container.bringCursorToFront()
+            runCatching { wm.updateViewLayout(pView, pParams) }
         }
     }
 
@@ -579,7 +624,7 @@ private fun TaskbarPopupHostContent(container: AppContainer) {
     val controlOpen by container.isControlPanelOpen.collectAsState()
     val contextMenu by container.contextMenuState.collectAsState()
     val displaySize by container.currentDisplaySize.collectAsState()
-    val settings by container.settingsStore.settingsFlow.collectAsState()
+    val effectiveUiScale by container.effectiveOverlayUiScale.collectAsState()
     val context = LocalContext.current
 
     when {
@@ -594,7 +639,7 @@ private fun TaskbarPopupHostContent(container: AppContainer) {
                 useOwnOffset = false,
                 container = container,
                 bottomReservedPx = container.taskbarOverlay.taskbarReservedBottomPx,
-                uiScale = settings.uiScale
+                uiScale = effectiveUiScale
             )
         }
         startOpen -> {
@@ -636,6 +681,7 @@ fun TaskbarPillContent(
 ) {
     val context = LocalContext.current
     val settings by container.settingsStore.settingsFlow.collectAsState()
+    val effectiveUiScale by container.effectiveOverlayUiScale.collectAsState()
     val apps by container.installedAppsRepository.apps.collectAsState()
     val allWindows by container.tilingCoordinator.allWindows.collectAsState()
     val focusedWindowId by container.tilingCoordinator.focusedWindowId.collectAsState()
@@ -649,7 +695,9 @@ fun TaskbarPillContent(
     val controlOpen by container.isControlPanelOpen.collectAsState()
     val displaySize by container.currentDisplaySize.collectAsState()
 
-    val isCompact = (displaySize.first / (context.resources.displayMetrics.density * settings.uiScale)) < 520f
+    val isCompact = (displaySize.first / (context.resources.displayMetrics.density * effectiveUiScale)) < 520f
+    val appRowScrollState = rememberScrollState()
+    val hitEpoch = LocalHitRefreshEpoch.current
 
     var clockText by remember { mutableStateOf(formatTime()) }
     var dateText by remember { mutableStateOf(formatDate()) }
@@ -693,6 +741,87 @@ fun TaskbarPillContent(
         else -> GlassPalette.PrismAmber
     }
 
+    val currentToggleStart by rememberUpdatedState { container.toggleStartMenu() }
+    val currentCycleLayout by rememberUpdatedState {
+        val next = layoutMode.next()
+        container.settingsStore.setLayoutMode(next)
+        container.tilingCoordinator.setLayoutMode(next)
+    }
+    val currentToggleTrackpad by rememberUpdatedState { container.toggleTrackpadMode() }
+    val currentToggleControl by rememberUpdatedState { container.toggleControlPanel() }
+    val currentShowDesktop by rememberUpdatedState { container.tilingCoordinator.showDesktop() }
+
+    var barCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var mouseToggleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var trayCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var controlCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var clockCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var showDesktopCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerRect(
+        coords: LayoutCoordinates,
+        id: String,
+        zLayer: Int,
+        hoverContext: HoverContext,
+        onClick: (() -> Unit)? = null
+    ) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = id,
+                rect = PixelRect(
+                    pos.x.roundToInt(),
+                    pos.y.roundToInt(),
+                    (pos.x + coords.size.width).roundToInt(),
+                    (pos.y + coords.size.height).roundToInt()
+                ),
+                zLayer = zLayer,
+                hoverContext = hoverContext,
+                onClick = onClick
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, barCoords) {
+        barCoords?.let { registerRect(it, "taskbar:bar", AppContainer.Z_TASKBAR - 1, HoverContext.DEFAULT) }
+    }
+    LaunchedEffect(hitEpoch, mouseToggleCoords) {
+        mouseToggleCoords?.let {
+            registerRect(it, "taskbar:mouse_toggle", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
+                currentToggleTrackpad()
+            }
+        }
+    }
+    LaunchedEffect(hitEpoch, trayCoords) {
+        trayCoords?.let {
+            registerRect(it, "taskbar:tray", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
+                currentToggleControl()
+            }
+        }
+    }
+    LaunchedEffect(hitEpoch, controlCoords) {
+        controlCoords?.let {
+            registerRect(it, "taskbar:control", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
+                currentToggleControl()
+            }
+        }
+    }
+    LaunchedEffect(hitEpoch, clockCoords) {
+        clockCoords?.let {
+            registerRect(it, "taskbar:clock", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
+                currentToggleControl()
+            }
+        }
+    }
+    LaunchedEffect(hitEpoch, showDesktopCoords) {
+        showDesktopCoords?.let {
+            registerRect(it, "taskbar:show_desktop", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
+                currentShowDesktop()
+            }
+        }
+    }
+
     DisposableEffect(container) {
         onDispose {
             container.hitTestRegistry.unregisterByPrefix("taskbar:")
@@ -715,20 +844,8 @@ fun TaskbarPillContent(
             .clip(RoundedCornerShape(cornerRadius))
             .background(GlassPalette.DeepObsidian.copy(alpha = 0.46f))
             .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = "taskbar:bar",
-                        rect = PixelRect(
-                            pos.x.roundToInt(),
-                            pos.y.roundToInt(),
-                            (pos.x + coords.size.width).roundToInt(),
-                            (pos.y + coords.size.height).roundToInt()
-                        ),
-                        zLayer = AppContainer.Z_TASKBAR - 1,
-                        hoverContext = HoverContext.DEFAULT
-                    )
-                )
+                barCoords = coords
+                registerRect(coords, "taskbar:bar", AppContainer.Z_TASKBAR - 1, HoverContext.DEFAULT)
             }
             .padding(horizontal = 6.dp)
     ) {
@@ -741,7 +858,7 @@ fun TaskbarPillContent(
             StartEmblemButton(
                 active = startOpen,
                 container = container,
-                onClick = { container.toggleStartMenu() }
+                onClick = { currentToggleStart() }
             )
 
             // --- Layout Switcher Chip ---
@@ -749,11 +866,7 @@ fun TaskbarPillContent(
                 mode = layoutMode,
                 compact = isCompact,
                 container = container,
-                onClick = {
-                    val next = layoutMode.next()
-                    container.settingsStore.setLayoutMode(next)
-                    container.tilingCoordinator.setLayoutMode(next)
-                }
+                onClick = { currentCycleLayout() }
             )
 
             // --- Pinned & Running App Icons (Left-aligned, scrollable) ---
@@ -761,19 +874,22 @@ fun TaskbarPillContent(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .horizontalScroll(rememberScrollState()),
+                    .horizontalScroll(appRowScrollState),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 taskbarEntries.forEach { entry ->
-                    val isFocused = entry.window != null &&
-                        !entry.window.isMinimized &&
-                        entry.window.id == focusedWindowId
-                    TaskbarAppIcon(
-                        entry = entry,
-                        isFocused = isFocused,
-                        container = container
-                    )
+                    key(entry.packageName) {
+                        val isFocused = entry.window != null &&
+                            !entry.window.isMinimized &&
+                            entry.window.id == focusedWindowId
+                        TaskbarAppIcon(
+                            entry = entry,
+                            isFocused = isFocused,
+                            container = container,
+                            scrollValue = appRowScrollState.value
+                        )
+                    }
                 }
             }
 
@@ -799,23 +915,15 @@ fun TaskbarPillContent(
                             shape = RoundedCornerShape(9.dp)
                         )
                         .onGloballyPositioned { coords ->
-                            val pos = coords.positionOnScreen()
-                            container.hitTestRegistry.register(
-                                OverlayHitTarget(
-                                    id = "taskbar:mouse_toggle",
-                                    rect = PixelRect(
-                                        pos.x.roundToInt(),
-                                        pos.y.roundToInt(),
-                                        (pos.x + coords.size.width).roundToInt(),
-                                        (pos.y + coords.size.height).roundToInt()
-                                    ),
-                                    zLayer = AppContainer.Z_TASKBAR + 1,
-                                    hoverContext = HoverContext.CLICKABLE,
-                                    onClick = { container.toggleTrackpadMode() }
-                                )
-                            )
+                            mouseToggleCoords = coords
+                            registerRect(
+                                coords,
+                                "taskbar:mouse_toggle",
+                                AppContainer.Z_TASKBAR + 1,
+                                HoverContext.CLICKABLE
+                            ) { currentToggleTrackpad() }
                         }
-                        .clickable { container.toggleTrackpadMode() },
+                        .clickable { currentToggleTrackpad() },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -832,23 +940,15 @@ fun TaskbarPillContent(
                         .background(Color.White.copy(alpha = 0.06f))
                         .border(0.5.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(10.dp))
                         .onGloballyPositioned { coords ->
-                            val pos = coords.positionOnScreen()
-                            container.hitTestRegistry.register(
-                                OverlayHitTarget(
-                                    id = "taskbar:tray",
-                                    rect = PixelRect(
-                                        pos.x.roundToInt(),
-                                        pos.y.roundToInt(),
-                                        (pos.x + coords.size.width).roundToInt(),
-                                        (pos.y + coords.size.height).roundToInt()
-                                    ),
-                                    zLayer = AppContainer.Z_TASKBAR,
-                                    hoverContext = HoverContext.CLICKABLE,
-                                    onClick = { container.toggleControlPanel() }
-                                )
-                            )
+                            trayCoords = coords
+                            registerRect(
+                                coords,
+                                "taskbar:tray",
+                                AppContainer.Z_TASKBAR + 1,
+                                HoverContext.CLICKABLE
+                            ) { currentToggleControl() }
                         }
-                        .clickable { container.toggleControlPanel() }
+                        .clickable { currentToggleControl() }
                         .padding(horizontal = if (isCompact) 4.dp else 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(if (isCompact) 3.dp else 4.dp)
@@ -922,23 +1022,15 @@ fun TaskbarPillContent(
                             RoundedCornerShape(9.dp)
                         )
                         .onGloballyPositioned { coords ->
-                            val pos = coords.positionOnScreen()
-                            container.hitTestRegistry.register(
-                                OverlayHitTarget(
-                                    id = "taskbar:control",
-                                    rect = PixelRect(
-                                        pos.x.roundToInt(),
-                                        pos.y.roundToInt(),
-                                        (pos.x + coords.size.width).roundToInt(),
-                                        (pos.y + coords.size.height).roundToInt()
-                                    ),
-                                    zLayer = AppContainer.Z_TASKBAR,
-                                    hoverContext = HoverContext.CLICKABLE,
-                                    onClick = { container.toggleControlPanel() }
-                                )
-                            )
+                            controlCoords = coords
+                            registerRect(
+                                coords,
+                                "taskbar:control",
+                                AppContainer.Z_TASKBAR + 1,
+                                HoverContext.CLICKABLE
+                            ) { currentToggleControl() }
                         }
-                        .clickable { container.toggleControlPanel() },
+                        .clickable { currentToggleControl() },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -953,7 +1045,16 @@ fun TaskbarPillContent(
                 Column(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable { container.toggleControlPanel() }
+                        .onGloballyPositioned { coords ->
+                            clockCoords = coords
+                            registerRect(
+                                coords,
+                                "taskbar:clock",
+                                AppContainer.Z_TASKBAR + 1,
+                                HoverContext.CLICKABLE
+                            ) { currentToggleControl() }
+                        }
+                        .clickable { currentToggleControl() }
                         .padding(horizontal = 3.dp, vertical = 1.dp),
                     horizontalAlignment = Alignment.End,
                     verticalArrangement = Arrangement.spacedBy((-1).dp)
@@ -992,23 +1093,15 @@ fun TaskbarPillContent(
                         )
                         .border(0.5.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(2.dp))
                         .onGloballyPositioned { coords ->
-                            val pos = coords.positionOnScreen()
-                            container.hitTestRegistry.register(
-                                OverlayHitTarget(
-                                    id = "taskbar:show_desktop",
-                                    rect = PixelRect(
-                                        pos.x.roundToInt(),
-                                        pos.y.roundToInt(),
-                                        (pos.x + coords.size.width).roundToInt(),
-                                        (pos.y + coords.size.height).roundToInt()
-                                    ),
-                                    zLayer = AppContainer.Z_TASKBAR,
-                                    hoverContext = HoverContext.CLICKABLE,
-                                    onClick = { container.tilingCoordinator.showDesktop() }
-                                )
-                            )
+                            showDesktopCoords = coords
+                            registerRect(
+                                coords,
+                                "taskbar:show_desktop",
+                                AppContainer.Z_TASKBAR + 1,
+                                HoverContext.CLICKABLE
+                            ) { currentShowDesktop() }
                         }
-                        .clickable { container.tilingCoordinator.showDesktop() }
+                        .clickable { currentShowDesktop() }
                 )
             }
         }
@@ -1021,6 +1114,33 @@ private fun StartEmblemButton(
     container: AppContainer,
     onClick: () -> Unit
 ) {
+    val hitEpoch = LocalHitRefreshEpoch.current
+    val currentOnClick by rememberUpdatedState(onClick)
+    var lastCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerButton(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = "taskbar:start",
+                rect = PixelRect(
+                    pos.x.roundToInt(),
+                    pos.y.roundToInt(),
+                    (pos.x + coords.size.width).roundToInt(),
+                    (pos.y + coords.size.height).roundToInt()
+                ),
+                zLayer = AppContainer.Z_TASKBAR + 1,
+                hoverContext = HoverContext.CLICKABLE,
+                onClick = { currentOnClick() }
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, lastCoords) {
+        lastCoords?.let(::registerButton)
+    }
+
     Box(
         modifier = Modifier
             .size(28.dp)
@@ -1048,23 +1168,10 @@ private fun StartEmblemButton(
                 RoundedCornerShape(10.dp)
             )
             .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = "taskbar:start",
-                        rect = PixelRect(
-                            pos.x.roundToInt(),
-                            pos.y.roundToInt(),
-                            (pos.x + coords.size.width).roundToInt(),
-                            (pos.y + coords.size.height).roundToInt()
-                        ),
-                        zLayer = AppContainer.Z_TASKBAR,
-                        hoverContext = HoverContext.CLICKABLE,
-                        onClick = onClick
-                    )
-                )
+                lastCoords = coords
+                registerButton(coords)
             }
-            .clickable(onClick = onClick),
+            .clickable { currentOnClick() },
         contentAlignment = Alignment.Center
     ) {
         // Minimal 15dp 4-pane luminous Liquid Glass desktop emblem
@@ -1119,6 +1226,33 @@ private fun LayoutSwitcherChip(
         TilingLayoutMode.EQUAL_COLUMNS -> "Kolom"
         TilingLayoutMode.FREEFORM -> "Bebas"
     }
+    val hitEpoch = LocalHitRefreshEpoch.current
+    val currentOnClick by rememberUpdatedState(onClick)
+    var lastCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerChip(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = "taskbar:layout",
+                rect = PixelRect(
+                    pos.x.roundToInt(),
+                    pos.y.roundToInt(),
+                    (pos.x + coords.size.width).roundToInt(),
+                    (pos.y + coords.size.height).roundToInt()
+                ),
+                zLayer = AppContainer.Z_TASKBAR + 1,
+                hoverContext = HoverContext.CLICKABLE,
+                onClick = { currentOnClick() }
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, lastCoords) {
+        lastCoords?.let(::registerChip)
+    }
+
     Row(
         modifier = Modifier
             .height(26.dp)
@@ -1134,23 +1268,10 @@ private fun LayoutSwitcherChip(
                 shape = RoundedCornerShape(9.dp)
             )
             .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = "taskbar:layout",
-                        rect = PixelRect(
-                            pos.x.roundToInt(),
-                            pos.y.roundToInt(),
-                            (pos.x + coords.size.width).roundToInt(),
-                            (pos.y + coords.size.height).roundToInt()
-                        ),
-                        zLayer = AppContainer.Z_TASKBAR,
-                        hoverContext = HoverContext.CLICKABLE,
-                        onClick = onClick
-                    )
-                )
+                lastCoords = coords
+                registerChip(coords)
             }
-            .clickable(onClick = onClick)
+            .clickable { currentOnClick() }
             .padding(horizontal = if (compact) 5.dp else 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp)
@@ -1179,7 +1300,8 @@ private fun LayoutSwitcherChip(
 private fun TaskbarAppIcon(
     entry: TaskbarAppEntry,
     isFocused: Boolean,
-    container: AppContainer
+    container: AppContainer,
+    scrollValue: Int
 ) {
     val iconBitmap by produceState<Bitmap?>(initialValue = null, key1 = entry.packageName, key2 = entry.className) {
         value = withContext(Dispatchers.IO) {
@@ -1191,6 +1313,8 @@ private fun TaskbarAppIcon(
     }
     var lastCenter by remember { mutableStateOf(0f to 0f) }
     var lastTopPx by remember { mutableStateOf(0f) }
+    val hitEpoch = LocalHitRefreshEpoch.current
+    var lastCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     val handleTap = {
         val win = entry.window
@@ -1258,6 +1382,41 @@ private fun TaskbarAppIcon(
         )
     }
 
+    val currentHandleTap by rememberUpdatedState(handleTap)
+    val currentOpenContext by rememberUpdatedState(openContext)
+
+    fun registerIcon(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        val rect = PixelRect(
+            pos.x.roundToInt(),
+            pos.y.roundToInt(),
+            (pos.x + coords.size.width).roundToInt(),
+            (pos.y + coords.size.height).roundToInt()
+        )
+        lastCenter = rect.centerX to rect.centerY
+        lastTopPx = rect.top.toFloat()
+        container.tilingCoordinator.registerTaskbarIconCenter(
+            entry.packageName,
+            rect.centerX,
+            rect.centerY
+        )
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = "taskbar:app:${entry.packageName}",
+                rect = rect,
+                zLayer = AppContainer.Z_TASKBAR + 1,
+                hoverContext = HoverContext.CLICKABLE,
+                onClick = { currentHandleTap() },
+                onRightClick = { _, _ -> currentOpenContext() }
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, scrollValue, lastCoords) {
+        lastCoords?.let(::registerIcon)
+    }
+
     DisposableEffect(entry.packageName) {
         onDispose {
             container.hitTestRegistry.unregister("taskbar:app:${entry.packageName}")
@@ -1281,34 +1440,12 @@ private fun TaskbarAppIcon(
                 shape = RoundedCornerShape(9.dp)
             )
             .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                val rect = PixelRect(
-                    pos.x.roundToInt(),
-                    pos.y.roundToInt(),
-                    (pos.x + coords.size.width).roundToInt(),
-                    (pos.y + coords.size.height).roundToInt()
-                )
-                lastCenter = rect.centerX to rect.centerY
-                lastTopPx = rect.top.toFloat()
-                container.tilingCoordinator.registerTaskbarIconCenter(
-                    entry.packageName,
-                    rect.centerX,
-                    rect.centerY
-                )
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = "taskbar:app:${entry.packageName}",
-                        rect = rect,
-                        zLayer = AppContainer.Z_TASKBAR,
-                        hoverContext = HoverContext.CLICKABLE,
-                        onClick = handleTap,
-                        onRightClick = { _, _ -> openContext() }
-                    )
-                )
+                lastCoords = coords
+                registerIcon(coords)
             }
             .combinedClickable(
-                onClick = handleTap,
-                onLongClick = { openContext() }
+                onClick = { currentHandleTap() },
+                onLongClick = { currentOpenContext() }
             ),
         contentAlignment = Alignment.Center
     ) {

@@ -62,8 +62,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -174,11 +172,46 @@ class AppContainer(context: Context) {
     @Volatile
     private var pendingTrackpadTimestampMs: Long = 0L
     private var lastObservedUiScale: Float = Float.NaN
+    private var lastObservedUiScalePercent: Int = -1
+    private var physicalDisplayDpi: Int = 0
+    private val _appliedSystemDensityDpi = MutableStateFlow<Int?>(null)
+    private val _effectiveOverlayUiScale = MutableStateFlow(settingsStore.settingsFlow.value.uiScale)
+    val effectiveOverlayUiScale: StateFlow<Float> = _effectiveOverlayUiScale.asStateFlow()
+    private var densitySyncJob: Job? = null
+    private var lastObservedDensity: Float = appContext.resources.displayMetrics.density
 
     val tilingCoordinator: AutoTilingCoordinator = AutoTilingCoordinator(
         platformActions = object : TilingPlatformActions {
             override fun launchFreeform(pkg: String, cls: String, bounds: PixelRect) {
                 launchAppWithBounds(pkg, cls, bounds)
+            }
+
+            override fun restoreFreeform(taskId: Int, pkg: String, cls: String, bounds: PixelRect) {
+                val effectiveCls = cls.ifBlank {
+                    installedAppsRepository.apps.value.firstOrNull { it.packageName == pkg }?.className.orEmpty()
+                        .ifBlank {
+                            appContext.packageManager.getLaunchIntentForPackage(pkg)?.component?.className.orEmpty()
+                        }
+                }
+                if (daemonBridge.isReady) {
+                    daemonBridge.restoreComponentInFreeform(
+                        taskId,
+                        pkg,
+                        effectiveCls,
+                        bounds.left,
+                        bounds.top,
+                        bounds.right,
+                        bounds.bottom
+                    )
+                    appScope.launch {
+                        delay(220L)
+                        tilingCoordinator.syncFromPlatform()
+                        delay(430L)
+                        tilingCoordinator.syncFromPlatform()
+                    }
+                } else {
+                    launchAppWithBounds(pkg, effectiveCls, bounds)
+                }
             }
 
             override fun resizeTask(taskId: Int, bounds: PixelRect) {
@@ -255,7 +288,7 @@ class AppContainer(context: Context) {
             context = appContext,
             widthPx = _currentDisplaySize.value.first,
             heightPx = _currentDisplaySize.value.second,
-            uiScale = settingsStore.settingsFlow.value.uiScale
+            uiScale = _effectiveOverlayUiScale.value
         ),
         initialLayoutMode = settingsStore.settingsFlow.value.layoutMode
     )
@@ -305,6 +338,9 @@ class AppContainer(context: Context) {
             if (visible) {
                 bringCursorToFront()
             }
+        },
+        onScaleSelectedPersist = { scale ->
+            settingsStore.setKeyboardScale(scale.name)
         }
     )
 
@@ -406,6 +442,51 @@ class AppContainer(context: Context) {
         observeFlows()
     }
 
+    private fun recomputeEffectiveOverlayUiScale() {
+        _effectiveOverlayUiScale.value = if (_appliedSystemDensityDpi.value != null) {
+            1.0f
+        } else {
+            settingsStore.settingsFlow.value.uiScale
+        }
+    }
+
+    private fun scheduleSystemDensitySync(immediate: Boolean = false) {
+        densitySyncJob?.cancel()
+        densitySyncJob = appScope.launch {
+            if (!immediate) {
+                delay(DENSITY_SYNC_DEBOUNCE_MS)
+            }
+            if (!daemonBridge.isReady || _otherHomeInForeground.value || physicalDisplayDpi <= 0) {
+                return@launch
+            }
+            val scalePct = settingsStore.settingsFlow.value.uiScalePercent
+            if (scalePct == 100) {
+                resetSystemDensityIfApplied()
+            } else {
+                val targetDpi = (physicalDisplayDpi * (scalePct / 100f))
+                    .roundToInt()
+                    .coerceIn(200, 640)
+                if (_appliedSystemDensityDpi.value != targetDpi) {
+                    _appliedSystemDensityDpi.value = targetDpi
+                    recomputeEffectiveOverlayUiScale()
+                    daemonBridge.setDisplayDensity(targetDpi)
+                }
+            }
+        }
+    }
+
+    fun resetSystemDensityIfApplied() {
+        densitySyncJob?.cancel()
+        densitySyncJob = null
+        if (_appliedSystemDensityDpi.value != null) {
+            _appliedSystemDensityDpi.value = null
+            recomputeEffectiveOverlayUiScale()
+            if (daemonBridge.isReady) {
+                daemonBridge.resetDisplayDensity()
+            }
+        }
+    }
+
     private fun observeFlows() {
         appScope.launch {
             settingsStore.settingsFlow.collect { settings ->
@@ -424,15 +505,29 @@ class AppContainer(context: Context) {
                 overlayTrackpadController.setAcceleration(settings.pointerAcceleration)
                 overlayTrackpadController.setEdgeScrollStripDp(settings.edgeScrollStripDp)
 
-                val scaleChanged = settings.uiScale != lastObservedUiScale
-                lastObservedUiScale = settings.uiScale
-                taskbarOverlay.updateUiScale(settings.uiScale)
-                cursorOverlay?.setUiScale(settings.uiScale)
+                recomputeEffectiveOverlayUiScale()
+                val scalePctChanged = settings.uiScalePercent != lastObservedUiScalePercent
+                lastObservedUiScalePercent = settings.uiScalePercent
+                if (scalePctChanged) {
+                    scheduleSystemDensitySync(immediate = false)
+                }
+
+                syncOverlayTrackpadAndCursorState()
+                syncSystemCursorVisibility()
+            }
+        }
+
+        appScope.launch {
+            effectiveOverlayUiScale.collect { effectiveScale ->
+                val scaleChanged = effectiveScale != lastObservedUiScale
+                lastObservedUiScale = effectiveScale
+                taskbarOverlay.updateUiScale(effectiveScale)
+                cursorOverlay?.setUiScale(effectiveScale)
                 val constraints = buildConstraints(
                     context = appContext,
                     widthPx = _currentDisplaySize.value.first,
                     heightPx = _currentDisplaySize.value.second,
-                    uiScale = settings.uiScale
+                    uiScale = effectiveScale
                 )
                 if (constraints != tilingCoordinator.constraints.value) {
                     tilingCoordinator.updateConstraints(constraints)
@@ -441,9 +536,6 @@ class AppContainer(context: Context) {
                     syncTrackpadSafeInsets(appContext, lastOverlayWindowManager)
                     refreshWindowChromeNow()
                 }
-
-                syncOverlayTrackpadAndCursorState()
-                syncSystemCursorVisibility()
             }
         }
 
@@ -490,10 +582,10 @@ class AppContainer(context: Context) {
                         focusedWindowId = focusedId,
                         swapPreviewTargetId = swapId,
                         preset = preset,
-                        uiScale = settingsStore.settingsFlow.value.uiScale
+                        uiScale = _effectiveOverlayUiScale.value
                     )
                 },
-                settingsStore.settingsFlow.map { it.uiScale }.distinctUntilChanged()
+                effectiveOverlayUiScale
             ) { snap, uiScale ->
                 snap.copy(uiScale = uiScale)
             }.collect { snap ->
@@ -515,6 +607,14 @@ class AppContainer(context: Context) {
                 if (privilegedActive) {
                     daemonBridge.enableFreeformSettings()
                     daemonBridge.refreshDeveloperModeStatus()
+                    daemonBridge.getDisplayDensity { physical, overrideDpi ->
+                        if (physical > 0) physicalDisplayDpi = physical
+                        _appliedSystemDensityDpi.value = overrideDpi.takeIf { it > 0 }
+                        recomputeEffectiveOverlayUiScale()
+                        if (!_otherHomeInForeground.value) {
+                            scheduleSystemDensitySync(immediate = true)
+                        }
+                    }
                     tilingCoordinator.syncFromPlatform()
                     syncSystemCursorVisibility()
                     startDaemonTaskPollerIfNeeded()
@@ -524,6 +624,10 @@ class AppContainer(context: Context) {
                     }
                 } else {
                     stopDaemonTaskPoller()
+                    densitySyncJob?.cancel()
+                    densitySyncJob = null
+                    _appliedSystemDensityDpi.value = null
+                    recomputeEffectiveOverlayUiScale()
                 }
                 syncOverlayTrackpadAndCursorState()
             }
@@ -627,7 +731,7 @@ class AppContainer(context: Context) {
         overlayTrackpadController.attach(windowManager)
         genieOverlay.attach(windowManager)
         windowChromeManager.attach(windowManager)
-        taskbarOverlay.updateUiScale(settings.uiScale)
+        taskbarOverlay.updateUiScale(_effectiveOverlayUiScale.value)
         taskbarOverlay.attach(windowManager)
 
         val wizardOpen = _isSetupWizardOpen.value
@@ -660,7 +764,7 @@ class AppContainer(context: Context) {
         inputBridge.syncCursorPosition(cx, cy)
         cursorOverlay?.hide()
         cursorOverlay = LiquidCursorOverlay(hostContext, inputBridge.cursorUiState).also {
-            it.setUiScale(settingsStore.settingsFlow.value.uiScale)
+            it.setUiScale(_effectiveOverlayUiScale.value)
             it.show()
         }
         bringCursorToFront()
@@ -677,6 +781,7 @@ class AppContainer(context: Context) {
         _isActivityResumed.value = resumed
         if (resumed) {
             _otherHomeInForeground.value = false
+            scheduleSystemDensitySync(immediate = true)
             refreshMemoryAndSensors()
             if (tilingCoordinator.visibleWindows.value.isEmpty()) {
                 shaderEngine.setDesktopVisible(true)
@@ -908,14 +1013,18 @@ class AppContainer(context: Context) {
 
     fun onLeavingToHomeSettings() {
         dismissAllPopups()
+        resetSystemDensityIfApplied()
         if (isNullImeActive()) {
             restorePreviousIme()
         }
     }
 
     fun onActivityStopped() {
-        if (!isDefaultHome() && tilingCoordinator.visibleWindows.value.isEmpty() && isNullImeActive()) {
-            restorePreviousIme()
+        if (!isDefaultHome() && tilingCoordinator.visibleWindows.value.isEmpty()) {
+            resetSystemDensityIfApplied()
+            if (isNullImeActive()) {
+                restorePreviousIme()
+            }
         }
     }
 
@@ -923,23 +1032,31 @@ class AppContainer(context: Context) {
         val safeW = widthPx.coerceAtLeast(320)
         val safeH = heightPx.coerceAtLeast(320)
         val sizeChanged = _currentDisplaySize.value != (safeW to safeH)
+        val newDensity = context.resources.displayMetrics.density
+        val densityChanged = newDensity != lastObservedDensity
+        lastObservedDensity = newDensity
         if (sizeChanged) {
             _currentDisplaySize.value = safeW to safeH
         }
+        val effectiveScale = _effectiveOverlayUiScale.value
         val constraints = buildConstraints(
             context = context,
             widthPx = safeW,
             heightPx = safeH,
-            uiScale = settingsStore.settingsFlow.value.uiScale
+            uiScale = effectiveScale
         )
-        if (sizeChanged || constraints != tilingCoordinator.constraints.value) {
+        if (sizeChanged || densityChanged || constraints != tilingCoordinator.constraints.value) {
             tilingCoordinator.updateConstraints(constraints)
         }
         taskbarOverlay.updateDisplaySize(safeW, safeH)
         overlayTrackpadController.updateDisplaySize(safeW, safeH)
         syncTrackpadSafeInsets(context, context.getSystemService(WindowManager::class.java))
-        if (sizeChanged && floatingKeyboardOverlay.isVisible) {
-            floatingKeyboardOverlay.updateScale(parseKeyboardScale(settingsStore.settingsFlow.value.keyboardScale))
+        if (sizeChanged || densityChanged) {
+            cursorOverlay?.setUiScale(effectiveScale)
+            refreshWindowChromeNow()
+            if (floatingKeyboardOverlay.isVisible) {
+                floatingKeyboardOverlay.updateScale(parseKeyboardScale(settingsStore.settingsFlow.value.keyboardScale))
+            }
         }
     }
 
@@ -950,7 +1067,7 @@ class AppContainer(context: Context) {
         val taskbarReserved = FloatingTaskbarOverlay.taskbarReservedBottomPx(
             density,
             navBarBottomPx,
-            settingsStore.settingsFlow.value.uiScale
+            _effectiveOverlayUiScale.value
         )
         overlayTrackpadController.updateSafeInsets(
             topPx = statusBarInset + (6f * density).roundToInt(),
@@ -1024,6 +1141,7 @@ class AppContainer(context: Context) {
         if (isNullImeActive()) {
             restorePreviousIme()
         }
+        resetSystemDensityIfApplied()
         daemonBridge.destroy()
     }
 
@@ -1111,7 +1229,9 @@ class AppContainer(context: Context) {
         if (daemonTaskPollerJob?.isActive == true) return
         daemonTaskPollerJob = appScope.launch {
             while (isActive && daemonBridge.isReady && taskbarOverlay.isAttached) {
-                tilingCoordinator.syncFromPlatform()
+                if (!tilingCoordinator.isAnyWindowDragging) {
+                    tilingCoordinator.syncFromPlatform()
+                }
                 daemonBridge.getForegroundHomePackage { topHomePkg ->
                     val otherHome = !topHomePkg.isNullOrBlank() && topHomePkg != appContext.packageName
                     if (otherHome) {
@@ -1119,11 +1239,13 @@ class AppContainer(context: Context) {
                             _otherHomeInForeground.value = true
                             syncOverlayTrackpadAndCursorState()
                         }
+                        resetSystemDensityIfApplied()
                         if (isNullImeActive()) {
                             restorePreviousIme()
                         }
                     } else if (_otherHomeInForeground.value) {
                         _otherHomeInForeground.value = false
+                        scheduleSystemDensitySync(immediate = true)
                         syncOverlayTrackpadAndCursorState()
                     }
                 }
@@ -1152,7 +1274,7 @@ class AppContainer(context: Context) {
             focusedWindowId = tilingCoordinator.focusedWindowId.value,
             swapPreviewTargetId = tilingCoordinator.swapPreviewTargetId.value,
             qualityPreset = shaderEngine.effectivePreset.value,
-            uiScale = settingsStore.settingsFlow.value.uiScale
+            uiScale = _effectiveOverlayUiScale.value
         )
     }
 
@@ -1231,7 +1353,7 @@ class AppContainer(context: Context) {
     private fun handleTitlebarDragMove(windowId: String, rawX: Float, rawY: Float, dx: Float, dy: Float) {
         if (tilingCoordinator.layoutMode.value == TilingLayoutMode.FREEFORM) {
             val anchor = dragAnchors[windowId]
-            if (anchor != null) {
+            val updatedSlot: TileSlot? = if (anchor != null) {
                 tilingCoordinator.setFreeformPosition(
                     windowId,
                     anchor.startSlotLeft + (rawX - anchor.startRawX).roundToInt(),
@@ -1239,6 +1361,13 @@ class AppContainer(context: Context) {
                 )
             } else {
                 tilingCoordinator.moveFreeformWindow(windowId, dx.roundToInt(), dy.roundToInt())
+            }
+            if (updatedSlot != null) {
+                windowChromeManager.moveSlotImmediate(
+                    windowId,
+                    updatedSlot.titlebarRect.left,
+                    updatedSlot.titlebarRect.top
+                )
             }
             tilingCoordinator.setSwapPreviewTarget(null)
         } else {
@@ -1304,7 +1433,9 @@ class AppContainer(context: Context) {
         if (daemonBridge.isReady) {
             daemonBridge.launchComponentInFreeform(pkg, cls, bounds.left, bounds.top, bounds.right, bounds.bottom)
             appScope.launch {
-                delay(500L)
+                delay(220L)
+                tilingCoordinator.syncFromPlatform()
+                delay(430L)
                 tilingCoordinator.syncFromPlatform()
             }
             return
@@ -1376,6 +1507,7 @@ class AppContainer(context: Context) {
         private const val DAEMON_TASK_POLL_INTERVAL_MS = 1200L
         private const val UNROUTED_CLICK_TOAST_THROTTLE_MS = 8000L
         private const val PENDING_TRACKPAD_TTL_MS = 500L
+        private const val DENSITY_SYNC_DEBOUNCE_MS = 280L
 
         private val IGNORED_SYSTEM_TASK_PACKAGES = setOf(
             "com.android.systemui",

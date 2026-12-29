@@ -10,9 +10,9 @@ enum class KeyboardScale(
     val heightFraction: Float,
     val widthFraction: Float
 ) {
-    COMPACT("Compact", 0.30f, 0.88f),
-    STANDARD("Standard", 0.36f, 0.96f),
-    WIDE("Wide", 0.42f, 0.99f)
+    COMPACT("Simple", 0.28f, 0.78f),
+    STANDARD("Standar", 0.35f, 0.90f),
+    WIDE("Full", 0.42f, 0.99f)
 }
 
 /**
@@ -123,10 +123,13 @@ data class KeyboardModifierState(
  */
 object FullKeyboardLayoutModel {
 
+    const val SIMPLE_BLOCK_UNITS = 12f
     const val MAIN_BLOCK_UNITS = 15f
     const val NAV_CLUSTER_UNITS = 3f
     const val NUMPAD_UNITS = 4f
     const val CLUSTER_GAP_UNITS = 0.35f
+    const val STANDARD_TOTAL_UNITS =
+        MAIN_BLOCK_UNITS + CLUSTER_GAP_UNITS + NAV_CLUSTER_UNITS
     const val TOTAL_KEYBOARD_UNITS =
         MAIN_BLOCK_UNITS + CLUSTER_GAP_UNITS + NAV_CLUSTER_UNITS + CLUSTER_GAP_UNITS + NUMPAD_UNITS
 
@@ -328,6 +331,105 @@ object FullKeyboardLayoutModel {
 
     val numpadKeys: List<KeySpec> =
         numpadRow1 + numpadRow2 + numpadRow3 + numpadPlus + numpadRow4 + numpadRow5 + numpadEnter
+
+    val standardTopRow: List<KeySpec> = listOf(
+        KeySpec("esc", "Esc", keyCode = KeyEvent.KEYCODE_ESCAPE, weight = 1.25f, category = KeyCategory.FUNCTION),
+        KeySpec("f1", "F1", keyCode = KeyEvent.KEYCODE_F1, category = KeyCategory.FUNCTION),
+        KeySpec("f2", "F2", keyCode = KeyEvent.KEYCODE_F2, category = KeyCategory.FUNCTION),
+        KeySpec("f3", "F3", keyCode = KeyEvent.KEYCODE_F3, category = KeyCategory.FUNCTION),
+        KeySpec("f4", "F4", keyCode = KeyEvent.KEYCODE_F4, category = KeyCategory.FUNCTION),
+        KeySpec("f5", "F5", keyCode = KeyEvent.KEYCODE_F5, category = KeyCategory.FUNCTION),
+        KeySpec("f6", "F6", keyCode = KeyEvent.KEYCODE_F6, category = KeyCategory.FUNCTION),
+        KeySpec("f7", "F7", keyCode = KeyEvent.KEYCODE_F7, category = KeyCategory.FUNCTION),
+        KeySpec("f8", "F8", keyCode = KeyEvent.KEYCODE_F8, category = KeyCategory.FUNCTION),
+        KeySpec("f9", "F9", keyCode = KeyEvent.KEYCODE_F9, category = KeyCategory.FUNCTION),
+        KeySpec("f10", "F10", keyCode = KeyEvent.KEYCODE_F10, category = KeyCategory.FUNCTION),
+        KeySpec("f11", "F11", keyCode = KeyEvent.KEYCODE_F11, category = KeyCategory.FUNCTION),
+        KeySpec("f12", "F12", keyCode = KeyEvent.KEYCODE_F12, category = KeyCategory.FUNCTION),
+        KeySpec("media_mute", "Mute", keyCode = KeyEvent.KEYCODE_VOLUME_MUTE, category = KeyCategory.MULTIMEDIA),
+        KeySpec("media_vol_down", "Vol-", keyCode = KeyEvent.KEYCODE_VOLUME_DOWN, category = KeyCategory.MULTIMEDIA),
+        KeySpec("media_vol_up", "Vol+", keyCode = KeyEvent.KEYCODE_VOLUME_UP, category = KeyCategory.MULTIMEDIA),
+        KeySpec("media_play_pause", "Play/Pause", keyCode = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, category = KeyCategory.MULTIMEDIA)
+    )
+
+    val simpleRows: List<List<KeySpec>> = listOf(
+        // Row 0: Digits + Backspace (12.0u)
+        listOf(
+            symbolKey("1", "1", "!", KeyEvent.KEYCODE_1),
+            symbolKey("2", "2", "@", KeyEvent.KEYCODE_2),
+            symbolKey("3", "3", "#", KeyEvent.KEYCODE_3),
+            symbolKey("4", "4", "$", KeyEvent.KEYCODE_4),
+            symbolKey("5", "5", "%", KeyEvent.KEYCODE_5),
+            symbolKey("6", "6", "^", KeyEvent.KEYCODE_6),
+            symbolKey("7", "7", "&", KeyEvent.KEYCODE_7),
+            symbolKey("8", "8", "*", KeyEvent.KEYCODE_8),
+            symbolKey("9", "9", "(", KeyEvent.KEYCODE_9),
+            symbolKey("0", "0", ")", KeyEvent.KEYCODE_0),
+            KeySpec("backspace", "Bksp", keyCode = KeyEvent.KEYCODE_DEL, weight = 2f, category = KeyCategory.SYSTEM)
+        ),
+        // Row 1: Tab + QWERTY + Delete (12.0u)
+        listOf(
+            KeySpec("tab", "Tab", keyCode = KeyEvent.KEYCODE_TAB, weight = 1f, category = KeyCategory.SYSTEM),
+            letterKey('Q', KeyEvent.KEYCODE_Q),
+            letterKey('W', KeyEvent.KEYCODE_W),
+            letterKey('E', KeyEvent.KEYCODE_E),
+            letterKey('R', KeyEvent.KEYCODE_R),
+            letterKey('T', KeyEvent.KEYCODE_T),
+            letterKey('Y', KeyEvent.KEYCODE_Y),
+            letterKey('U', KeyEvent.KEYCODE_U),
+            letterKey('I', KeyEvent.KEYCODE_I),
+            letterKey('O', KeyEvent.KEYCODE_O),
+            letterKey('P', KeyEvent.KEYCODE_P),
+            KeySpec("del", "Del", keyCode = KeyEvent.KEYCODE_FORWARD_DEL, weight = 1f, category = KeyCategory.NAVIGATION)
+        ),
+        // Row 2: Caps + ASDFGHJKL + Enter (12.0u)
+        listOf(
+            KeySpec("caps", "Caps", keyCode = KeyEvent.KEYCODE_CAPS_LOCK, weight = 1.5f, category = KeyCategory.MODIFIER, isModifier = true),
+            letterKey('A', KeyEvent.KEYCODE_A),
+            letterKey('S', KeyEvent.KEYCODE_S),
+            letterKey('D', KeyEvent.KEYCODE_D),
+            letterKey('F', KeyEvent.KEYCODE_F),
+            letterKey('G', KeyEvent.KEYCODE_G),
+            letterKey('H', KeyEvent.KEYCODE_H),
+            letterKey('J', KeyEvent.KEYCODE_J),
+            letterKey('K', KeyEvent.KEYCODE_K),
+            letterKey('L', KeyEvent.KEYCODE_L),
+            KeySpec("enter", "Enter", keyCode = KeyEvent.KEYCODE_ENTER, weight = 1.5f, category = KeyCategory.SYSTEM)
+        ),
+        // Row 3: Shift + ZXCVBNM + Punctuation + Up arrow (12.0u)
+        listOf(
+            KeySpec("lshift", "LShift", keyCode = KeyEvent.KEYCODE_SHIFT_LEFT, weight = 1.5f, category = KeyCategory.MODIFIER, isModifier = true),
+            letterKey('Z', KeyEvent.KEYCODE_Z),
+            letterKey('X', KeyEvent.KEYCODE_X),
+            letterKey('C', KeyEvent.KEYCODE_C),
+            letterKey('V', KeyEvent.KEYCODE_V),
+            letterKey('B', KeyEvent.KEYCODE_B),
+            letterKey('N', KeyEvent.KEYCODE_N),
+            letterKey('M', KeyEvent.KEYCODE_M),
+            symbolKey("comma", ",", "<", KeyEvent.KEYCODE_COMMA, weight = 0.85f),
+            symbolKey("period", ".", ">", KeyEvent.KEYCODE_PERIOD, weight = 0.85f),
+            symbolKey("slash", "/", "?", KeyEvent.KEYCODE_SLASH, weight = 0.8f),
+            arrowUp
+        ),
+        // Row 4: Modifiers + Space + Left/Down/Right arrows (12.0u)
+        listOf(
+            KeySpec("lctrl", "LCtrl", keyCode = KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.25f, category = KeyCategory.MODIFIER, isModifier = true),
+            KeySpec("lwin", "Win", keyCode = KeyEvent.KEYCODE_META_LEFT, weight = 1f, category = KeyCategory.MODIFIER, isModifier = true),
+            KeySpec("lalt", "LAlt", keyCode = KeyEvent.KEYCODE_ALT_LEFT, weight = 1f, category = KeyCategory.MODIFIER, isModifier = true),
+            KeySpec("space", "Space", keyCode = KeyEvent.KEYCODE_SPACE, weight = 5.75f, category = KeyCategory.ALPHA, commitText = " ")
+        ) + arrowRow
+    )
+
+    fun keysForScale(scale: KeyboardScale): List<KeySpec> = when (scale) {
+        KeyboardScale.COMPACT -> simpleRows.flatten()
+        KeyboardScale.STANDARD ->
+            standardTopRow +
+                mainRows.flatten() +
+                navClusterRows.flatten() +
+                arrowUp +
+                arrowRow
+        KeyboardScale.WIDE -> allKeys()
+    }
 
     fun allKeys(): List<KeySpec> =
         functionAndMediaRow +

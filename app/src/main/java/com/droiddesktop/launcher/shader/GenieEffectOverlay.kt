@@ -44,7 +44,7 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * Non-touchable full-screen [WindowManager] overlay rendering DroidDesktop's 360ms curved
+ * Non-touchable full-screen [WindowManager] overlay rendering DroidDesktop's 165ms curved
  * Bezier Genie funnel animation for window open and minimize transitions.
  *
  * Uses [LiquidGlassMath.evaluateGenieCurve] paired with [LiquidGlassShaders.GENIE_WARP_AGSL]
@@ -231,9 +231,9 @@ class GenieEffectOverlay(
     }
 
     companion object {
-        const val GENIE_DURATION_MS = 360L
+        const val GENIE_DURATION_MS = 165L
         internal const val GENIE_DURATION_NANOS = GENIE_DURATION_MS * 1_000_000L
-        internal const val SLICE_COUNT = 28
+        internal const val SLICE_COUNT = 16
         private const val MAX_CONCURRENT_ANIMATIONS = 3
         internal const val SHADER_BOUNDS_PAD_PX = 28f
     }

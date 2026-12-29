@@ -27,8 +27,10 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.system.exitProcess
@@ -54,16 +56,28 @@ object DroidDesktopDaemonMain {
     private const val ACTIVITY_TYPE_HOME = 2
     private const val ACTIVITY_TYPE_RECENTS = 3
     private const val RESIZE_MODE_FORCED = 2
+    private const val RESIZE_MODE_USER_FORCED = 3
     private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
     private const val CLICK_HOLD_MS = 18L
     private const val DOUBLE_CLICK_GAP_MS = 35L
-    private const val LAUNCH_RESIZE_ATTEMPTS = 15
-    private const val LAUNCH_RESIZE_POLL_MS = 70L
-    private const val XOS_SETTLE_DELAY_MS = 260L
+    private const val LAUNCH_RESIZE_ATTEMPTS = 35
+    private const val LAUNCH_RESIZE_POLL_MS = 20L
+    private const val XOS_SETTLE_DELAY_MS = 160L
+
+    private val PHYSICAL_DENSITY_REGEX = Regex("Physical density:\\s*(\\d+)", RegexOption.IGNORE_CASE)
+    private val OVERRIDE_DENSITY_REGEX = Regex("Override density:\\s*(\\d+)", RegexOption.IGNORE_CASE)
 
     private val reflectionLock = Any()
     private val inputLock = Any()
+    private val densityLock = Any()
     private val running = AtomicBoolean(true)
+    private val resizeSeqGen = AtomicLong(0L)
+    private val latestTaskResizeSeq = ConcurrentHashMap<Int, Long>()
+    private val densitySeqGen = AtomicLong(0L)
+    private val latestDensitySeq = AtomicLong(0L)
+    private val asyncPool = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "DroidDesktop-DaemonAsync").apply { isDaemon = true }
+    }
 
     @Volatile
     private var serverSocketRef: ServerSocket? = null
@@ -146,6 +160,7 @@ object DroidDesktopDaemonMain {
         } finally {
             runCatching { serverSocket.close() }
             clientPool.shutdownNow()
+            asyncPool.shutdownNow()
         }
     }
 
@@ -236,7 +251,7 @@ object DroidDesktopDaemonMain {
             DaemonProtocol.CMD_PING -> DaemonProtocol.RESP_PONG to false
 
             DaemonProtocol.CMD_ENABLE_FREEFORM -> {
-                enableFreeformSettings()
+                asyncPool.execute { enableFreeformSettings() }
                 DaemonProtocol.RESP_OK to false
             }
 
@@ -256,7 +271,31 @@ object DroidDesktopDaemonMain {
                     if (l == null || t == null || r == null || b == null) {
                         "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
                     } else {
-                        launchComponentInFreeform(parts[1], parts[2], l, t, r, b)
+                        val pkg = parts[1]
+                        val cls = parts[2]
+                        asyncPool.execute { launchComponentInFreeform(pkg, cls, l, t, r, b) }
+                        DaemonProtocol.RESP_OK to false
+                    }
+                }
+            }
+
+            DaemonProtocol.CMD_RESTORE_FREEFORM -> {
+                if (parts.size < 8) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val taskId = parts[1].toIntOrNull()
+                    val l = parts[4].toIntOrNull()
+                    val t = parts[5].toIntOrNull()
+                    val r = parts[6].toIntOrNull()
+                    val b = parts[7].toIntOrNull()
+                    if (taskId == null || l == null || t == null || r == null || b == null) {
+                        "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                    } else {
+                        val pkg = parts[2]
+                        val clsOrDash = parts[3]
+                        asyncPool.execute {
+                            restoreComponentInFreeform(taskId, pkg, clsOrDash, l, t, r, b)
+                        }
                         DaemonProtocol.RESP_OK to false
                     }
                 }
@@ -274,6 +313,7 @@ object DroidDesktopDaemonMain {
                     if (taskId == null || l == null || t == null || r == null || b == null) {
                         "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
                     } else {
+                        latestTaskResizeSeq[taskId] = resizeSeqGen.incrementAndGet()
                         resizeTask(taskId, l, t, r, b)
                         DaemonProtocol.RESP_OK to false
                     }
@@ -486,8 +526,25 @@ object DroidDesktopDaemonMain {
 
             DaemonProtocol.CMD_SET_IME -> {
                 val imeId = line.substringAfter(' ', "").trim()
-                setActiveIme(imeId)
+                asyncPool.execute { setActiveIme(imeId) }
                 DaemonProtocol.RESP_OK to false
+            }
+
+            DaemonProtocol.CMD_GET_DENSITY -> {
+                val (physical, overrideDpi) = readDisplayDensity()
+                "${DaemonProtocol.RESP_OK} $physical $overrideDpi" to false
+            }
+
+            DaemonProtocol.CMD_SET_DENSITY -> {
+                val arg = parts.getOrNull(1)?.trim().orEmpty()
+                if (arg != "reset" && arg.toIntOrNull() == null) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val seq = densitySeqGen.incrementAndGet()
+                    latestDensitySeq.set(seq)
+                    asyncPool.execute { applyDisplayDensity(arg, seq) }
+                    DaemonProtocol.RESP_OK to false
+                }
             }
 
             DaemonProtocol.CMD_GET_TOP_HOME -> {
@@ -540,6 +597,28 @@ object DroidDesktopDaemonMain {
         return result
     }
 
+    private fun startActivityFreeform(component: String, flagsHex: String): Int {
+        val primaryExit = runCommand(
+            arrayOf(
+                "cmd", "activity", "start-activity",
+                "--windowingMode", WINDOWING_MODE_FREEFORM.toString(),
+                "--activityType", ACTIVITY_TYPE_STANDARD.toString(),
+                "-f", flagsHex,
+                "-n", component
+            )
+        )
+        if (primaryExit == 0) return 0
+        return runCommand(
+            arrayOf(
+                "am", "start",
+                "--windowingMode", WINDOWING_MODE_FREEFORM.toString(),
+                "--activityType", ACTIVITY_TYPE_STANDARD.toString(),
+                "-f", flagsHex,
+                "-n", component
+            )
+        )
+    }
+
     private fun launchComponentInFreeform(
         packageName: String,
         className: String,
@@ -553,17 +632,9 @@ object DroidDesktopDaemonMain {
         if (pkg.isEmpty() || cls.isEmpty()) return
 
         val component = if (cls.contains('/')) cls else "$pkg/$cls"
-        val exitCode = runCommand(
-            arrayOf(
-                "am", "start",
-                "--windowingMode", WINDOWING_MODE_FREEFORM.toString(),
-                "--activityType", ACTIVITY_TYPE_STANDARD.toString(),
-                "-f", "0x18000000",
-                "-n", component
-            )
-        )
+        val exitCode = startActivityFreeform(component, "0x18000000")
         if (exitCode != 0) {
-            Log.w(TAG, "am start freeform exited with code $exitCode for $component")
+            Log.w(TAG, "startActivityFreeform exited with code $exitCode for $component")
         }
 
         val hasValidBounds = right > left && bottom > top
@@ -580,10 +651,13 @@ object DroidDesktopDaemonMain {
                 if (matching.windowingMode != WINDOWING_MODE_FREEFORM) {
                     setTaskWindowingMode(matching.taskId, WINDOWING_MODE_FREEFORM, targetBounds)
                 }
+                val mySeq = resizeSeqGen.incrementAndGet()
+                latestTaskResizeSeq[matching.taskId] = mySeq
                 resizeTask(matching.taskId, left, top, right, bottom)
 
                 // XOS 14 post-animation settle check: re-apply once if WM reverted mode or bounds.
                 SystemClock.sleep(XOS_SETTLE_DELAY_MS)
+                if (latestTaskResizeSeq[matching.taskId] != mySeq) return
                 val settled = queryRawTasks(MAX_TASKS).firstOrNull { it.taskId == matching.taskId }
                 if (settled != null) {
                     val needsMode = settled.windowingMode != WINDOWING_MODE_FREEFORM
@@ -606,6 +680,107 @@ object DroidDesktopDaemonMain {
         }
     }
 
+    private fun restoreComponentInFreeform(
+        taskId: Int,
+        packageName: String,
+        rawClassName: String,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int
+    ) {
+        val pkg = packageName.trim()
+        var cls = rawClassName.trim().let { if (it == "-") "" else it }
+        if (cls.isEmpty()) {
+            cls = queryRawTasks(MAX_TASKS)
+                .firstOrNull { (taskId >= 0 && it.taskId == taskId) || (pkg.isNotEmpty() && it.packageName == pkg) }
+                ?.className
+                .orEmpty()
+        }
+        val targetBounds = if (right > left && bottom > top) Rect(left, top, right, bottom) else null
+        if (cls.isEmpty() || pkg.isEmpty()) {
+            focusTask(taskId, targetBounds)
+            return
+        }
+
+        val component = if (cls.contains('/')) cls else "$pkg/$cls"
+        // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_REORDER_TO_FRONT
+        val exitCode = startActivityFreeform(component, "0x10020000")
+        if (exitCode != 0) {
+            Log.w(TAG, "restoreComponentInFreeform exited with code $exitCode for $component")
+        }
+
+        var matching: TaskSnapshot? = null
+        for (attempt in 0 until 15) {
+            matching = queryRawTasks(MAX_TASKS)
+                .filter {
+                    !it.isHomeOrRecents &&
+                        ((taskId >= 0 && it.taskId == taskId) || it.packageName == pkg) &&
+                        it.isVisible
+                }
+                .sortedWith(
+                    compareByDescending<TaskSnapshot> { taskId >= 0 && it.taskId == taskId }
+                        .thenByDescending { it.taskId }
+                )
+                .firstOrNull()
+            if (matching != null) break
+            if (attempt < 14) {
+                SystemClock.sleep(LAUNCH_RESIZE_POLL_MS)
+            }
+        }
+
+        if (matching == null) {
+            val fallbackExit = startActivityFreeform(component, "0x18000000")
+            if (fallbackExit != 0) {
+                Log.w(TAG, "restoreComponentInFreeform fallback exited with code $fallbackExit for $component")
+            }
+            for (attempt in 0 until 20) {
+                val candidates = queryRawTasks(MAX_TASKS)
+                    .filter {
+                        !it.isHomeOrRecents &&
+                            ((taskId >= 0 && it.taskId == taskId) || it.packageName == pkg)
+                    }
+                    .sortedWith(
+                        compareByDescending<TaskSnapshot> { it.isVisible }
+                            .thenByDescending { taskId >= 0 && it.taskId == taskId }
+                            .thenByDescending { it.taskId }
+                    )
+                matching = candidates.firstOrNull { it.isVisible }
+                    ?: if (attempt == 19) candidates.firstOrNull() else null
+                if (matching != null) break
+                if (attempt < 19) {
+                    SystemClock.sleep(LAUNCH_RESIZE_POLL_MS)
+                }
+            }
+        }
+
+        if (matching != null && targetBounds != null) {
+            if (matching.windowingMode != WINDOWING_MODE_FREEFORM) {
+                setTaskWindowingMode(matching.taskId, WINDOWING_MODE_FREEFORM, targetBounds)
+            }
+            val mySeq = resizeSeqGen.incrementAndGet()
+            latestTaskResizeSeq[matching.taskId] = mySeq
+            resizeTask(matching.taskId, left, top, right, bottom)
+
+            SystemClock.sleep(XOS_SETTLE_DELAY_MS)
+            if (latestTaskResizeSeq[matching.taskId] != mySeq) return
+            val settled = queryRawTasks(MAX_TASKS).firstOrNull { it.taskId == matching.taskId }
+            if (settled != null) {
+                val needsMode = settled.windowingMode != WINDOWING_MODE_FREEFORM
+                val drifted = abs(settled.bounds.left - targetBounds.left) > 12 ||
+                    abs(settled.bounds.top - targetBounds.top) > 12 ||
+                    abs(settled.bounds.right - targetBounds.right) > 12 ||
+                    abs(settled.bounds.bottom - targetBounds.bottom) > 12
+                if (needsMode || drifted) {
+                    if (needsMode) {
+                        setTaskWindowingMode(settled.taskId, WINDOWING_MODE_FREEFORM, targetBounds)
+                    }
+                    resizeTask(settled.taskId, left, top, right, bottom)
+                }
+            }
+        }
+    }
+
     private fun resizeTask(taskId: Int, left: Int, top: Int, right: Int, bottom: Int) {
         if (taskId < 0 || right <= left || bottom <= top) return
         val atm = ensureActivityTaskManager()
@@ -613,6 +788,10 @@ object DroidDesktopDaemonMain {
         if (atm != null && method != null) {
             val rect = Rect(left, top, right, bottom)
             val resized = runCatching {
+                method.invoke(atm, taskId, rect, RESIZE_MODE_USER_FORCED)
+                true
+            }.recoverCatching { err ->
+                Log.w(TAG, "IActivityTaskManager.resizeTask(USER_FORCED) failed for task $taskId, retrying FORCED", err)
                 method.invoke(atm, taskId, rect, RESIZE_MODE_FORCED)
                 true
             }.onFailure { err ->
@@ -1022,6 +1201,38 @@ object DroidDesktopDaemonMain {
         runCommand(arrayOf("ime", "set", target))
     }
 
+    private fun readDisplayDensity(): Pair<Int, Int> {
+        val output = runCommandWithOutput(arrayOf("cmd", "window", "density"))
+            ?.takeIf { it.contains("density", ignoreCase = true) }
+            ?: runCommandWithOutput(arrayOf("wm", "density")).orEmpty()
+        val physical = PHYSICAL_DENSITY_REGEX.find(output)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+            ?: 0
+        val overrideDpi = OVERRIDE_DENSITY_REGEX.find(output)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+            ?: 0
+        return physical to overrideDpi
+    }
+
+    private fun applyDisplayDensity(arg: String, seq: Long) {
+        synchronized(densityLock) {
+            if (latestDensitySeq.get() != seq) return
+            val safeArg = if (arg == "reset") {
+                "reset"
+            } else {
+                arg.toIntOrNull()?.coerceIn(160, 640)?.toString() ?: return
+            }
+            val exitCode = runCommand(arrayOf("cmd", "window", "density", safeArg))
+            if (exitCode != 0) {
+                runCommand(arrayOf("wm", "density", safeArg))
+            }
+        }
+    }
+
     private fun queryRawTasks(maxNum: Int): List<TaskSnapshot> {
         val atm = ensureActivityTaskManager() ?: return emptyList()
         val method = getTasksMethod ?: return emptyList()
@@ -1059,7 +1270,8 @@ object DroidDesktopDaemonMain {
                     windowingMode = windowingMode,
                     activityType = activityType,
                     isVisible = isVisible,
-                    packageName = topComponent?.packageName
+                    packageName = topComponent?.packageName,
+                    className = topComponent?.className
                 )
             )
         }
@@ -1404,7 +1616,8 @@ object DroidDesktopDaemonMain {
         val windowingMode: Int,
         val activityType: Int,
         val isVisible: Boolean,
-        val packageName: String?
+        val packageName: String?,
+        val className: String? = null
     ) {
         val isHomeOrRecents: Boolean
             get() = activityType == ACTIVITY_TYPE_HOME || activityType == ACTIVITY_TYPE_RECENTS

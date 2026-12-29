@@ -100,8 +100,8 @@ class DesktopActivity : ComponentActivity() {
         handleActionIntent(intent)
 
         setContent {
-            val uiSettings by container.settingsStore.settingsFlow.collectAsState()
-            DroidDesktopTheme(uiScale = uiSettings.uiScale) {
+            val effectiveUiScale by container.effectiveOverlayUiScale.collectAsState()
+            DroidDesktopTheme(uiScale = effectiveUiScale) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()

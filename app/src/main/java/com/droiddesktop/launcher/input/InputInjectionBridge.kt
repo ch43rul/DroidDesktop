@@ -138,7 +138,11 @@ class InputInjectionBridge(
                 onCursorMoved?.invoke(action.x, action.y)
 
                 if (hit != null) {
-                    hit.onClick?.invoke()
+                    if (hit.onClickAt != null) {
+                        hit.onClickAt.invoke(action.x, action.y)
+                    } else {
+                        hit.onClick?.invoke()
+                    }
                 } else {
                     if (onUnroutedClick?.invoke(action.x, action.y) == true) return
                     val backend = inputBackend
@@ -172,7 +176,11 @@ class InputInjectionBridge(
                 onCursorMoved?.invoke(action.x, action.y)
 
                 if (hit != null) {
-                    hit.onClick?.invoke()
+                    if (hit.onClickAt != null) {
+                        hit.onClickAt.invoke(action.x, action.y)
+                    } else {
+                        hit.onClick?.invoke()
+                    }
                 } else {
                     if (onUnroutedClick?.invoke(action.x, action.y) == true) return
                     val backend = inputBackend

@@ -45,14 +45,19 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalContext
@@ -122,6 +127,32 @@ fun ControlPanelOverlay(
         GlassQualityPreset.ECO -> "Eco"
     }
 
+    val panelScrollState = rememberScrollState()
+    val hitEpoch = LocalHitRefreshEpoch.current
+    var containerCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerContainer(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = "popup:control:container",
+                rect = PixelRect(
+                    pos.x.roundToInt(),
+                    pos.y.roundToInt(),
+                    (pos.x + coords.size.width).roundToInt(),
+                    (pos.y + coords.size.height).roundToInt()
+                ),
+                zLayer = AppContainer.Z_POPUP,
+                hoverContext = HoverContext.DEFAULT
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, panelScrollState.value, containerCoords) {
+        containerCoords?.let(::registerContainer)
+    }
+
     DisposableEffect(container) {
         onDispose {
             container.hitTestRegistry.unregisterByPrefix("popup:control:")
@@ -142,27 +173,15 @@ fun ControlPanelOverlay(
             .clip(RoundedCornerShape(18.dp))
             .background(GlassPalette.DeepObsidian.copy(alpha = 0.64f))
             .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = "popup:control:container",
-                        rect = PixelRect(
-                            pos.x.roundToInt(),
-                            pos.y.roundToInt(),
-                            (pos.x + coords.size.width).roundToInt(),
-                            (pos.y + coords.size.height).roundToInt()
-                        ),
-                        zLayer = AppContainer.Z_POPUP,
-                        hoverContext = HoverContext.DEFAULT
-                    )
-                )
+                containerCoords = coords
+                registerContainer(coords)
             }
             .padding(12.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(panelScrollState),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             // Compact header: "Control" + status dot + RAM chip
@@ -228,6 +247,7 @@ fun ControlPanelOverlay(
                         accent = if (otgConnected) GlassPalette.PrismEmerald else GlassPalette.PrismViolet,
                         hitId = "popup:control:mouse",
                         container = container,
+                        scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = { container.toggleTrackpadMode() }
                     )
@@ -238,6 +258,7 @@ fun ControlPanelOverlay(
                         accent = GlassPalette.PrismCyan,
                         hitId = "popup:control:kbd",
                         container = container,
+                        scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = { container.toggleVirtualKeyboard() }
                     )
@@ -248,6 +269,7 @@ fun ControlPanelOverlay(
                         accent = GlassPalette.PrismBlue,
                         hitId = "popup:control:layout",
                         container = container,
+                        scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             val next = settings.layoutMode.next()
@@ -262,6 +284,7 @@ fun ControlPanelOverlay(
                         accent = if (underPressure) GlassPalette.PrismAmber else GlassPalette.PrismCyan,
                         hitId = "popup:control:glass",
                         container = container,
+                        scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             val next = when (settings.glassQualityPreset) {
@@ -286,6 +309,7 @@ fun ControlPanelOverlay(
                         accent = GlassPalette.PrismCyan,
                         hitId = "popup:control:pair",
                         container = container,
+                        scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             container.dismissAllPopups()
@@ -299,6 +323,7 @@ fun ControlPanelOverlay(
                         accent = if (isDaemonConnected) GlassPalette.PrismEmerald else GlassPalette.PrismCyan,
                         hitId = "popup:control:daemon",
                         container = container,
+                        scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = { container.daemonBridge.connectAndBootstrapDaemon() }
                     )
@@ -309,6 +334,7 @@ fun ControlPanelOverlay(
                         accent = GlassPalette.PrismEmerald,
                         hitId = "popup:control:silent",
                         container = container,
+                        scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             if (isDaemonConnected) {
@@ -325,6 +351,7 @@ fun ControlPanelOverlay(
                         accent = GlassPalette.PrismViolet,
                         hitId = "popup:control:wall",
                         container = container,
+                        scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             val next = when (settings.wallpaperMode) {
@@ -352,6 +379,7 @@ fun ControlPanelOverlay(
                         accent = GlassPalette.PrismEmerald,
                         hitId = "popup:control:freeform",
                         container = container,
+                        scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             if (isDaemonConnected) {
@@ -368,6 +396,7 @@ fun ControlPanelOverlay(
                         accent = GlassPalette.PrismCyan,
                         hitId = "popup:control:setup",
                         container = container,
+                        scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = { container.openSetupWizard() }
                     )
@@ -378,6 +407,7 @@ fun ControlPanelOverlay(
                         accent = GlassPalette.PrismBlue,
                         hitId = "popup:control:desktop",
                         container = container,
+                        scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             container.dismissAllPopups()
@@ -391,6 +421,7 @@ fun ControlPanelOverlay(
                         accent = GlassPalette.PrismEmerald,
                         hitId = "popup:control:home",
                         container = container,
+                        scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             container.onLeavingToHomeSettings()
@@ -413,11 +444,17 @@ fun ControlPanelOverlay(
                 SlimSliderRow(
                     icon = Icons.AutoMirrored.Rounded.VolumeUp,
                     value = volumeFraction,
+                    hitId = "popup:control:vol",
+                    container = container,
+                    scrollValue = panelScrollState.value,
                     onValueChange = { container.setVolumeFraction(it) }
                 )
                 SlimSliderRow(
                     icon = Icons.Rounded.Brightness6,
                     value = brightnessFraction,
+                    hitId = "popup:control:bright",
+                    container = container,
+                    scrollValue = panelScrollState.value,
                     onValueChange = {
                         if (Settings.System.canWrite(context)) {
                             container.setBrightnessFraction(it)
@@ -435,6 +472,7 @@ fun ControlPanelOverlay(
                 ScaleSliderRow(
                     scalePercent = settings.uiScalePercent,
                     container = container,
+                    scrollValue = panelScrollState.value,
                     onScalePercentChange = { percent ->
                         container.settingsStore.setUiScalePercent(percent)
                     }
@@ -453,8 +491,36 @@ private fun CircleControlTile(
     hitId: String,
     container: AppContainer,
     modifier: Modifier = Modifier,
+    scrollValue: Int = 0,
     onClick: () -> Unit
 ) {
+    val hitEpoch = LocalHitRefreshEpoch.current
+    val currentOnClick by rememberUpdatedState(onClick)
+    var lastCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerTile(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = hitId,
+                rect = PixelRect(
+                    pos.x.roundToInt(),
+                    pos.y.roundToInt(),
+                    (pos.x + coords.size.width).roundToInt(),
+                    (pos.y + coords.size.height).roundToInt()
+                ),
+                zLayer = AppContainer.Z_POPUP + 2,
+                hoverContext = HoverContext.CLICKABLE,
+                onClick = { currentOnClick() }
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, scrollValue, lastCoords) {
+        lastCoords?.let(::registerTile)
+    }
+
     DisposableEffect(hitId) {
         onDispose { container.hitTestRegistry.unregister(hitId) }
     }
@@ -462,23 +528,10 @@ private fun CircleControlTile(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = hitId,
-                        rect = PixelRect(
-                            pos.x.roundToInt(),
-                            pos.y.roundToInt(),
-                            (pos.x + coords.size.width).roundToInt(),
-                            (pos.y + coords.size.height).roundToInt()
-                        ),
-                        zLayer = AppContainer.Z_POPUP + 2,
-                        hoverContext = HoverContext.CLICKABLE,
-                        onClick = onClick
-                    )
-                )
+                lastCoords = coords
+                registerTile(coords)
             }
-            .clickable(onClick = onClick)
+            .clickable { currentOnClick() }
             .padding(vertical = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -518,13 +571,60 @@ private fun CircleControlTile(
     }
 }
 
+private fun sliderFractionAt(rx: Float, rect: PixelRect, rawDensity: Float): Float {
+    val w = rect.width.toFloat().coerceAtLeast(1f)
+    val inset = (10f * rawDensity).coerceAtMost(w * 0.2f)
+    return ((rx - (rect.left + inset)) / (w - 2f * inset).coerceAtLeast(1f)).coerceIn(0f, 1f)
+}
+
 @Composable
 private fun SlimSliderRow(
     icon: ImageVector,
     value: Float,
+    hitId: String,
+    container: AppContainer,
+    scrollValue: Int,
     onValueChange: (Float) -> Unit
 ) {
     val pct = (value.coerceIn(0f, 1f) * 100f).roundToInt()
+    val rawDensity = LocalContext.current.resources.displayMetrics.density
+    val hitEpoch = LocalHitRefreshEpoch.current
+    val currentOnValueChange by rememberUpdatedState(onValueChange)
+    var sliderCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerSlider(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        val rect = PixelRect(
+            pos.x.roundToInt(),
+            pos.y.roundToInt(),
+            (pos.x + coords.size.width).roundToInt(),
+            (pos.y + coords.size.height).roundToInt()
+        )
+        val applyAt: (Float, Float) -> Unit = { rx, _ ->
+            currentOnValueChange(sliderFractionAt(rx, rect, rawDensity))
+        }
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = hitId,
+                rect = rect,
+                zLayer = AppContainer.Z_POPUP + 3,
+                hoverContext = HoverContext.DRAGGABLE_CONTENT,
+                onClickAt = applyAt,
+                onDragStart = applyAt,
+                onDragMove = applyAt
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, scrollValue, sliderCoords) {
+        sliderCoords?.let(::registerSlider)
+    }
+
+    DisposableEffect(hitId) {
+        onDispose { container.hitTestRegistry.unregister(hitId) }
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -538,18 +638,28 @@ private fun SlimSliderRow(
             tint = GlassPalette.PrismCyan,
             modifier = Modifier.size(14.dp)
         )
-        Slider(
-            value = value.coerceIn(0f, 1f),
-            onValueChange = onValueChange,
+        Box(
             modifier = Modifier
                 .weight(1f)
-                .height(22.dp),
-            colors = SliderDefaults.colors(
-                thumbColor = GlassPalette.PrismCyan,
-                activeTrackColor = GlassPalette.PrismCyan,
-                inactiveTrackColor = Color.White.copy(alpha = 0.16f)
+                .height(22.dp)
+                .onGloballyPositioned { coords ->
+                    sliderCoords = coords
+                    registerSlider(coords)
+                }
+        ) {
+            Slider(
+                value = value.coerceIn(0f, 1f),
+                onValueChange = { currentOnValueChange(it) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(22.dp),
+                colors = SliderDefaults.colors(
+                    thumbColor = GlassPalette.PrismCyan,
+                    activeTrackColor = GlassPalette.PrismCyan,
+                    inactiveTrackColor = Color.White.copy(alpha = 0.16f)
+                )
             )
-        )
+        }
         Text(
             text = "$pct%",
             color = GlassPalette.TextSecondary,
@@ -566,6 +676,7 @@ private fun SlimSliderRow(
 private fun ScaleSliderRow(
     scalePercent: Int,
     container: AppContainer,
+    scrollValue: Int,
     onScalePercentChange: (Int) -> Unit
 ) {
     val clamped = scalePercent.coerceIn(
@@ -575,11 +686,56 @@ private fun ScaleSliderRow(
     val step = SettingsStore.UI_SCALE_STEP_PERCENT
     val min = SettingsStore.MIN_UI_SCALE_PERCENT
     val max = SettingsStore.MAX_UI_SCALE_PERCENT
+    val currentClamped by rememberUpdatedState(clamped)
+    val currentOnScalePercentChange by rememberUpdatedState(onScalePercentChange)
+    val rawDensity = LocalContext.current.resources.displayMetrics.density
+    val hitEpoch = LocalHitRefreshEpoch.current
+    val sliderHitId = "popup:control:scale_slider"
+    var sliderCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
     val stepDown = {
-        onScalePercentChange((clamped - step).coerceIn(min, max))
+        currentOnScalePercentChange((currentClamped - step).coerceIn(min, max))
     }
     val stepUp = {
-        onScalePercentChange((clamped + step).coerceIn(min, max))
+        currentOnScalePercentChange((currentClamped + step).coerceIn(min, max))
+    }
+
+    fun registerScaleSlider(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        val rect = PixelRect(
+            pos.x.roundToInt(),
+            pos.y.roundToInt(),
+            (pos.x + coords.size.width).roundToInt(),
+            (pos.y + coords.size.height).roundToInt()
+        )
+        val applyAt: (Float, Float) -> Unit = { rx, _ ->
+            val fraction = sliderFractionAt(rx, rect, rawDensity)
+            val raw = min + fraction * (max - min)
+            val snapped = ((raw / step.toFloat()).roundToInt() * step).coerceIn(min, max)
+            if (snapped != currentClamped) {
+                currentOnScalePercentChange(snapped)
+            }
+        }
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = sliderHitId,
+                rect = rect,
+                zLayer = AppContainer.Z_POPUP + 3,
+                hoverContext = HoverContext.DRAGGABLE_CONTENT,
+                onClickAt = applyAt,
+                onDragStart = applyAt,
+                onDragMove = applyAt
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, scrollValue, sliderCoords) {
+        sliderCoords?.let(::registerScaleSlider)
+    }
+
+    DisposableEffect(sliderHitId) {
+        onDispose { container.hitTestRegistry.unregister(sliderHitId) }
     }
 
     Row(
@@ -599,31 +755,43 @@ private fun ScaleSliderRow(
             label = "-",
             hitId = "popup:control:scale_down",
             container = container,
+            scrollValue = scrollValue,
             onClick = stepDown
         )
-        Slider(
-            value = clamped.toFloat(),
-            valueRange = min.toFloat()..max.toFloat(),
-            steps = ((max - min) / step) - 1,
-            onValueChange = { raw ->
-                val snapped = ((raw / step.toFloat()).roundToInt() * step).coerceIn(min, max)
-                if (snapped != clamped) {
-                    onScalePercentChange(snapped)
-                }
-            },
+        Box(
             modifier = Modifier
                 .weight(1f)
-                .height(22.dp),
-            colors = SliderDefaults.colors(
-                thumbColor = GlassPalette.PrismCyan,
-                activeTrackColor = GlassPalette.PrismCyan,
-                inactiveTrackColor = Color.White.copy(alpha = 0.16f)
+                .height(22.dp)
+                .onGloballyPositioned { coords ->
+                    sliderCoords = coords
+                    registerScaleSlider(coords)
+                }
+        ) {
+            Slider(
+                value = clamped.toFloat(),
+                valueRange = min.toFloat()..max.toFloat(),
+                steps = ((max - min) / step) - 1,
+                onValueChange = { raw ->
+                    val snapped = ((raw / step.toFloat()).roundToInt() * step).coerceIn(min, max)
+                    if (snapped != currentClamped) {
+                        currentOnScalePercentChange(snapped)
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(22.dp),
+                colors = SliderDefaults.colors(
+                    thumbColor = GlassPalette.PrismCyan,
+                    activeTrackColor = GlassPalette.PrismCyan,
+                    inactiveTrackColor = Color.White.copy(alpha = 0.16f)
+                )
             )
-        )
+        }
         ScaleStepButton(
             label = "+",
             hitId = "popup:control:scale_up",
             container = container,
+            scrollValue = scrollValue,
             onClick = stepUp
         )
         Text(
@@ -643,8 +811,36 @@ private fun ScaleStepButton(
     label: String,
     hitId: String,
     container: AppContainer,
+    scrollValue: Int = 0,
     onClick: () -> Unit
 ) {
+    val hitEpoch = LocalHitRefreshEpoch.current
+    val currentOnClick by rememberUpdatedState(onClick)
+    var lastCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerButton(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = hitId,
+                rect = PixelRect(
+                    pos.x.roundToInt(),
+                    pos.y.roundToInt(),
+                    (pos.x + coords.size.width).roundToInt(),
+                    (pos.y + coords.size.height).roundToInt()
+                ),
+                zLayer = AppContainer.Z_POPUP + 2,
+                hoverContext = HoverContext.CLICKABLE,
+                onClick = { currentOnClick() }
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, scrollValue, lastCoords) {
+        lastCoords?.let(::registerButton)
+    }
+
     DisposableEffect(hitId) {
         onDispose { container.hitTestRegistry.unregister(hitId) }
     }
@@ -655,23 +851,10 @@ private fun ScaleStepButton(
             .background(Color.White.copy(alpha = 0.09f))
             .border(0.5.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(6.dp))
             .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = hitId,
-                        rect = PixelRect(
-                            pos.x.roundToInt(),
-                            pos.y.roundToInt(),
-                            (pos.x + coords.size.width).roundToInt(),
-                            (pos.y + coords.size.height).roundToInt()
-                        ),
-                        zLayer = AppContainer.Z_POPUP + 2,
-                        hoverContext = HoverContext.CLICKABLE,
-                        onClick = onClick
-                    )
-                )
+                lastCoords = coords
+                registerButton(coords)
             }
-            .clickable(onClick = onClick),
+            .clickable { currentOnClick() },
         contentAlignment = Alignment.Center
     ) {
         Text(

@@ -246,4 +246,48 @@ class FullKeyboardLayoutTest {
         assertTrue(KeyboardScale.COMPACT.heightFraction < KeyboardScale.STANDARD.heightFraction)
         assertTrue(KeyboardScale.STANDARD.heightFraction < KeyboardScale.WIDE.heightFraction)
     }
+
+    @Test
+    fun simpleKeyboardRowsAreBalancedAndEssential() {
+        val rows = FullKeyboardLayoutModel.simpleRows
+        assertEquals(5, rows.size)
+        rows.forEachIndexed { index, row ->
+            val sum = row.sumOf { it.weight.toDouble() }.toFloat()
+            assertEquals("Simple row $index should sum to 12.0u", 12.0f, sum, 0.001f)
+        }
+
+        val simpleKeys = rows.flatten()
+        val ids = simpleKeys.map { it.id }
+        assertEquals("Duplicate key IDs detected in simpleRows", ids.size, ids.toSet().size)
+
+        val simpleById = simpleKeys.associateBy { it.id }
+        for (ch in 'a'..'z') {
+            assertNotNull("Missing letter $ch in Simple layout", simpleById[ch.toString()])
+        }
+        for (d in '0'..'9') {
+            assertNotNull("Missing digit $d in Simple layout", simpleById[d.toString()])
+        }
+        listOf(
+            "arrow_up", "arrow_left", "arrow_down", "arrow_right",
+            "space", "enter", "backspace"
+        ).forEach { id ->
+            assertNotNull("Missing essential key '$id' in Simple layout", simpleById[id])
+        }
+    }
+
+    @Test
+    fun threeKeyboardModelsIncreaseKeyCountFromSimpleToStandarToFull() {
+        assertEquals("Simple", KeyboardScale.COMPACT.displayName)
+        assertEquals("Standar", KeyboardScale.STANDARD.displayName)
+        assertEquals("Full", KeyboardScale.WIDE.displayName)
+
+        val simpleKeys = FullKeyboardLayoutModel.keysForScale(KeyboardScale.COMPACT)
+        val standarKeys = FullKeyboardLayoutModel.keysForScale(KeyboardScale.STANDARD)
+        val fullKeys = FullKeyboardLayoutModel.keysForScale(KeyboardScale.WIDE)
+
+        assertTrue(simpleKeys.size < standarKeys.size)
+        assertTrue(standarKeys.size < fullKeys.size)
+        assertTrue(standarKeys.none { it.category == KeyCategory.NUMPAD })
+        assertTrue(fullKeys.any { it.category == KeyCategory.NUMPAD })
+    }
 }

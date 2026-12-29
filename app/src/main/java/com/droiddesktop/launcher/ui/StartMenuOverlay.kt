@@ -41,11 +41,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +56,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalContext
@@ -121,6 +124,32 @@ fun StartMenuOverlay(
     val maxWidthDp = 290f.coerceAtMost((displaySize.first / scaledDensity) * 0.90f).coerceAtLeast(208f).dp
     val maxHeightDp = 340f.coerceAtMost((displaySize.second / scaledDensity) * 0.60f).coerceAtLeast(200f).dp
 
+    val hitEpoch = LocalHitRefreshEpoch.current
+    var containerCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerContainer(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        val rect = PixelRect(
+            pos.x.roundToInt(),
+            pos.y.roundToInt(),
+            (pos.x + coords.size.width).roundToInt(),
+            (pos.y + coords.size.height).roundToInt()
+        )
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = "popup:start:container",
+                rect = rect,
+                zLayer = AppContainer.Z_POPUP,
+                hoverContext = HoverContext.DEFAULT
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, containerCoords) {
+        containerCoords?.let(::registerContainer)
+    }
+
     DisposableEffect(container) {
         onDispose {
             container.hitTestRegistry.unregisterByPrefix("popup:start:")
@@ -141,21 +170,8 @@ fun StartMenuOverlay(
             .clip(RoundedCornerShape(16.dp))
             .background(GlassPalette.DeepObsidian.copy(alpha = 0.62f))
             .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                val rect = PixelRect(
-                    pos.x.roundToInt(),
-                    pos.y.roundToInt(),
-                    (pos.x + coords.size.width).roundToInt(),
-                    (pos.y + coords.size.height).roundToInt()
-                )
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = "popup:start:container",
-                        rect = rect,
-                        zLayer = AppContainer.Z_POPUP,
-                        hoverContext = HoverContext.DEFAULT
-                    )
-                )
+                containerCoords = coords
+                registerContainer(coords)
             }
             .padding(10.dp)
     ) {
@@ -271,6 +287,32 @@ fun StartMenuOverlay(
                         container.toggleControlPanel()
                     }
                 }
+                val currentOpenStatusAction by rememberUpdatedState(openStatusAction)
+                var statusCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+                fun registerStatus(coords: LayoutCoordinates) {
+                    if (!coords.isAttached) return
+                    val pos = coords.positionOnScreen()
+                    container.hitTestRegistry.register(
+                        OverlayHitTarget(
+                            id = "popup:start:status",
+                            rect = PixelRect(
+                                pos.x.roundToInt(),
+                                pos.y.roundToInt(),
+                                (pos.x + coords.size.width).roundToInt(),
+                                (pos.y + coords.size.height).roundToInt()
+                            ),
+                            zLayer = AppContainer.Z_POPUP + 2,
+                            hoverContext = HoverContext.CLICKABLE,
+                            onClick = { currentOpenStatusAction() }
+                        )
+                    )
+                }
+
+                LaunchedEffect(hitEpoch, statusCoords) {
+                    statusCoords?.let(::registerStatus)
+                }
+
                 Box(
                     modifier = Modifier
                         .size(26.dp)
@@ -282,23 +324,10 @@ fun StartMenuOverlay(
                             RoundedCornerShape(8.dp)
                         )
                         .onGloballyPositioned { coords ->
-                            val pos = coords.positionOnScreen()
-                            container.hitTestRegistry.register(
-                                OverlayHitTarget(
-                                    id = "popup:start:status",
-                                    rect = PixelRect(
-                                        pos.x.roundToInt(),
-                                        pos.y.roundToInt(),
-                                        (pos.x + coords.size.width).roundToInt(),
-                                        (pos.y + coords.size.height).roundToInt()
-                                    ),
-                                    zLayer = AppContainer.Z_POPUP + 2,
-                                    hoverContext = HoverContext.CLICKABLE,
-                                    onClick = openStatusAction
-                                )
-                            )
+                            statusCoords = coords
+                            registerStatus(coords)
                         }
-                        .clickable(onClick = openStatusAction),
+                        .clickable { currentOpenStatusAction() },
                     contentAlignment = Alignment.Center
                 ) {
                     Box(
@@ -363,6 +392,9 @@ private fun StartAppTile(
         }
     }
     var lastCenter by remember { mutableStateOf(0f to 0f) }
+    val hitEpoch = LocalHitRefreshEpoch.current
+    var lastCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val hitId = "popup:start:app:${if (compact) "p" else "a"}:${app.componentKey}"
 
     val openContext = {
         container.showContextMenu(
@@ -385,10 +417,38 @@ private fun StartAppTile(
             )
         )
     }
+    val currentOpenApp by rememberUpdatedState { container.openApp(app) }
+    val currentOpenContext by rememberUpdatedState(openContext)
 
-    DisposableEffect(app.componentKey, compact) {
+    fun registerTile(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        val rect = PixelRect(
+            pos.x.roundToInt(),
+            pos.y.roundToInt(),
+            (pos.x + coords.size.width).roundToInt(),
+            (pos.y + coords.size.height).roundToInt()
+        )
+        lastCenter = rect.centerX to rect.centerY
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = hitId,
+                rect = rect,
+                zLayer = AppContainer.Z_POPUP + 2,
+                hoverContext = HoverContext.CLICKABLE,
+                onClick = { currentOpenApp() },
+                onRightClick = { _, _ -> currentOpenContext() }
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, lastCoords) {
+        lastCoords?.let(::registerTile)
+    }
+
+    DisposableEffect(hitId) {
         onDispose {
-            container.hitTestRegistry.unregister("popup:start:app:${if (compact) "p" else "a"}:${app.componentKey}")
+            container.hitTestRegistry.unregister(hitId)
         }
     }
 
@@ -397,28 +457,12 @@ private fun StartAppTile(
             .clip(RoundedCornerShape(10.dp))
             .background(Color.White.copy(alpha = 0.04f))
             .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                val rect = PixelRect(
-                    pos.x.roundToInt(),
-                    pos.y.roundToInt(),
-                    (pos.x + coords.size.width).roundToInt(),
-                    (pos.y + coords.size.height).roundToInt()
-                )
-                lastCenter = rect.centerX to rect.centerY
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = "popup:start:app:${if (compact) "p" else "a"}:${app.componentKey}",
-                        rect = rect,
-                        zLayer = AppContainer.Z_POPUP + 2,
-                        hoverContext = HoverContext.CLICKABLE,
-                        onClick = { container.openApp(app) },
-                        onRightClick = { _, _ -> openContext() }
-                    )
-                )
+                lastCoords = coords
+                registerTile(coords)
             }
             .combinedClickable(
-                onClick = { container.openApp(app) },
-                onLongClick = { openContext() }
+                onClick = { currentOpenApp() },
+                onLongClick = { currentOpenContext() }
             )
             .padding(horizontal = 3.dp, vertical = 5.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -470,6 +514,34 @@ private fun StartFooterIconButton(
     container: AppContainer,
     onClick: () -> Unit
 ) {
+    val hitEpoch = LocalHitRefreshEpoch.current
+    val currentOnClick by rememberUpdatedState(onClick)
+    var lastCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerButton(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        val rect = PixelRect(
+            pos.x.roundToInt(),
+            pos.y.roundToInt(),
+            (pos.x + coords.size.width).roundToInt(),
+            (pos.y + coords.size.height).roundToInt()
+        )
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = hitId,
+                rect = rect,
+                zLayer = AppContainer.Z_POPUP + 2,
+                hoverContext = HoverContext.CLICKABLE,
+                onClick = { currentOnClick() }
+            )
+        )
+    }
+
+    LaunchedEffect(hitEpoch, lastCoords) {
+        lastCoords?.let(::registerButton)
+    }
+
     DisposableEffect(hitId) {
         onDispose { container.hitTestRegistry.unregister(hitId) }
     }
@@ -488,24 +560,10 @@ private fun StartFooterIconButton(
                 RoundedCornerShape(8.dp)
             )
             .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                val rect = PixelRect(
-                    pos.x.roundToInt(),
-                    pos.y.roundToInt(),
-                    (pos.x + coords.size.width).roundToInt(),
-                    (pos.y + coords.size.height).roundToInt()
-                )
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = hitId,
-                        rect = rect,
-                        zLayer = AppContainer.Z_POPUP + 2,
-                        hoverContext = HoverContext.CLICKABLE,
-                        onClick = onClick
-                    )
-                )
+                lastCoords = coords
+                registerButton(coords)
             }
-            .clickable(onClick = onClick),
+            .clickable { currentOnClick() },
         contentAlignment = Alignment.Center
     ) {
         Icon(

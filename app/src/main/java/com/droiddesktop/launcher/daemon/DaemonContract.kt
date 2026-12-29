@@ -50,6 +50,7 @@ object DaemonProtocol {
     const val CMD_ENABLE_FREEFORM = "ENABLE_FREEFORM"
     const val CMD_GET_VISIBLE_TASKS = "GET_VISIBLE_TASKS"
     const val CMD_LAUNCH_FREEFORM = "LAUNCH_FREEFORM"
+    const val CMD_RESTORE_FREEFORM = "RESTORE_FREEFORM"
     const val CMD_RESIZE_TASK = "RESIZE_TASK"
     const val CMD_SET_WINDOWING_MODE = "SET_WINDOWING_MODE"
     const val CMD_FOCUS_TASK = "FOCUS_TASK"
@@ -66,6 +67,8 @@ object DaemonProtocol {
     const val CMD_GET_IME = "GET_IME"
     const val CMD_SET_IME = "SET_IME"
     const val CMD_GET_TOP_HOME = "GET_TOP_HOME"
+    const val CMD_GET_DENSITY = "GET_DENSITY"
+    const val CMD_SET_DENSITY = "SET_DENSITY"
     const val CMD_SHUTDOWN = "SHUTDOWN"
 
     const val RESP_OK = "OK"

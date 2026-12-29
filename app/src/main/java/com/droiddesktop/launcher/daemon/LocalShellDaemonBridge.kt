@@ -248,6 +248,23 @@ class LocalShellDaemonBridge(private val context: Context) {
         )
     }
 
+    fun restoreComponentInFreeform(
+        taskId: Int,
+        pkg: String,
+        cls: String,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int
+    ) {
+        val cleanPkg = pkg.trim()
+        if (taskId < 0 && cleanPkg.isEmpty()) return
+        val cleanCls = cls.trim().ifEmpty { "-" }
+        dispatchCommand(
+            "${DaemonProtocol.CMD_RESTORE_FREEFORM} $taskId $cleanPkg $cleanCls $left $top $right $bottom"
+        )
+    }
+
     fun resizeTask(taskId: Int, left: Int, top: Int, right: Int, bottom: Int) {
         if (taskId < 0 || right <= left || bottom <= top || destroyed || socketExecutor.isShutdown || !isReady) return
         pendingResizeByTask[taskId] = intArrayOf(left, top, right, bottom)
@@ -361,6 +378,33 @@ class LocalShellDaemonBridge(private val context: Context) {
         val target = imeId.trim()
         if (target.isEmpty()) return
         dispatchCommand("${DaemonProtocol.CMD_SET_IME} $target")
+    }
+
+    fun getDisplayDensity(onResult: (physicalDpi: Int, overrideDpi: Int) -> Unit) {
+        dispatchQuery(
+            command = DaemonProtocol.CMD_GET_DENSITY,
+            fallback = { 0 to 0 },
+            parser = { response ->
+                if (response.startsWith(DaemonProtocol.RESP_OK)) {
+                    val tokens = response.removePrefix(DaemonProtocol.RESP_OK).trim()
+                        .split(Regex("\\s+"))
+                    val physical = tokens.getOrNull(0)?.toIntOrNull() ?: 0
+                    val overrideDpi = tokens.getOrNull(1)?.toIntOrNull() ?: 0
+                    physical to overrideDpi
+                } else {
+                    0 to 0
+                }
+            },
+            onResult = { onResult(it.first, it.second) }
+        )
+    }
+
+    fun setDisplayDensity(dpi: Int) {
+        dispatchCommand("${DaemonProtocol.CMD_SET_DENSITY} ${dpi.coerceIn(160, 640)}")
+    }
+
+    fun resetDisplayDensity() {
+        dispatchCommand("${DaemonProtocol.CMD_SET_DENSITY} reset")
     }
 
     /**
@@ -750,6 +794,9 @@ class LocalShellDaemonBridge(private val context: Context) {
                         sendLineSync(
                             "${DaemonProtocol.CMD_RESIZE_TASK} $taskId ${rect[0]} ${rect[1]} ${rect[2]} ${rect[3]}"
                         )
+                        if (!destroyed && isReady && pendingResizeByTask.containsKey(taskId)) {
+                            runCatching { Thread.sleep(RESIZE_DRAIN_PACING_MS) }
+                        }
                     }
                 } finally {
                     flag.set(false)
@@ -909,6 +956,7 @@ class LocalShellDaemonBridge(private val context: Context) {
         private const val HANDSHAKE_READ_TIMEOUT_MS = 3000
         private const val COMMAND_READ_TIMEOUT_MS = 5000
         private const val SOCKET_CONNECT_FUTURE_TIMEOUT_MS = 4500L
+        private const val RESIZE_DRAIN_PACING_MS = 12L
 
         private val HEX_DIGITS = "0123456789abcdef".toCharArray()
         private val SHELL_PROMPT_ONLY_REGEX = Regex("^\\S+\\s*[$#]$")

@@ -41,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalContext
@@ -96,6 +98,7 @@ fun DesktopCanvas(
     val context = LocalContext.current
     val density = LocalDensity.current
     val settings by container.settingsStore.settingsFlow.collectAsState()
+    val effectiveUiScale by container.effectiveOverlayUiScale.collectAsState()
     val apps by container.installedAppsRepository.apps.collectAsState()
     val displaySize by container.currentDisplaySize.collectAsState()
     val daemonState by container.daemonBridge.connectionState.collectAsState()
@@ -133,7 +136,7 @@ fun DesktopCanvas(
         .taskbarReservedBottomPx(
             context.resources.displayMetrics.density,
             navBarBottomPx,
-            settings.uiScale
+            effectiveUiScale
         )
         .toFloat()
 
@@ -223,6 +226,32 @@ fun DesktopCanvas(
             )
         )
     }
+    val currentOpenDesktopContextMenu by rememberUpdatedState(openDesktopContextMenu)
+    var bgCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerDesktopBg(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = "desktop:bg",
+                rect = PixelRect(
+                    pos.x.roundToInt(),
+                    pos.y.roundToInt(),
+                    (pos.x + coords.size.width).roundToInt(),
+                    (pos.y + coords.size.height).roundToInt()
+                ),
+                zLayer = AppContainer.Z_DESKTOP_BG,
+                hoverContext = HoverContext.DEFAULT,
+                onClick = { container.dismissAllPopups() },
+                onRightClick = { rx, ry -> currentOpenDesktopContextMenu(rx, ry) }
+            )
+        )
+    }
+
+    LaunchedEffect(bgCoords) {
+        bgCoords?.let(::registerDesktopBg)
+    }
 
     DisposableEffect(container) {
         onDispose {
@@ -235,29 +264,15 @@ fun DesktopCanvas(
         modifier = modifier
             .fillMaxSize()
             .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = "desktop:bg",
-                        rect = PixelRect(
-                            pos.x.roundToInt(),
-                            pos.y.roundToInt(),
-                            (pos.x + coords.size.width).roundToInt(),
-                            (pos.y + coords.size.height).roundToInt()
-                        ),
-                        zLayer = AppContainer.Z_DESKTOP_BG,
-                        hoverContext = HoverContext.DEFAULT,
-                        onClick = { container.dismissAllPopups() },
-                        onRightClick = openDesktopContextMenu
-                    )
-                )
+                bgCoords = coords
+                registerDesktopBg(coords)
             }
             .combinedClickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = { container.dismissAllPopups() },
                 onLongClick = {
-                    openDesktopContextMenu(displaySize.first * 0.45f, displaySize.second * 0.42f)
+                    currentOpenDesktopContextMenu(displaySize.first * 0.45f, displaySize.second * 0.42f)
                 }
             )
     ) {
@@ -333,7 +348,7 @@ fun DesktopCanvas(
                     onDismiss = { container.dismissContextMenu() },
                     container = container,
                     bottomReservedPx = reservedBottomPx.roundToInt(),
-                    uiScale = settings.uiScale
+                    uiScale = effectiveUiScale
                 )
             }
 
@@ -463,6 +478,51 @@ private fun DraggableDesktopIcon(
             )
         )
     }
+    val currentOpenApp by rememberUpdatedState { container.openApp(app) }
+    val currentOpenContext by rememberUpdatedState(openContext)
+    val currentMinX by rememberUpdatedState(minX)
+    val currentMaxX by rememberUpdatedState(maxX)
+    val currentMinY by rememberUpdatedState(minY)
+    val currentMaxY by rememberUpdatedState(maxY)
+    val currentComponentKey by rememberUpdatedState(app.componentKey)
+    var lastCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    val onDragMoveCb by rememberUpdatedState<(Float, Float) -> Unit> { rx, ry ->
+        val coords = lastCoords
+        val w = coords?.takeIf { it.isAttached }?.size?.width ?: 0
+        val h = coords?.takeIf { it.isAttached }?.size?.height ?: 0
+        x = (rx - w * 0.5f).coerceIn(currentMinX, currentMaxX)
+        y = (ry - h * 0.5f).coerceIn(currentMinY, currentMaxY)
+    }
+    val onDragEndCb by rememberUpdatedState<(Float, Float) -> Unit> { _, _ ->
+        container.settingsStore.saveDesktopIconPosition(currentComponentKey, x, y)
+    }
+
+    fun registerIcon(coords: LayoutCoordinates) {
+        if (!coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = "desktop:icon:${currentComponentKey}",
+                rect = PixelRect(
+                    pos.x.roundToInt(),
+                    pos.y.roundToInt(),
+                    (pos.x + coords.size.width).roundToInt(),
+                    (pos.y + coords.size.height).roundToInt()
+                ),
+                zLayer = AppContainer.Z_DESKTOP_ICON,
+                hoverContext = HoverContext.DRAGGABLE_CONTENT,
+                onClick = { currentOpenApp() },
+                onRightClick = { _, _ -> currentOpenContext() },
+                onDragMove = { rx, ry -> onDragMoveCb(rx, ry) },
+                onDragEnd = { rx, ry -> onDragEndCb(rx, ry) }
+            )
+        )
+    }
+
+    LaunchedEffect(lastCoords, app.componentKey, minX, maxX, minY, maxY) {
+        lastCoords?.let(::registerIcon)
+    }
 
     DisposableEffect(app.componentKey) {
         onDispose {
@@ -476,45 +536,24 @@ private fun DraggableDesktopIcon(
             .width(52.dp)
             .clip(RoundedCornerShape(10.dp))
             .onGloballyPositioned { coords ->
-                val pos = coords.positionOnScreen()
-                container.hitTestRegistry.register(
-                    OverlayHitTarget(
-                        id = "desktop:icon:${app.componentKey}",
-                        rect = PixelRect(
-                            pos.x.roundToInt(),
-                            pos.y.roundToInt(),
-                            (pos.x + coords.size.width).roundToInt(),
-                            (pos.y + coords.size.height).roundToInt()
-                        ),
-                        zLayer = AppContainer.Z_DESKTOP_ICON,
-                        hoverContext = HoverContext.DRAGGABLE_CONTENT,
-                        onClick = { container.openApp(app) },
-                        onRightClick = { _, _ -> openContext() },
-                        onDragMove = { rx, ry ->
-                            x = (rx - coords.size.width * 0.5f).coerceIn(minX, maxX)
-                            y = (ry - coords.size.height * 0.5f).coerceIn(minY, maxY)
-                        },
-                        onDragEnd = { _, _ ->
-                            container.settingsStore.saveDesktopIconPosition(app.componentKey, x, y)
-                        }
-                    )
-                )
+                lastCoords = coords
+                registerIcon(coords)
             }
             .pointerInput(app.componentKey, minX, maxX, minY, maxY) {
                 detectDragGestures(
                     onDrag = { change, dragAmount ->
                         change.consume()
-                        x = (x + dragAmount.x).coerceIn(minX, maxX)
-                        y = (y + dragAmount.y).coerceIn(minY, maxY)
+                        x = (x + dragAmount.x).coerceIn(currentMinX, currentMaxX)
+                        y = (y + dragAmount.y).coerceIn(currentMinY, currentMaxY)
                     },
                     onDragEnd = {
-                        container.settingsStore.saveDesktopIconPosition(app.componentKey, x, y)
+                        container.settingsStore.saveDesktopIconPosition(currentComponentKey, x, y)
                     }
                 )
             }
             .combinedClickable(
-                onClick = { container.openApp(app) },
-                onLongClick = { openContext() }
+                onClick = { currentOpenApp() },
+                onLongClick = { currentOpenContext() }
             )
             .padding(vertical = 3.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,

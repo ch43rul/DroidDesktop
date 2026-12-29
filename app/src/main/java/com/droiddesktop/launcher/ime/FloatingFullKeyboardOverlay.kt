@@ -110,7 +110,8 @@ class FloatingFullKeyboardOverlay(
     private val context: Context,
     private val dispatcher: KeyboardKeyDispatcher,
     private val onBoundsChanged: (PixelRect?) -> Unit,
-    private val onVisibilityChanged: (Boolean) -> Unit = {}
+    private val onVisibilityChanged: (Boolean) -> Unit = {},
+    private val onScaleSelectedPersist: (KeyboardScale) -> Unit = {}
 ) {
 
     private companion object {
@@ -119,6 +120,7 @@ class FloatingFullKeyboardOverlay(
         const val BRIGHTNESS_STEP = 0.08f
         const val BLUR_BEHIND_RADIUS_PX = 26
         const val BOTTOM_TASKBAR_CLEARANCE_DP = 48f
+        const val MIN_HEIGHT_SIMPLE_DP = 168f
         const val MIN_HEIGHT_DP = 186f
         const val MIN_WIDTH_DP = 280f
         const val MAX_HEIGHT_FRACTION = 0.62f
@@ -352,7 +354,10 @@ class FloatingFullKeyboardOverlay(
                     FullKeyboardOverlayContent(
                         scale = currentScale,
                         modifierState = modifierState,
-                        onScaleSelected = ::updateScale,
+                        onScaleSelected = { preset ->
+                            updateScale(preset)
+                            onScaleSelectedPersist(preset)
+                        },
                         onClose = { setVisible(false) },
                         onKeyDown = ::handleKeyDown,
                         onKeyRepeat = ::handleKeyRepeat,
@@ -640,12 +645,13 @@ class FloatingFullKeyboardOverlay(
     private fun computeWindowSize(screenW: Int, screenH: Int, scale: KeyboardScale): Pair<Int, Int> {
         val density = context.resources.displayMetrics.density
         val minW = (MIN_WIDTH_DP * density).roundToInt().coerceAtMost(screenW)
-        val minH = (MIN_HEIGHT_DP * density).roundToInt().coerceAtMost(screenH)
+        val minHeightDp = if (scale == KeyboardScale.COMPACT) MIN_HEIGHT_SIMPLE_DP else MIN_HEIGHT_DP
+        val minH = (minHeightDp * density).roundToInt().coerceAtMost(screenH)
         val maxH = (screenH * MAX_HEIGHT_FRACTION).roundToInt().coerceAtLeast(minH)
-        val compactWidthFraction = (scale.widthFraction * 0.94f).coerceIn(0.75f, 0.98f)
-        val compactHeightFraction = (scale.heightFraction * 0.82f).coerceIn(0.20f, 0.40f)
-        val width = (screenW * compactWidthFraction).roundToInt().coerceIn(minW, screenW)
-        val height = (screenH * compactHeightFraction).roundToInt().coerceIn(minH, maxH)
+        val widthFraction = scale.widthFraction.coerceIn(0.75f, 0.98f)
+        val heightFraction = (scale.heightFraction * 0.88f).coerceIn(0.22f, 0.40f)
+        val width = (screenW * widthFraction).roundToInt().coerceIn(minW, screenW)
+        val height = (screenH * heightFraction).roundToInt().coerceIn(minH, maxH)
         return width to height
     }
 
@@ -745,342 +751,187 @@ class FloatingFullKeyboardOverlay(
                 ) {
                     val constraintsMaxWidth = maxWidth
                     val constraintsMaxHeight = maxHeight
-                    val keyGapDp = if (constraintsMaxWidth < 520.dp) 1.5.dp else 2.dp
-                    val clusterGapDp = if (constraintsMaxWidth < 520.dp) 2.5.dp else 5.dp
-                    val rowGapDp = if (constraintsMaxHeight < 190.dp) 1.5.dp else 2.5.dp
-                    val approxUnitDp = (constraintsMaxWidth - clusterGapDp * 2) / FullKeyboardLayoutModel.TOTAL_KEYBOARD_UNITS
-                    val topRowHeight = ((constraintsMaxHeight - rowGapDp * 5) * 0.145f).coerceIn(15.dp, 32.dp)
-                    val baseFontSp = (approxUnitDp.value * 0.32f).coerceIn(5.8f, 10.5f).sp
-                    val smallFontSp = (approxUnitDp.value * 0.24f).coerceIn(5.0f, 8.2f).sp
 
-                    Column(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(rowGapDp)
-                    ) {
-                        // Row 0: Function + System + 8 Multimedia keys
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(topRowHeight),
-                            horizontalArrangement = Arrangement.spacedBy(keyGapDp)
-                        ) {
-                            FullKeyboardLayoutModel.functionAndMediaRow.forEach { spec ->
-                                KeyboardKeyCap(
-                                    spec = spec,
-                                    modifierState = modifierState,
-                                    keyGap = keyGapDp,
-                                    baseFontSize = smallFontSp,
-                                    smallFontSize = smallFontSp,
-                                    unitWidth = approxUnitDp * spec.weight,
-                                    rowHeight = topRowHeight,
-                                    onKeyDown = onKeyDown,
-                                    onKeyRepeat = onKeyRepeat,
-                                    onKeyUp = onKeyUp,
-                                    modifier = Modifier
-                                        .weight(spec.weight)
-                                        .fillMaxHeight()
-                                )
+                    when (scale) {
+                        KeyboardScale.COMPACT -> {
+                            val keyGapDp = if (constraintsMaxWidth < 520.dp) 2.5.dp else 3.5.dp
+                            val rowGapDp = if (constraintsMaxHeight < 180.dp) 2.5.dp else 3.5.dp
+                            val approxUnitDp = constraintsMaxWidth / FullKeyboardLayoutModel.SIMPLE_BLOCK_UNITS
+                            val rowHeight = ((constraintsMaxHeight - rowGapDp * 4) / 5f).coerceAtLeast(18.dp)
+                            val baseFontSp = (approxUnitDp.value * 0.34f).coerceIn(8.0f, 14.5f).sp
+                            val smallFontSp = (approxUnitDp.value * 0.24f).coerceIn(6.5f, 11.0f).sp
+
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(rowGapDp)
+                            ) {
+                                FullKeyboardLayoutModel.simpleRows.forEach { row ->
+                                    KeyRow(
+                                        row = row,
+                                        modifierState = modifierState,
+                                        keyGapDp = keyGapDp,
+                                        baseFontSp = baseFontSp,
+                                        smallFontSp = smallFontSp,
+                                        approxUnitDp = approxUnitDp,
+                                        rowHeight = rowHeight,
+                                        onKeyDown = onKeyDown,
+                                        onKeyRepeat = onKeyRepeat,
+                                        onKeyUp = onKeyUp,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f)
+                                    )
+                                }
                             }
                         }
 
-                        // Lower 5 rows: Main ANSI block + Navigation Cluster + Full Numpad
-                        val bodyHeight = (constraintsMaxHeight - topRowHeight - rowGapDp).coerceAtLeast(70.dp)
-                        val bodyRowHeight = ((bodyHeight - rowGapDp * 4) / 5f).coerceAtLeast(13.dp)
+                        KeyboardScale.STANDARD -> {
+                            val keyGapDp = if (constraintsMaxWidth < 520.dp) 1.5.dp else 2.25.dp
+                            val clusterGapDp = if (constraintsMaxWidth < 520.dp) 3.dp else 5.5.dp
+                            val rowGapDp = if (constraintsMaxHeight < 190.dp) 1.5.dp else 2.5.dp
+                            val approxUnitDp =
+                                (constraintsMaxWidth - clusterGapDp) / FullKeyboardLayoutModel.STANDARD_TOTAL_UNITS
+                            val topRowHeight = ((constraintsMaxHeight - rowGapDp * 5) * 0.145f).coerceIn(15.dp, 32.dp)
+                            val baseFontSp = (approxUnitDp.value * 0.32f).coerceIn(6.5f, 12.0f).sp
+                            val smallFontSp = (approxUnitDp.value * 0.24f).coerceIn(5.4f, 9.5f).sp
+                            val bodyHeight = (constraintsMaxHeight - topRowHeight - rowGapDp).coerceAtLeast(70.dp)
+                            val bodyRowHeight = ((bodyHeight - rowGapDp * 4) / 5f).coerceAtLeast(13.dp)
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(clusterGapDp)
-                        ) {
-                            // Main 15u ANSI Block
                             Column(
-                                modifier = Modifier
-                                    .weight(FullKeyboardLayoutModel.MAIN_BLOCK_UNITS)
-                                    .fillMaxHeight(),
+                                modifier = Modifier.fillMaxSize(),
                                 verticalArrangement = Arrangement.spacedBy(rowGapDp)
                             ) {
-                                FullKeyboardLayoutModel.mainRows.forEach { row ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .weight(1f),
-                                        horizontalArrangement = Arrangement.spacedBy(keyGapDp)
-                                    ) {
-                                        row.forEach { spec ->
-                                            KeyboardKeyCap(
-                                                spec = spec,
-                                                modifierState = modifierState,
-                                                keyGap = keyGapDp,
-                                                baseFontSize = baseFontSp,
-                                                smallFontSize = smallFontSp,
-                                                unitWidth = approxUnitDp * spec.weight,
-                                                rowHeight = bodyRowHeight,
-                                                onKeyDown = onKeyDown,
-                                                onKeyRepeat = onKeyRepeat,
-                                                onKeyUp = onKeyUp,
-                                                modifier = Modifier
-                                                    .weight(spec.weight)
-                                                    .fillMaxHeight()
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                                TopUtilityRow(
+                                    keys = FullKeyboardLayoutModel.standardTopRow,
+                                    modifierState = modifierState,
+                                    keyGapDp = keyGapDp,
+                                    fontSp = smallFontSp,
+                                    approxUnitDp = approxUnitDp,
+                                    rowHeight = topRowHeight,
+                                    onKeyDown = onKeyDown,
+                                    onKeyRepeat = onKeyRepeat,
+                                    onKeyUp = onKeyUp
+                                )
 
-                            // 3u Navigation Cluster + inverted-T arrows
-                            Column(
-                                modifier = Modifier
-                                    .weight(FullKeyboardLayoutModel.NAV_CLUSTER_UNITS)
-                                    .fillMaxHeight(),
-                                verticalArrangement = Arrangement.spacedBy(rowGapDp)
-                            ) {
-                                FullKeyboardLayoutModel.navClusterRows.forEach { row ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .weight(1f),
-                                        horizontalArrangement = Arrangement.spacedBy(keyGapDp)
-                                    ) {
-                                        row.forEach { spec ->
-                                            KeyboardKeyCap(
-                                                spec = spec,
-                                                modifierState = modifierState,
-                                                keyGap = keyGapDp,
-                                                baseFontSize = smallFontSp,
-                                                smallFontSize = smallFontSp,
-                                                unitWidth = approxUnitDp,
-                                                rowHeight = bodyRowHeight,
-                                                onKeyDown = onKeyDown,
-                                                onKeyRepeat = onKeyRepeat,
-                                                onKeyUp = onKeyUp,
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .fillMaxHeight()
-                                            )
-                                        }
-                                    }
-                                }
-                                // Row 3 spacer matching physical 100% keyboard
-                                Spacer(modifier = Modifier.weight(1f))
-                                // Row 4: Arrow Up centered
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .weight(1f),
-                                    horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                                    horizontalArrangement = Arrangement.spacedBy(clusterGapDp)
                                 ) {
-                                    Spacer(modifier = Modifier.weight(1f))
-                                    KeyboardKeyCap(
-                                        spec = FullKeyboardLayoutModel.arrowUp,
+                                    MainAnsiBlock(
                                         modifierState = modifierState,
-                                        keyGap = keyGapDp,
-                                        baseFontSize = baseFontSp,
-                                        smallFontSize = smallFontSp,
-                                        unitWidth = approxUnitDp,
-                                        rowHeight = bodyRowHeight,
+                                        keyGapDp = keyGapDp,
+                                        rowGapDp = rowGapDp,
+                                        baseFontSp = baseFontSp,
+                                        smallFontSp = smallFontSp,
+                                        approxUnitDp = approxUnitDp,
+                                        bodyRowHeight = bodyRowHeight,
                                         onKeyDown = onKeyDown,
                                         onKeyRepeat = onKeyRepeat,
                                         onKeyUp = onKeyUp,
                                         modifier = Modifier
-                                            .weight(1f)
+                                            .weight(FullKeyboardLayoutModel.MAIN_BLOCK_UNITS)
                                             .fillMaxHeight()
                                     )
-                                    Spacer(modifier = Modifier.weight(1f))
-                                }
-                                // Row 5: Left / Down / Right
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f),
-                                    horizontalArrangement = Arrangement.spacedBy(keyGapDp)
-                                ) {
-                                    FullKeyboardLayoutModel.arrowRow.forEach { spec ->
-                                        KeyboardKeyCap(
-                                            spec = spec,
-                                            modifierState = modifierState,
-                                            keyGap = keyGapDp,
-                                            baseFontSize = baseFontSp,
-                                            smallFontSize = smallFontSp,
-                                            unitWidth = approxUnitDp,
-                                            rowHeight = bodyRowHeight,
-                                            onKeyDown = onKeyDown,
-                                            onKeyRepeat = onKeyRepeat,
-                                            onKeyUp = onKeyUp,
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .fillMaxHeight()
-                                        )
-                                    }
-                                }
-                            }
-
-                            // 4u Full Numpad with tall + and Enter keys
-                            Column(
-                                modifier = Modifier
-                                    .weight(FullKeyboardLayoutModel.NUMPAD_UNITS)
-                                    .fillMaxHeight(),
-                                verticalArrangement = Arrangement.spacedBy(rowGapDp)
-                            ) {
-                                // Row 1: Num, /, *, -
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f),
-                                    horizontalArrangement = Arrangement.spacedBy(keyGapDp)
-                                ) {
-                                    FullKeyboardLayoutModel.numpadRow1.forEach { spec ->
-                                        KeyboardKeyCap(
-                                            spec = spec,
-                                            modifierState = modifierState,
-                                            keyGap = keyGapDp,
-                                            baseFontSize = if (spec.id == "num_lock") smallFontSp else baseFontSp,
-                                            smallFontSize = smallFontSp,
-                                            unitWidth = approxUnitDp,
-                                            rowHeight = bodyRowHeight,
-                                            onKeyDown = onKeyDown,
-                                            onKeyRepeat = onKeyRepeat,
-                                            onKeyUp = onKeyUp,
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .fillMaxHeight()
-                                        )
-                                    }
-                                }
-                                // Rows 2-3: 7 8 9 / 4 5 6 + tall +
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(2f),
-                                    horizontalArrangement = Arrangement.spacedBy(keyGapDp)
-                                ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .weight(3f)
-                                            .fillMaxHeight(),
-                                        verticalArrangement = Arrangement.spacedBy(rowGapDp)
-                                    ) {
-                                        listOf(
-                                            FullKeyboardLayoutModel.numpadRow2,
-                                            FullKeyboardLayoutModel.numpadRow3
-                                        ).forEach { row ->
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .weight(1f),
-                                                horizontalArrangement = Arrangement.spacedBy(keyGapDp)
-                                            ) {
-                                                row.forEach { spec ->
-                                                    KeyboardKeyCap(
-                                                        spec = spec,
-                                                        modifierState = modifierState,
-                                                        keyGap = keyGapDp,
-                                                        baseFontSize = baseFontSp,
-                                                        smallFontSize = smallFontSp,
-                                                        unitWidth = approxUnitDp,
-                                                        rowHeight = bodyRowHeight,
-                                                        onKeyDown = onKeyDown,
-                                                        onKeyRepeat = onKeyRepeat,
-                                                        onKeyUp = onKeyUp,
-                                                        modifier = Modifier
-                                                            .weight(1f)
-                                                            .fillMaxHeight()
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                    KeyboardKeyCap(
-                                        spec = FullKeyboardLayoutModel.numpadPlus,
+                                    NavClusterBlock(
                                         modifierState = modifierState,
-                                        keyGap = keyGapDp,
-                                        baseFontSize = baseFontSp,
-                                        smallFontSize = smallFontSp,
-                                        unitWidth = approxUnitDp,
-                                        rowHeight = bodyRowHeight * 2,
+                                        keyGapDp = keyGapDp,
+                                        rowGapDp = rowGapDp,
+                                        baseFontSp = baseFontSp,
+                                        smallFontSp = smallFontSp,
+                                        approxUnitDp = approxUnitDp,
+                                        bodyRowHeight = bodyRowHeight,
                                         onKeyDown = onKeyDown,
                                         onKeyRepeat = onKeyRepeat,
                                         onKeyUp = onKeyUp,
                                         modifier = Modifier
-                                            .weight(1f)
+                                            .weight(FullKeyboardLayoutModel.NAV_CLUSTER_UNITS)
                                             .fillMaxHeight()
                                     )
                                 }
-                                // Rows 4-5: 1 2 3 / 0 . + tall Enter
+                            }
+                        }
+
+                        KeyboardScale.WIDE -> {
+                            val keyGapDp = if (constraintsMaxWidth < 520.dp) 1.5.dp else 2.dp
+                            val clusterGapDp = if (constraintsMaxWidth < 520.dp) 2.5.dp else 5.dp
+                            val rowGapDp = if (constraintsMaxHeight < 190.dp) 1.5.dp else 2.5.dp
+                            val approxUnitDp =
+                                (constraintsMaxWidth - clusterGapDp * 2) / FullKeyboardLayoutModel.TOTAL_KEYBOARD_UNITS
+                            val topRowHeight = ((constraintsMaxHeight - rowGapDp * 5) * 0.145f).coerceIn(15.dp, 32.dp)
+                            val baseFontSp = (approxUnitDp.value * 0.32f).coerceIn(5.8f, 10.5f).sp
+                            val smallFontSp = (approxUnitDp.value * 0.24f).coerceIn(5.0f, 8.2f).sp
+                            val bodyHeight = (constraintsMaxHeight - topRowHeight - rowGapDp).coerceAtLeast(70.dp)
+                            val bodyRowHeight = ((bodyHeight - rowGapDp * 4) / 5f).coerceAtLeast(13.dp)
+
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(rowGapDp)
+                            ) {
+                                // Row 0: Function + System + 8 Multimedia keys
+                                TopUtilityRow(
+                                    keys = FullKeyboardLayoutModel.functionAndMediaRow,
+                                    modifierState = modifierState,
+                                    keyGapDp = keyGapDp,
+                                    fontSp = smallFontSp,
+                                    approxUnitDp = approxUnitDp,
+                                    rowHeight = topRowHeight,
+                                    onKeyDown = onKeyDown,
+                                    onKeyRepeat = onKeyRepeat,
+                                    onKeyUp = onKeyUp
+                                )
+
+                                // Lower 5 rows: Main ANSI block + Navigation Cluster + Full Numpad
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .weight(2f),
-                                    horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+                                        .weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(clusterGapDp)
                                 ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .weight(3f)
-                                            .fillMaxHeight(),
-                                        verticalArrangement = Arrangement.spacedBy(rowGapDp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .weight(1f),
-                                            horizontalArrangement = Arrangement.spacedBy(keyGapDp)
-                                        ) {
-                                            FullKeyboardLayoutModel.numpadRow4.forEach { spec ->
-                                                KeyboardKeyCap(
-                                                    spec = spec,
-                                                    modifierState = modifierState,
-                                                    keyGap = keyGapDp,
-                                                    baseFontSize = baseFontSp,
-                                                    smallFontSize = smallFontSp,
-                                                    unitWidth = approxUnitDp,
-                                                    rowHeight = bodyRowHeight,
-                                                    onKeyDown = onKeyDown,
-                                                    onKeyRepeat = onKeyRepeat,
-                                                    onKeyUp = onKeyUp,
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .fillMaxHeight()
-                                                )
-                                            }
-                                        }
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .weight(1f),
-                                            horizontalArrangement = Arrangement.spacedBy(keyGapDp)
-                                        ) {
-                                            FullKeyboardLayoutModel.numpadRow5.forEach { spec ->
-                                                KeyboardKeyCap(
-                                                    spec = spec,
-                                                    modifierState = modifierState,
-                                                    keyGap = keyGapDp,
-                                                    baseFontSize = baseFontSp,
-                                                    smallFontSize = smallFontSp,
-                                                    unitWidth = approxUnitDp * spec.weight,
-                                                    rowHeight = bodyRowHeight,
-                                                    onKeyDown = onKeyDown,
-                                                    onKeyRepeat = onKeyRepeat,
-                                                    onKeyUp = onKeyUp,
-                                                    modifier = Modifier
-                                                        .weight(spec.weight)
-                                                        .fillMaxHeight()
-                                                )
-                                            }
-                                        }
-                                    }
-                                    KeyboardKeyCap(
-                                        spec = FullKeyboardLayoutModel.numpadEnter,
+                                    MainAnsiBlock(
                                         modifierState = modifierState,
-                                        keyGap = keyGapDp,
-                                        baseFontSize = smallFontSp,
-                                        smallFontSize = smallFontSp,
-                                        unitWidth = approxUnitDp,
-                                        rowHeight = bodyRowHeight * 2,
+                                        keyGapDp = keyGapDp,
+                                        rowGapDp = rowGapDp,
+                                        baseFontSp = baseFontSp,
+                                        smallFontSp = smallFontSp,
+                                        approxUnitDp = approxUnitDp,
+                                        bodyRowHeight = bodyRowHeight,
                                         onKeyDown = onKeyDown,
                                         onKeyRepeat = onKeyRepeat,
                                         onKeyUp = onKeyUp,
                                         modifier = Modifier
-                                            .weight(1f)
+                                            .weight(FullKeyboardLayoutModel.MAIN_BLOCK_UNITS)
+                                            .fillMaxHeight()
+                                    )
+                                    NavClusterBlock(
+                                        modifierState = modifierState,
+                                        keyGapDp = keyGapDp,
+                                        rowGapDp = rowGapDp,
+                                        baseFontSp = baseFontSp,
+                                        smallFontSp = smallFontSp,
+                                        approxUnitDp = approxUnitDp,
+                                        bodyRowHeight = bodyRowHeight,
+                                        onKeyDown = onKeyDown,
+                                        onKeyRepeat = onKeyRepeat,
+                                        onKeyUp = onKeyUp,
+                                        modifier = Modifier
+                                            .weight(FullKeyboardLayoutModel.NAV_CLUSTER_UNITS)
+                                            .fillMaxHeight()
+                                    )
+                                    NumpadBlock(
+                                        modifierState = modifierState,
+                                        keyGapDp = keyGapDp,
+                                        rowGapDp = rowGapDp,
+                                        baseFontSp = baseFontSp,
+                                        smallFontSp = smallFontSp,
+                                        approxUnitDp = approxUnitDp,
+                                        bodyRowHeight = bodyRowHeight,
+                                        onKeyDown = onKeyDown,
+                                        onKeyRepeat = onKeyRepeat,
+                                        onKeyUp = onKeyUp,
+                                        modifier = Modifier
+                                            .weight(FullKeyboardLayoutModel.NUMPAD_UNITS)
                                             .fillMaxHeight()
                                     )
                                 }
@@ -1093,12 +944,359 @@ class FloatingFullKeyboardOverlay(
     }
 
     @Composable
+    private fun TopUtilityRow(
+        keys: List<KeySpec>,
+        modifierState: KeyboardModifierState,
+        keyGapDp: Dp,
+        fontSp: TextUnit,
+        approxUnitDp: Dp,
+        rowHeight: Dp,
+        onKeyDown: (KeySpec) -> Unit,
+        onKeyRepeat: (KeySpec) -> Unit,
+        onKeyUp: (KeySpec) -> Unit
+    ) {
+        KeyRow(
+            row = keys,
+            modifierState = modifierState,
+            keyGapDp = keyGapDp,
+            baseFontSp = fontSp,
+            smallFontSp = fontSp,
+            approxUnitDp = approxUnitDp,
+            rowHeight = rowHeight,
+            onKeyDown = onKeyDown,
+            onKeyRepeat = onKeyRepeat,
+            onKeyUp = onKeyUp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(rowHeight)
+        )
+    }
+
+    @Composable
+    private fun KeyRow(
+        row: List<KeySpec>,
+        modifierState: KeyboardModifierState,
+        keyGapDp: Dp,
+        baseFontSp: TextUnit,
+        smallFontSp: TextUnit,
+        approxUnitDp: Dp,
+        rowHeight: Dp,
+        onKeyDown: (KeySpec) -> Unit,
+        onKeyRepeat: (KeySpec) -> Unit,
+        onKeyUp: (KeySpec) -> Unit,
+        modifier: Modifier = Modifier
+    ) {
+        Row(
+            modifier = modifier,
+            horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+        ) {
+            row.forEach { spec ->
+                KeyboardKeyCap(
+                    spec = spec,
+                    modifierState = modifierState,
+                    keyGap = keyGapDp,
+                    baseFontSize = baseFontSp,
+                    smallFontSize = smallFontSp,
+                    unitWidth = approxUnitDp * spec.weight,
+                    rowHeight = rowHeight,
+                    onKeyDown = onKeyDown,
+                    onKeyRepeat = onKeyRepeat,
+                    onKeyUp = onKeyUp,
+                    modifier = Modifier
+                        .weight(spec.weight)
+                        .fillMaxHeight()
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun MainAnsiBlock(
+        modifierState: KeyboardModifierState,
+        keyGapDp: Dp,
+        rowGapDp: Dp,
+        baseFontSp: TextUnit,
+        smallFontSp: TextUnit,
+        approxUnitDp: Dp,
+        bodyRowHeight: Dp,
+        onKeyDown: (KeySpec) -> Unit,
+        onKeyRepeat: (KeySpec) -> Unit,
+        onKeyUp: (KeySpec) -> Unit,
+        modifier: Modifier = Modifier
+    ) {
+        Column(
+            modifier = modifier,
+            verticalArrangement = Arrangement.spacedBy(rowGapDp)
+        ) {
+            FullKeyboardLayoutModel.mainRows.forEach { row ->
+                KeyRow(
+                    row = row,
+                    modifierState = modifierState,
+                    keyGapDp = keyGapDp,
+                    baseFontSp = baseFontSp,
+                    smallFontSp = smallFontSp,
+                    approxUnitDp = approxUnitDp,
+                    rowHeight = bodyRowHeight,
+                    onKeyDown = onKeyDown,
+                    onKeyRepeat = onKeyRepeat,
+                    onKeyUp = onKeyUp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun NavClusterBlock(
+        modifierState: KeyboardModifierState,
+        keyGapDp: Dp,
+        rowGapDp: Dp,
+        baseFontSp: TextUnit,
+        smallFontSp: TextUnit,
+        approxUnitDp: Dp,
+        bodyRowHeight: Dp,
+        onKeyDown: (KeySpec) -> Unit,
+        onKeyRepeat: (KeySpec) -> Unit,
+        onKeyUp: (KeySpec) -> Unit,
+        modifier: Modifier = Modifier
+    ) {
+        Column(
+            modifier = modifier,
+            verticalArrangement = Arrangement.spacedBy(rowGapDp)
+        ) {
+            FullKeyboardLayoutModel.navClusterRows.forEach { row ->
+                KeyRow(
+                    row = row,
+                    modifierState = modifierState,
+                    keyGapDp = keyGapDp,
+                    baseFontSp = smallFontSp,
+                    smallFontSp = smallFontSp,
+                    approxUnitDp = approxUnitDp,
+                    rowHeight = bodyRowHeight,
+                    onKeyDown = onKeyDown,
+                    onKeyRepeat = onKeyRepeat,
+                    onKeyUp = onKeyUp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                )
+            }
+            // Row 3 spacer matching physical 100% / TKL keyboard
+            Spacer(modifier = Modifier.weight(1f))
+            // Row 4: Arrow Up centered
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+            ) {
+                Spacer(modifier = Modifier.weight(1f))
+                KeyboardKeyCap(
+                    spec = FullKeyboardLayoutModel.arrowUp,
+                    modifierState = modifierState,
+                    keyGap = keyGapDp,
+                    baseFontSize = baseFontSp,
+                    smallFontSize = smallFontSp,
+                    unitWidth = approxUnitDp,
+                    rowHeight = bodyRowHeight,
+                    onKeyDown = onKeyDown,
+                    onKeyRepeat = onKeyRepeat,
+                    onKeyUp = onKeyUp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                )
+                Spacer(modifier = Modifier.weight(1f))
+            }
+            // Row 5: Left / Down / Right
+            KeyRow(
+                row = FullKeyboardLayoutModel.arrowRow,
+                modifierState = modifierState,
+                keyGapDp = keyGapDp,
+                baseFontSp = baseFontSp,
+                smallFontSp = smallFontSp,
+                approxUnitDp = approxUnitDp,
+                rowHeight = bodyRowHeight,
+                onKeyDown = onKeyDown,
+                onKeyRepeat = onKeyRepeat,
+                onKeyUp = onKeyUp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+        }
+    }
+
+    @Composable
+    private fun NumpadBlock(
+        modifierState: KeyboardModifierState,
+        keyGapDp: Dp,
+        rowGapDp: Dp,
+        baseFontSp: TextUnit,
+        smallFontSp: TextUnit,
+        approxUnitDp: Dp,
+        bodyRowHeight: Dp,
+        onKeyDown: (KeySpec) -> Unit,
+        onKeyRepeat: (KeySpec) -> Unit,
+        onKeyUp: (KeySpec) -> Unit,
+        modifier: Modifier = Modifier
+    ) {
+        Column(
+            modifier = modifier,
+            verticalArrangement = Arrangement.spacedBy(rowGapDp)
+        ) {
+            // Row 1: Num, /, *, -
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+            ) {
+                FullKeyboardLayoutModel.numpadRow1.forEach { spec ->
+                    KeyboardKeyCap(
+                        spec = spec,
+                        modifierState = modifierState,
+                        keyGap = keyGapDp,
+                        baseFontSize = if (spec.id == "num_lock") smallFontSp else baseFontSp,
+                        smallFontSize = smallFontSp,
+                        unitWidth = approxUnitDp,
+                        rowHeight = bodyRowHeight,
+                        onKeyDown = onKeyDown,
+                        onKeyRepeat = onKeyRepeat,
+                        onKeyUp = onKeyUp,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                }
+            }
+            // Rows 2-3: 7 8 9 / 4 5 6 + tall +
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(2f),
+                horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(3f)
+                        .fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(rowGapDp)
+                ) {
+                    listOf(
+                        FullKeyboardLayoutModel.numpadRow2,
+                        FullKeyboardLayoutModel.numpadRow3
+                    ).forEach { row ->
+                        KeyRow(
+                            row = row,
+                            modifierState = modifierState,
+                            keyGapDp = keyGapDp,
+                            baseFontSp = baseFontSp,
+                            smallFontSp = smallFontSp,
+                            approxUnitDp = approxUnitDp,
+                            rowHeight = bodyRowHeight,
+                            onKeyDown = onKeyDown,
+                            onKeyRepeat = onKeyRepeat,
+                            onKeyUp = onKeyUp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                        )
+                    }
+                }
+                KeyboardKeyCap(
+                    spec = FullKeyboardLayoutModel.numpadPlus,
+                    modifierState = modifierState,
+                    keyGap = keyGapDp,
+                    baseFontSize = baseFontSp,
+                    smallFontSize = smallFontSp,
+                    unitWidth = approxUnitDp,
+                    rowHeight = bodyRowHeight * 2,
+                    onKeyDown = onKeyDown,
+                    onKeyRepeat = onKeyRepeat,
+                    onKeyUp = onKeyUp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                )
+            }
+            // Rows 4-5: 1 2 3 / 0 . + tall Enter
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(2f),
+                horizontalArrangement = Arrangement.spacedBy(keyGapDp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(3f)
+                        .fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(rowGapDp)
+                ) {
+                    KeyRow(
+                        row = FullKeyboardLayoutModel.numpadRow4,
+                        modifierState = modifierState,
+                        keyGapDp = keyGapDp,
+                        baseFontSp = baseFontSp,
+                        smallFontSp = smallFontSp,
+                        approxUnitDp = approxUnitDp,
+                        rowHeight = bodyRowHeight,
+                        onKeyDown = onKeyDown,
+                        onKeyRepeat = onKeyRepeat,
+                        onKeyUp = onKeyUp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    )
+                    KeyRow(
+                        row = FullKeyboardLayoutModel.numpadRow5,
+                        modifierState = modifierState,
+                        keyGapDp = keyGapDp,
+                        baseFontSp = baseFontSp,
+                        smallFontSp = smallFontSp,
+                        approxUnitDp = approxUnitDp,
+                        rowHeight = bodyRowHeight,
+                        onKeyDown = onKeyDown,
+                        onKeyRepeat = onKeyRepeat,
+                        onKeyUp = onKeyUp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    )
+                }
+                KeyboardKeyCap(
+                    spec = FullKeyboardLayoutModel.numpadEnter,
+                    modifierState = modifierState,
+                    keyGap = keyGapDp,
+                    baseFontSize = smallFontSp,
+                    smallFontSize = smallFontSp,
+                    unitWidth = approxUnitDp,
+                    rowHeight = bodyRowHeight * 2,
+                    onKeyDown = onKeyDown,
+                    onKeyRepeat = onKeyRepeat,
+                    onKeyUp = onKeyUp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                )
+            }
+        }
+    }
+
+    @Composable
     private fun KeyboardHeaderBar(
         scale: KeyboardScale,
         modifierState: KeyboardModifierState,
         onScaleSelected: (KeyboardScale) -> Unit,
         onClose: () -> Unit
     ) {
+        val headerTitle = when (scale) {
+            KeyboardScale.COMPACT -> "Simple Keyboard"
+            KeyboardScale.STANDARD -> "Standar Keyboard"
+            KeyboardScale.WIDE -> "Full Keyboard"
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1117,7 +1315,7 @@ class FloatingFullKeyboardOverlay(
                 modifier = Modifier.size(13.dp)
             )
             Text(
-                text = "Full 100% Keyboard",
+                text = headerTitle,
                 color = GlassPalette.TextPrimary,
                 fontSize = 9.5.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -1136,11 +1334,13 @@ class FloatingFullKeyboardOverlay(
                 if (modifierState.ctrlActive) ModifierPill("CTRL", GlassPalette.PrismViolet)
                 if (modifierState.altActive) ModifierPill("ALT", GlassPalette.PrismAmber)
                 if (modifierState.metaActive) ModifierPill("WIN", GlassPalette.PrismBlue)
-                ModifierPill(
-                    label = "NUM",
-                    accent = if (modifierState.numLock) GlassPalette.PrismEmerald else GlassPalette.TextMuted,
-                    dim = !modifierState.numLock
-                )
+                if (scale == KeyboardScale.WIDE) {
+                    ModifierPill(
+                        label = "NUM",
+                        accent = if (modifierState.numLock) GlassPalette.PrismEmerald else GlassPalette.TextMuted,
+                        dim = !modifierState.numLock
+                    )
+                }
             }
 
             // Scale switcher pills

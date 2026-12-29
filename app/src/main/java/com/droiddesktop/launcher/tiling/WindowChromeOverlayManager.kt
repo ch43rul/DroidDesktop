@@ -364,6 +364,28 @@ class WindowChromeOverlayManager(
         }
     }
 
+    /**
+     * Moves a visible attached titlebar overlay directly without mutating Compose state,
+     * avoiding recomposition during drag gestures.
+     */
+    fun moveSlotImmediate(windowId: String, left: Int, top: Int) {
+        runOnMain {
+            val wm = windowManager ?: return@runOnMain
+            if (suppressed) return@runOnMain
+            val slot = slots.firstOrNull {
+                it.isAttached &&
+                    it.renderState.value.visible &&
+                    it.hostView.visibility == View.VISIBLE &&
+                    it.renderState.value.windowId == windowId
+            } ?: return@runOnMain
+            val params = slot.layoutParams
+            if (params.x == left && params.y == top) return@runOnMain
+            params.x = left
+            params.y = top
+            runCatching { wm.updateViewLayout(slot.hostView, params) }
+        }
+    }
+
     private fun applyChromeInternal(
         wm: WindowManager,
         slots: List<TileSlot>,
@@ -410,16 +432,29 @@ class WindowChromeOverlayManager(
             )
 
             val params = overlaySlot.layoutParams
+            val prevX = params.x
+            val prevY = params.y
+            val prevW = params.width
+            val prevH = params.height
+            val prevFlags = params.flags
             params.x = rect.left
             params.y = rect.top
             params.width = rect.width.coerceAtLeast(1)
             params.height = rect.height.coerceAtLeast(1)
             params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            val layoutChanged = wasHidden ||
+                prevX != params.x ||
+                prevY != params.y ||
+                prevW != params.width ||
+                prevH != params.height ||
+                prevFlags != params.flags
 
             if (overlaySlot.isAttached) {
                 overlaySlot.hostView.visibility = View.VISIBLE
                 overlaySlot.lifecycleOwner.onResume()
-                runCatching { wm.updateViewLayout(overlaySlot.hostView, params) }
+                if (layoutChanged) {
+                    runCatching { wm.updateViewLayout(overlaySlot.hostView, params) }
+                }
             } else {
                 overlaySlot.hostView.visibility = View.VISIBLE
                 val added = runCatching {

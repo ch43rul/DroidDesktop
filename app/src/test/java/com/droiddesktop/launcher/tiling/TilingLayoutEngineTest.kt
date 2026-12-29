@@ -948,4 +948,119 @@ class TilingLayoutEngineTest {
         assertEquals(AutoTilingCoordinator.MAX_SPLIT_ENFORCE_RETRIES, actions.resizedTasks.size)
         assertTrue(actions.resizedTasks.all { it == (601 to expectedContent) })
     }
+
+    @Test
+    fun showDesktop_thenRestoreMultipleWindows_usesRestoreFreeformAndAutoSplits() {
+        data class RestoreCall(
+            val taskId: Int,
+            val pkg: String,
+            val cls: String,
+            val bounds: PixelRect
+        )
+
+        val restoredFreeforms = ArrayList<RestoreCall>()
+        val resizedTasks = ArrayList<Pair<Int, PixelRect>>()
+        val minimizedTaskIds = ArrayList<Int>()
+        var platformVisibleTasks: List<DaemonTaskInfo> = emptyList()
+
+        val actions = object : TilingPlatformActions {
+            override fun launchFreeform(pkg: String, cls: String, bounds: PixelRect) = Unit
+            override fun resizeTask(taskId: Int, bounds: PixelRect) {
+                resizedTasks.add(taskId to bounds)
+            }
+            override fun focusTask(taskId: Int) = Unit
+            override fun restoreFreeform(taskId: Int, pkg: String, cls: String, bounds: PixelRect) {
+                restoredFreeforms.add(RestoreCall(taskId, pkg, cls, bounds))
+            }
+            override fun minimizeTask(taskId: Int) {
+                minimizedTaskIds.add(taskId)
+            }
+            override fun closeTask(taskId: Int) = Unit
+            override fun queryVisibleTasks(onResult: (tasks: List<DaemonTaskInfo>) -> Unit) {
+                onResult(platformVisibleTasks)
+            }
+            override fun playGenieOpen(targetRect: PixelRect, iconX: Float, iconY: Float, label: String) = Unit
+            override fun playGenieMinimize(sourceRect: PixelRect, iconX: Float, iconY: Float, label: String) = Unit
+            override fun onDesktopVisibilityChanged(isDesktopVisible: Boolean) = Unit
+        }
+
+        val nowMs = 10_000L
+        val coordinator = AutoTilingCoordinator(
+            platformActions = actions,
+            initialConstraints = landscape,
+            initialLayoutMode = TilingLayoutMode.ADAPTIVE_MASTER_STACK,
+            clockMs = { nowMs }
+        )
+        coordinator.setPrivilegedTilingActive(true)
+
+        val apps = (1..4).map { i ->
+            AppInfo("com.example.multi$i", "com.example.multi$i.MainActivity", "Multi $i")
+        }
+        val taskIds = apps.mapIndexed { idx, _ -> 701 + idx }
+        apps.forEach { coordinator.launchApp(it) }
+
+        val initialSlots = coordinator.activeSlots.value
+        assertSlotsValid(initialSlots, 4, landscape)
+        platformVisibleTasks = apps.mapIndexed { idx, app ->
+            DaemonTaskInfo(
+                taskId = taskIds[idx],
+                packageName = app.packageName,
+                bounds = initialSlots[idx].appContentRect,
+                windowingMode = DaemonTaskInfo.WINDOWING_MODE_FREEFORM
+            )
+        }
+        coordinator.syncFromPlatform()
+
+        coordinator.showDesktop()
+        assertTrue(coordinator.visibleWindows.value.isEmpty())
+        assertTrue(coordinator.activeSlots.value.isEmpty())
+        assertEquals(4, coordinator.minimizedWindows.value.size)
+        assertTrue(coordinator.minimizedWindows.value.all { it.isMinimized })
+        assertEquals(taskIds.toSet(), minimizedTaskIds.toSet())
+
+        restoredFreeforms.clear()
+        resizedTasks.clear()
+
+        apps.forEachIndexed { idx, app ->
+            val restoresBefore = restoredFreeforms.size
+            val resizesBefore = resizedTasks.size
+            val prevSlotsById = coordinator.activeSlots.value.associateBy { it.windowId }
+
+            coordinator.restoreWindow(app.componentKey)
+
+            val currentSlots = coordinator.activeSlots.value
+            assertSlotsValid(currentSlots, idx + 1, landscape)
+            val restoredSlot = currentSlots.single { it.windowId == app.componentKey }
+            val newRestores = restoredFreeforms.drop(restoresBefore)
+            val newResizes = resizedTasks.drop(resizesBefore)
+
+            assertTrue("Expected restoreFreeform call for ${app.packageName}", newRestores.isNotEmpty())
+            assertTrue(
+                "All restoreFreeform calls must have non-blank pkg and cls: $newRestores",
+                newRestores.all { it.pkg.isNotBlank() && it.cls.isNotBlank() }
+            )
+            assertEquals(
+                RestoreCall(taskIds[idx], app.packageName, app.className, restoredSlot.appContentRect),
+                newRestores.last()
+            )
+
+            val changedPriorSlots = currentSlots.filter { slot ->
+                val prev = prevSlotsById[slot.windowId]
+                prev != null && prev.appContentRect != slot.appContentRect
+            }
+            if (idx > 0) {
+                assertTrue("Expected prior visible windows to auto-split on restore #${idx + 1}", changedPriorSlots.isNotEmpty())
+            }
+            for (prior in changedPriorSlots) {
+                assertTrue(
+                    "Expected prior task ${prior.taskId} to resize to ${prior.appContentRect}, got $newResizes",
+                    newResizes.contains(prior.taskId to prior.appContentRect)
+                )
+            }
+        }
+
+        assertEquals(4, coordinator.visibleWindows.value.size)
+        assertTrue(coordinator.minimizedWindows.value.isEmpty())
+        assertSlotsValid(coordinator.activeSlots.value, 4, landscape)
+    }
 }

@@ -14,6 +14,7 @@ data class OverlayHitTarget(
     val zLayer: Int = 0,
     val hoverContext: HoverContext = HoverContext.CLICKABLE,
     val onClick: (() -> Unit)? = null,
+    val onClickAt: ((Float, Float) -> Unit)? = null,
     val onRightClick: ((Float, Float) -> Unit)? = null,
     val onDragStart: ((Float, Float) -> Unit)? = null,
     val onDragMove: ((Float, Float) -> Unit)? = null,

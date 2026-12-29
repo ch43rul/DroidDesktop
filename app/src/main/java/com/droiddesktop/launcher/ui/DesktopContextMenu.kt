@@ -20,11 +20,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalContext
@@ -138,11 +144,35 @@ fun DesktopContextMenu(
     }
     val shape = remember { RoundedCornerShape(10.dp) }
 
+    val hitEpoch = LocalHitRefreshEpoch.current
+    var containerCoords by remember(container, request) { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerContainer(coords: LayoutCoordinates) {
+        if (container == null || !coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = "context:container",
+                rect = PixelRect(
+                    pos.x.roundToInt(),
+                    pos.y.roundToInt(),
+                    (pos.x + coords.size.width).roundToInt(),
+                    (pos.y + coords.size.height).roundToInt()
+                ),
+                zLayer = AppContainer.Z_CONTEXT_MENU,
+                hoverContext = HoverContext.DEFAULT
+            )
+        )
+    }
+
     if (container != null) {
         DisposableEffect(container, request) {
             onDispose {
                 container.hitTestRegistry.unregisterByPrefix("context:")
             }
+        }
+        LaunchedEffect(hitEpoch, request, containerCoords) {
+            containerCoords?.let(::registerContainer)
         }
     }
 
@@ -165,22 +195,8 @@ fun DesktopContextMenu(
             .clip(shape)
             .background(GlassPalette.DeepObsidian.copy(alpha = 0.64f))
             .onGloballyPositioned { coords ->
-                if (container != null) {
-                    val pos = coords.positionOnScreen()
-                    container.hitTestRegistry.register(
-                        OverlayHitTarget(
-                            id = "context:container",
-                            rect = PixelRect(
-                                pos.x.roundToInt(),
-                                pos.y.roundToInt(),
-                                (pos.x + coords.size.width).roundToInt(),
-                                (pos.y + coords.size.height).roundToInt()
-                            ),
-                            zLayer = AppContainer.Z_CONTEXT_MENU,
-                            hoverContext = HoverContext.DEFAULT
-                        )
-                    )
-                }
+                containerCoords = coords
+                registerContainer(coords)
             }
             .padding(vertical = 3.dp, horizontal = 3.dp)
     ) {
@@ -203,75 +219,108 @@ fun DesktopContextMenu(
             }
 
             request.actions.forEachIndexed { index, action ->
-                val accent = if (action.isDestructive) GlassPalette.PrismRose else GlassPalette.TextPrimary
-                val rowInvoke = {
-                    onDismiss()
-                    action.onClick()
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(ContextMenuRowHeightDp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .onGloballyPositioned { coords ->
-                            if (container != null) {
-                                val pos = coords.positionOnScreen()
-                                container.hitTestRegistry.register(
-                                    OverlayHitTarget(
-                                        id = "context:action:$index",
-                                        rect = PixelRect(
-                                            pos.x.roundToInt(),
-                                            pos.y.roundToInt(),
-                                            (pos.x + coords.size.width).roundToInt(),
-                                            (pos.y + coords.size.height).roundToInt()
-                                        ),
-                                        zLayer = AppContainer.Z_CONTEXT_MENU + 1,
-                                        hoverContext = HoverContext.CLICKABLE,
-                                        onClick = rowInvoke
-                                    )
-                                )
-                            }
-                        }
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = rowInvoke
-                        )
-                        .padding(horizontal = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    if (action.icon != null) {
-                        Icon(
-                            imageVector = action.icon,
-                            contentDescription = null,
-                            tint = if (action.isDestructive) GlassPalette.PrismRose else GlassPalette.PrismCyan,
-                            modifier = Modifier.size(12.dp)
-                        )
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .size(4.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(
-                                    if (action.isDestructive) {
-                                        GlassPalette.PrismRose.copy(alpha = 0.85f)
-                                    } else {
-                                        GlassPalette.PrismCyan.copy(alpha = 0.55f)
-                                    }
-                                )
-                        )
-                    }
-                    Text(
-                        text = action.label,
-                        color = accent,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                ContextMenuActionRow(
+                    index = index,
+                    action = action,
+                    request = request,
+                    hitEpoch = hitEpoch,
+                    container = container,
+                    onDismiss = onDismiss
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun ContextMenuActionRow(
+    index: Int,
+    action: ContextMenuAction,
+    request: ContextMenuRequest,
+    hitEpoch: Int,
+    container: AppContainer?,
+    onDismiss: () -> Unit
+) {
+    val accent = if (action.isDestructive) GlassPalette.PrismRose else GlassPalette.TextPrimary
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val currentActionClick by rememberUpdatedState(action.onClick)
+    val invokeAction: () -> Unit = {
+        currentOnDismiss()
+        currentActionClick()
+    }
+    var lastCoords by remember(container, request, index) { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun registerRow(coords: LayoutCoordinates) {
+        if (container == null || !coords.isAttached) return
+        val pos = coords.positionOnScreen()
+        container.hitTestRegistry.register(
+            OverlayHitTarget(
+                id = "context:action:$index",
+                rect = PixelRect(
+                    pos.x.roundToInt(),
+                    pos.y.roundToInt(),
+                    (pos.x + coords.size.width).roundToInt(),
+                    (pos.y + coords.size.height).roundToInt()
+                ),
+                zLayer = AppContainer.Z_CONTEXT_MENU + 1,
+                hoverContext = HoverContext.CLICKABLE,
+                onClick = invokeAction
+            )
+        )
+    }
+
+    if (container != null) {
+        LaunchedEffect(hitEpoch, request, lastCoords) {
+            lastCoords?.let(::registerRow)
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(ContextMenuRowHeightDp)
+            .clip(RoundedCornerShape(6.dp))
+            .onGloballyPositioned { coords ->
+                lastCoords = coords
+                registerRow(coords)
+            }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = invokeAction
+            )
+            .padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        if (action.icon != null) {
+            Icon(
+                imageVector = action.icon,
+                contentDescription = null,
+                tint = if (action.isDestructive) GlassPalette.PrismRose else GlassPalette.PrismCyan,
+                modifier = Modifier.size(12.dp)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(
+                        if (action.isDestructive) {
+                            GlassPalette.PrismRose.copy(alpha = 0.85f)
+                        } else {
+                            GlassPalette.PrismCyan.copy(alpha = 0.55f)
+                        }
+                    )
+            )
+        }
+        Text(
+            text = action.label,
+            color = accent,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
