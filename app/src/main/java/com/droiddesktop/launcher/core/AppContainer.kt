@@ -158,6 +158,10 @@ class AppContainer(context: Context) {
     private var daemonTaskPollerJob: Job? = null
     @Volatile
     private var lastUnroutedClickToastMs: Long = 0L
+    @Volatile
+    private var pendingTrackpadMode: Boolean? = null
+    @Volatile
+    private var pendingTrackpadTimestampMs: Long = 0L
 
     val tilingCoordinator: AutoTilingCoordinator = AutoTilingCoordinator(
         platformActions = object : TilingPlatformActions {
@@ -361,6 +365,13 @@ class AppContainer(context: Context) {
     private fun observeFlows() {
         appScope.launch {
             settingsStore.settingsFlow.collect { settings ->
+                val pending = pendingTrackpadMode
+                if (pending != null &&
+                    (settings.trackpadEnabled == pending ||
+                        SystemClock.elapsedRealtime() - pendingTrackpadTimestampMs > PENDING_TRACKPAD_TTL_MS)
+                ) {
+                    pendingTrackpadMode = null
+                }
                 shaderEngine.updateEffectivePreset(memoryGuard.effectivePreset(settings.glassQualityPreset))
                 tilingCoordinator.setLayoutMode(settings.layoutMode)
                 floatingKeyboardOverlay.updateScale(parseKeyboardScale(settings.keyboardScale))
@@ -526,6 +537,8 @@ class AppContainer(context: Context) {
         lastOverlayWindowManager = windowManager
 
         val (w, h) = _currentDisplaySize.value
+        val (cx, cy) = liveDisplayCenter(appContext)
+        inputBridge.syncCursorPosition(cx, cy)
         val settings = settingsStore.settingsFlow.value
         overlayTrackpadController.updateDisplaySize(w, h)
         syncTrackpadSafeInsets(appContext, windowManager)
@@ -567,6 +580,8 @@ class AppContainer(context: Context) {
             bringCursorToFront()
             return
         }
+        val (cx, cy) = liveDisplayCenter(hostContext)
+        inputBridge.syncCursorPosition(cx, cy)
         cursorOverlay?.hide()
         cursorOverlay = LiquidCursorOverlay(hostContext, inputBridge.cursorUiState).also {
             it.show()
@@ -861,9 +876,51 @@ class AppContainer(context: Context) {
         daemonBridge.destroy()
     }
 
+    fun toggleTrackpadMode() {
+        val next = !effectiveTrackpadEnabled()
+        pendingTrackpadMode = next
+        pendingTrackpadTimestampMs = SystemClock.elapsedRealtime()
+        settingsStore.setTrackpadEnabled(next)
+        if (next) {
+            val (cx, cy) = liveDisplayCenter(appContext)
+            inputBridge.syncCursorPosition(cx, cy)
+        }
+        syncOverlayTrackpadAndCursorState()
+        syncSystemCursorVisibility()
+        appScope.launch(Dispatchers.Main.immediate) {
+            Toast.makeText(
+                appContext,
+                if (next) "Mouse Pad" else "Sentuh Langsung",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun effectiveTrackpadEnabled(): Boolean {
+        val pending = pendingTrackpadMode
+        if (pending != null) {
+            if (SystemClock.elapsedRealtime() - pendingTrackpadTimestampMs <= PENDING_TRACKPAD_TTL_MS) {
+                return pending
+            }
+            pendingTrackpadMode = null
+        }
+        return settingsStore.settingsFlow.value.trackpadEnabled
+    }
+
+    private fun liveDisplayCenter(context: Context = appContext): Pair<Float, Float> {
+        val wm = context.getSystemService(WindowManager::class.java)
+        val bounds = wm?.let { runCatching { it.currentWindowMetrics.bounds }.getOrNull() }
+        val (w, h) = if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+            bounds.width() to bounds.height()
+        } else {
+            _currentDisplaySize.value
+        }
+        return (w * 0.5f) to (h * 0.5f)
+    }
+
     fun syncOverlayTrackpadAndCursorState() {
         val overlayOk = isOverlayGranted()
-        val trackpadOn = settingsStore.settingsFlow.value.trackpadEnabled
+        val trackpadOn = effectiveTrackpadEnabled()
         val otgConnected = otgDeviceMonitor.isHardwareMouseConnected.value
         val daemonReady = daemonBridge.isReady
         val desktopInForeground = _isActivityResumed.value && tilingCoordinator.visibleWindows.value.isEmpty()
@@ -913,7 +970,7 @@ class AppContainer(context: Context) {
 
     private fun syncSystemCursorVisibility() {
         if (!daemonBridge.isReady) return
-        val hideSystemCursor = settingsStore.settingsFlow.value.trackpadEnabled &&
+        val hideSystemCursor = effectiveTrackpadEnabled() &&
             overlayTrackpadController.isAttached &&
             !otgDeviceMonitor.isHardwareMouseConnected.value
         daemonBridge.setSystemCursorVisibility(!hideSystemCursor)
@@ -1111,6 +1168,7 @@ class AppContainer(context: Context) {
         private const val WINDOWING_MODE_FREEFORM = 5
         private const val DAEMON_TASK_POLL_INTERVAL_MS = 1200L
         private const val UNROUTED_CLICK_TOAST_THROTTLE_MS = 8000L
+        private const val PENDING_TRACKPAD_TTL_MS = 500L
 
         fun parseKeyboardScale(raw: String): KeyboardScale =
             KeyboardScale.entries.firstOrNull { it.name == raw } ?: KeyboardScale.STANDARD

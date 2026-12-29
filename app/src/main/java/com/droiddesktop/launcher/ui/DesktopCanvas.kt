@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Keyboard
@@ -33,7 +32,6 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Wallpaper
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -102,7 +100,6 @@ fun DesktopCanvas(
     val displaySize by container.currentDisplaySize.collectAsState()
     val daemonState by container.daemonBridge.connectionState.collectAsState()
     val devStatus by container.daemonBridge.developerModeStatus.collectAsState()
-    val layoutMode by container.tilingCoordinator.layoutMode.collectAsState()
     val taskbarAttached by container.taskbarAttached.collectAsState()
     val startOpen by container.isStartMenuOpen.collectAsState()
     val controlOpen by container.isControlPanelOpen.collectAsState()
@@ -268,9 +265,8 @@ fun DesktopCanvas(
             customWallpaperUri = settings.customWallpaperUri
         )
 
-        // Compact ambient Liquid Glass clock & status widget (top-left)
+        // Ultra-minimal ambient Liquid Glass clock pill (top-left)
         DesktopAmbientWidget(
-            layoutModeLabel = layoutMode.displayName,
             daemonState = daemonState,
             isFreeformReady = devStatus.isFreeformReady,
             container = container,
@@ -357,30 +353,24 @@ fun DesktopCanvas(
 
 @Composable
 private fun DesktopAmbientWidget(
-    layoutModeLabel: String,
     daemonState: DaemonConnectionState,
     isFreeformReady: Boolean,
     container: AppContainer,
     modifier: Modifier = Modifier
 ) {
     var clock by remember { mutableStateOf(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())) }
-    var date by remember { mutableStateOf(SimpleDateFormat("EEE, dd MMM", Locale.getDefault()).format(Date())) }
+    var date by remember { mutableStateOf(SimpleDateFormat("dd MMM", Locale.getDefault()).format(Date())) }
 
     val statusColor = when {
         daemonState == DaemonConnectionState.CONNECTED -> GlassPalette.PrismEmerald
         isFreeformReady -> GlassPalette.PrismCyan
         else -> GlassPalette.PrismAmber
     }
-    val statusLabel = when {
-        daemonState == DaemonConnectionState.CONNECTED -> "Daemon"
-        isFreeformReady -> "Freeform"
-        else -> "Pairing"
-    }
 
     LaunchedEffect(Unit) {
         while (true) {
             clock = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-            date = SimpleDateFormat("EEE, dd MMM", Locale.getDefault()).format(Date())
+            date = SimpleDateFormat("dd MMM", Locale.getDefault()).format(Date())
             delay(15_000L)
         }
     }
@@ -397,48 +387,29 @@ private fun DesktopAmbientWidget(
             .background(GlassPalette.DeepObsidian.copy(alpha = 0.28f))
             .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         Text(
             text = clock,
             color = GlassPalette.TextPrimary,
-            fontSize = 16.sp,
+            fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
-            letterSpacing = (-0.3).sp
+            letterSpacing = (-0.3).sp,
+            maxLines = 1
         )
-        Column(verticalArrangement = Arrangement.spacedBy(0.5.dp)) {
-            Text(
-                text = date,
-                color = GlassPalette.TextSecondary,
-                fontSize = 9.sp,
-                lineHeight = 10.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(5.dp)
-                        .clip(CircleShape)
-                        .background(statusColor)
-                )
-                Icon(
-                    imageVector = Icons.Rounded.AutoAwesome,
-                    contentDescription = null,
-                    tint = GlassPalette.PrismCyan,
-                    modifier = Modifier.size(9.dp)
-                )
-                Text(
-                    text = "$layoutModeLabel • $statusLabel",
-                    color = GlassPalette.TextMuted,
-                    fontSize = 8.sp,
-                    lineHeight = 9.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        }
+        Text(
+            text = date,
+            color = GlassPalette.TextSecondary,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
+        Box(
+            modifier = Modifier
+                .size(5.5.dp)
+                .clip(CircleShape)
+                .background(statusColor)
+        )
     }
 }
 
@@ -570,11 +541,11 @@ private fun DraggableDesktopIcon(
         Text(
             text = app.label,
             color = GlassPalette.TextPrimary,
-            fontSize = 9.sp,
-            lineHeight = 10.5.sp,
+            fontSize = 8.5.sp,
+            lineHeight = 10.sp,
             fontWeight = FontWeight.Medium,
             textAlign = TextAlign.Center,
-            maxLines = 2,
+            maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.fillMaxWidth()
         )

@@ -131,4 +131,50 @@ class DaemonProtocolTest {
         assertNull(AdbPairingNotificationHelper.parsePairingReply("abc:123456", 37845))
         assertNull(AdbPairingNotificationHelper.parsePairingReply("37845:123456:99", 37845))
     }
+
+    @Test
+    fun launchFreeformCommandFormatAndArgumentParsing() {
+        assertEquals("LAUNCH_FREEFORM", DaemonProtocol.CMD_LAUNCH_FREEFORM)
+        assertEquals(5, DaemonTaskInfo.WINDOWING_MODE_FREEFORM)
+
+        val pkg = "com.android.chrome"
+        val cls = "com.google.android.apps.chrome.Main"
+        val commandLine = "${DaemonProtocol.CMD_LAUNCH_FREEFORM} $pkg $cls 100 80 900 680"
+        val parts = commandLine.split(Regex("\\s+"))
+
+        assertEquals(7, parts.size)
+        assertEquals(DaemonProtocol.CMD_LAUNCH_FREEFORM, parts[0])
+        assertEquals(pkg, parts[1])
+        assertEquals(cls, parts[2])
+        assertEquals(100, parts[3].toIntOrNull())
+        assertEquals(80, parts[4].toIntOrNull())
+        assertEquals(900, parts[5].toIntOrNull())
+        assertEquals(680, parts[6].toIntOrNull())
+    }
+
+    @Test
+    fun launchFreeformReplyAndTaskCodecParsing() {
+        assertEquals("OK", DaemonProtocol.RESP_OK)
+        assertEquals("ERR", DaemonProtocol.RESP_ERR)
+
+        val okReply = DaemonProtocol.RESP_OK
+        val badArgsReply = "${DaemonProtocol.RESP_ERR} BAD_ARGS"
+        assertTrue(okReply.startsWith(DaemonProtocol.RESP_OK))
+        assertFalse(badArgsReply.startsWith(DaemonProtocol.RESP_OK))
+        assertTrue(badArgsReply.startsWith(DaemonProtocol.RESP_ERR))
+
+        val launched = DaemonTaskInfo(
+            taskId = 108,
+            packageName = "com.android.chrome",
+            bounds = PixelRect(100, 80, 900, 680),
+            windowingMode = DaemonTaskInfo.WINDOWING_MODE_FREEFORM
+        )
+        val tasksReply = "${DaemonProtocol.RESP_OK} ${DaemonProtocol.encodeTaskList(listOf(launched))}"
+        assertTrue(tasksReply.startsWith(DaemonProtocol.RESP_OK))
+        val payload = tasksReply.removePrefix(DaemonProtocol.RESP_OK).trim()
+        val decoded = DaemonProtocol.decodeTaskList(payload)
+
+        assertEquals(listOf(launched), decoded)
+        assertTrue(decoded.single().isFreeform)
+    }
 }

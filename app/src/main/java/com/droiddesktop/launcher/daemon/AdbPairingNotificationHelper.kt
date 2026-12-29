@@ -65,7 +65,7 @@ object AdbPairingNotificationHelper {
         val text = appContext.getString(R.string.pairing_wait_text)
 
         val remoteInput = RemoteInput.Builder(KEY_TEXT_REPLY)
-            .setLabel("Manual PORT:KODE")
+            .setLabel("PORT:KODE")
             .build()
 
         val replyIntent = Intent(appContext, AdbPairingReplyReceiver::class.java).apply {
@@ -80,7 +80,7 @@ object AdbPairingNotificationHelper {
 
         val replyAction = NotificationCompat.Action.Builder(
             0,
-            "Manual PORT:KODE",
+            "PORT:KODE",
             replyPendingIntent
         )
             .addRemoteInput(remoteInput)
@@ -119,8 +119,8 @@ object AdbPairingNotificationHelper {
         }
         ensureHeadsUpChannel(appContext, nm)
 
-        val title = errorPrefix ?: "Layanan penyandingan ditemukan (Port $port)"
-        val text = "Ketuk 'Masukkan Kode' lalu ketik 6 digit yang tampil di layar"
+        val title = errorPrefix ?: "Port $port Terdeteksi"
+        val text = "Ketuk 'Kode' → ketik 6 digit"
 
         val replyIntent = Intent(appContext, AdbPairingReplyReceiver::class.java).apply {
             action = ACTION_PAIRING_REPLY
@@ -135,12 +135,12 @@ object AdbPairingNotificationHelper {
         )
 
         val remoteInput = RemoteInput.Builder(KEY_TEXT_REPLY)
-            .setLabel("Ketik 6 digit kode pairing")
+            .setLabel("6 digit kode")
             .build()
 
         val replyAction = NotificationCompat.Action.Builder(
             0,
-            "Masukkan Kode",
+            "Kode",
             replyPendingIntent
         )
             .addRemoteInput(remoteInput)

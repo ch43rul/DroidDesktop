@@ -116,11 +116,6 @@ fun StartMenuOverlay(
         devStatus.isFreeformReady -> GlassPalette.PrismCyan
         else -> GlassPalette.PrismAmber
     }
-    val statusLabel = when {
-        isDaemonConnected -> "Daemon"
-        devStatus.isFreeformReady -> "Freeform"
-        else -> "Pairing"
-    }
     val density = context.resources.displayMetrics.density
     val maxWidthDp = ((displaySize.first / density) * 0.76f)
         .coerceIn(252f, 340f).dp
@@ -170,26 +165,28 @@ fun StartMenuOverlay(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(30.dp)
+                    .height(28.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(Color.White.copy(alpha = 0.08f))
                     .border(0.65.dp, GlassPalette.GlassBorderSubtle, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 9.dp),
+                    .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Search,
                     contentDescription = null,
                     tint = GlassPalette.PrismCyan,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(13.dp)
                 )
                 Box(modifier = Modifier.weight(1f)) {
                     if (searchQuery.isEmpty()) {
                         Text(
-                            text = "Cari aplikasi...",
+                            text = "Cari...",
                             color = GlassPalette.TextMuted,
-                            fontSize = 11.sp
+                            fontSize = 10.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     BasicTextField(
@@ -198,7 +195,7 @@ fun StartMenuOverlay(
                         singleLine = true,
                         textStyle = TextStyle(
                             color = GlassPalette.TextPrimary,
-                            fontSize = 11.sp,
+                            fontSize = 10.5.sp,
                             fontWeight = FontWeight.Medium
                         ),
                         cursorBrush = SolidColor(GlassPalette.PrismCyan),
@@ -217,29 +214,10 @@ fun StartMenuOverlay(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
-            // Pinned apps strip
+            // Pinned apps strip (no verbose header)
             if (pinnedApps.isNotEmpty() && searchQuery.isBlank()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PushPin,
-                        contentDescription = null,
-                        tint = GlassPalette.PrismCyan,
-                        modifier = Modifier.size(11.dp)
-                    )
-                    Text(
-                        text = "Pin",
-                        color = GlassPalette.TextSecondary,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Spacer(modifier = Modifier.height(4.dp))
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     contentPadding = PaddingValues(vertical = 1.dp)
@@ -255,28 +233,9 @@ fun StartMenuOverlay(
                     }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
+                HorizontalDivider(thickness = 0.5.dp, color = GlassPalette.GlassBorderSubtle)
+                Spacer(modifier = Modifier.height(6.dp))
             }
-
-            // All Apps A–Z header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = if (searchQuery.isBlank()) "Aplikasi (${filteredApps.size})" else "Hasil (${filteredApps.size})",
-                    color = GlassPalette.TextSecondary,
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = "Tahan = pin",
-                    color = GlassPalette.TextMuted,
-                    fontSize = 8.5.sp
-                )
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
 
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 54.dp),
@@ -300,7 +259,7 @@ fun StartMenuOverlay(
             HorizontalDivider(thickness = 0.5.dp, color = GlassPalette.GlassBorderSubtle)
             Spacer(modifier = Modifier.height(6.dp))
 
-            // Footer bar: status pill + Keyboard + Setup + Home
+            // Icon-only compact footer: status dot + Keyboard + Setup + Home
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -313,9 +272,9 @@ fun StartMenuOverlay(
                         container.toggleControlPanel()
                     }
                 }
-                Row(
+                Box(
                     modifier = Modifier
-                        .height(26.dp)
+                        .size(26.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(statusColor.copy(alpha = 0.16f))
                         .border(
@@ -340,22 +299,14 @@ fun StartMenuOverlay(
                                 )
                             )
                         }
-                        .clickable(onClick = openStatusAction)
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        .clickable(onClick = openStatusAction),
+                    contentAlignment = Alignment.Center
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(6.dp)
+                            .size(7.dp)
                             .clip(CircleShape)
                             .background(statusColor)
-                    )
-                    Text(
-                        text = statusLabel,
-                        color = GlassPalette.TextPrimary,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.SemiBold
                     )
                 }
 

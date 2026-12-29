@@ -6,6 +6,7 @@ import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.InputDevice
@@ -48,14 +49,15 @@ object DroidDesktopDaemonMain {
     private const val MAX_TASKS = 32
     private const val INVALID_DISPLAY = -1
     private const val WINDOWING_MODE_FREEFORM = DaemonTaskInfo.WINDOWING_MODE_FREEFORM
+    private const val ACTIVITY_TYPE_STANDARD = 1
     private const val ACTIVITY_TYPE_HOME = 2
     private const val ACTIVITY_TYPE_RECENTS = 3
     private const val RESIZE_MODE_FORCED = 2
     private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
     private const val CLICK_HOLD_MS = 18L
     private const val DOUBLE_CLICK_GAP_MS = 35L
-    private const val LAUNCH_RESIZE_ATTEMPTS = 5
-    private const val LAUNCH_RESIZE_POLL_MS = 40L
+    private const val LAUNCH_RESIZE_ATTEMPTS = 15
+    private const val LAUNCH_RESIZE_POLL_MS = 70L
 
     private val reflectionLock = Any()
     private val inputLock = Any()
@@ -100,6 +102,11 @@ object DroidDesktopDaemonMain {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        runCatching {
+            if (Looper.getMainLooper() == null) {
+                Looper.prepareMainLooper()
+            }
+        }
         val config = parseArgs(args)
         if (config == null) {
             System.err.println("Usage: DroidDesktopDaemonMain --port <1..65535> --token <token>")
@@ -464,7 +471,8 @@ object DroidDesktopDaemonMain {
         val keys = listOf(
             "enable_freeform_support",
             "force_resizable_activities",
-            "enable_non_resizable_multi_window"
+            "enable_non_resizable_multi_window",
+            "freeform_window_management"
         )
         for (key in keys) {
             runCommand(arrayOf("settings", "put", "global", key, "1"))
@@ -512,6 +520,8 @@ object DroidDesktopDaemonMain {
             arrayOf(
                 "am", "start",
                 "--windowingMode", WINDOWING_MODE_FREEFORM.toString(),
+                "--activityType", ACTIVITY_TYPE_STANDARD.toString(),
+                "-f", "0x18000000",
                 "-n", component
             )
         )
@@ -521,6 +531,7 @@ object DroidDesktopDaemonMain {
 
         val hasValidBounds = right > left && bottom > top
         if (!hasValidBounds) return
+        val targetBounds = Rect(left, top, right, bottom)
 
         // Poll briefly so WindowManager registers the newly launched task before resizing.
         for (attempt in 0 until LAUNCH_RESIZE_ATTEMPTS) {
@@ -528,7 +539,7 @@ object DroidDesktopDaemonMain {
                 .firstOrNull { !it.isHomeOrRecents && it.packageName == pkg }
             if (matching != null) {
                 if (matching.windowingMode != WINDOWING_MODE_FREEFORM) {
-                    setTaskWindowingMode(matching.taskId, WINDOWING_MODE_FREEFORM)
+                    setTaskWindowingMode(matching.taskId, WINDOWING_MODE_FREEFORM, targetBounds)
                 }
                 resizeTask(matching.taskId, left, top, right, bottom)
                 return
@@ -566,14 +577,14 @@ object DroidDesktopDaemonMain {
         )
     }
 
-    private fun setTaskWindowingMode(taskId: Int, windowingMode: Int) {
+    private fun setTaskWindowingMode(taskId: Int, windowingMode: Int, bounds: Rect? = null) {
         if (taskId < 0) return
         val atm = ensureActivityTaskManager() ?: return
 
         // Primary Android 13-17 path: startActivityFromRecents with ActivityOptions.setLaunchWindowingMode.
         val recentsMethod = startActivityFromRecentsMethod
         if (recentsMethod != null) {
-            val optionsBundle = buildWindowingModeBundle(windowingMode)
+            val optionsBundle = buildWindowingModeBundle(windowingMode, bounds)
             val succeeded = runCatching {
                 val res = recentsMethod.invoke(atm, taskId, optionsBundle)
                 if (res is Int) res >= 0 else true
@@ -1048,7 +1059,7 @@ object DroidDesktopDaemonMain {
         }.getOrDefault(false)
     }
 
-    private fun buildWindowingModeBundle(windowingMode: Int): Bundle {
+    private fun buildWindowingModeBundle(windowingMode: Int, bounds: Rect? = null): Bundle {
         val options = ActivityOptions.makeBasic()
         val setter = setLaunchWindowingModeMethod
         if (setter != null) {
@@ -1056,6 +1067,13 @@ object DroidDesktopDaemonMain {
                 setter.invoke(options, windowingMode)
             }.onFailure { err ->
                 Log.w(TAG, "ActivityOptions.setLaunchWindowingMode failed", err)
+            }
+        }
+        if (bounds != null) {
+            runCatching {
+                options.setLaunchBounds(bounds)
+            }.onFailure { err ->
+                Log.w(TAG, "ActivityOptions.setLaunchBounds failed", err)
             }
         }
         return options.toBundle()

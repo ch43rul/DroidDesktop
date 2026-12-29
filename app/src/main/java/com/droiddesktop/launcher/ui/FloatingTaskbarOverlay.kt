@@ -729,6 +729,50 @@ fun TaskbarPillContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(if (isCompact) 3.dp else 4.dp)
             ) {
+                // Dedicated 1-tap Mouse Pad / Direct Touch toggle pill
+                val mousePadOn = settings.trackpadEnabled
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(
+                            if (mousePadOn) GlassPalette.PrismCyan.copy(alpha = 0.28f)
+                            else Color.White.copy(alpha = 0.06f)
+                        )
+                        .border(
+                            width = if (mousePadOn) 0.85.dp else 0.5.dp,
+                            color = if (mousePadOn) GlassPalette.PrismCyan.copy(alpha = 0.88f)
+                            else GlassPalette.GlassBorderSubtle,
+                            shape = RoundedCornerShape(9.dp)
+                        )
+                        .onGloballyPositioned { coords ->
+                            val pos = coords.positionOnScreen()
+                            container.hitTestRegistry.register(
+                                OverlayHitTarget(
+                                    id = "taskbar:mouse_toggle",
+                                    rect = PixelRect(
+                                        pos.x.roundToInt(),
+                                        pos.y.roundToInt(),
+                                        (pos.x + coords.size.width).roundToInt(),
+                                        (pos.y + coords.size.height).roundToInt()
+                                    ),
+                                    zLayer = AppContainer.Z_TASKBAR + 1,
+                                    hoverContext = HoverContext.CLICKABLE,
+                                    onClick = { container.toggleTrackpadMode() }
+                                )
+                            )
+                        }
+                        .clickable { container.toggleTrackpadMode() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (mousePadOn) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                        contentDescription = if (mousePadOn) "Mouse Pad" else "Sentuh Langsung",
+                        tint = if (mousePadOn) GlassPalette.PrismCyan else GlassPalette.TextSecondary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
@@ -770,16 +814,6 @@ fun TaskbarPillContent(
                             modifier = Modifier.size(11.dp)
                         )
                     }
-                    Icon(
-                        imageVector = if (otgConnected || settings.trackpadEnabled) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
-                        contentDescription = "Mode input",
-                        tint = when {
-                            otgConnected -> GlassPalette.PrismEmerald
-                            settings.trackpadEnabled -> GlassPalette.PrismCyan
-                            else -> GlassPalette.TextSecondary
-                        },
-                        modifier = Modifier.size(12.dp)
-                    )
                     if (!isCompact) {
                         Icon(
                             imageVector = Icons.Rounded.Wifi,

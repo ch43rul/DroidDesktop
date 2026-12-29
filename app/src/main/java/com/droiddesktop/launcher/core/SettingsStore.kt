@@ -176,7 +176,7 @@ class SettingsStore(
                 .firstOrNull { it.name == presetName } ?: GlassQualityPreset.BALANCED,
             layoutMode = TilingLayoutMode.entries
                 .firstOrNull { it.name == layoutName } ?: TilingLayoutMode.ADAPTIVE_MASTER_STACK,
-            trackpadEnabled = this[Keys.TRACKPAD_ENABLED] ?: true,
+            trackpadEnabled = this[Keys.TRACKPAD_ENABLED] ?: false,
             pointerSensitivity = (this[Keys.POINTER_SENSITIVITY] ?: 1.35f)
                 .coerceIn(MIN_SENSITIVITY, MAX_SENSITIVITY),
             pointerAcceleration = (this[Keys.POINTER_ACCELERATION] ?: 1.25f)
@@ -235,7 +235,7 @@ class SettingsStore(
     private object Keys {
         val GLASS_QUALITY_PRESET = stringPreferencesKey("glass_quality_preset")
         val LAYOUT_MODE = stringPreferencesKey("layout_mode")
-        val TRACKPAD_ENABLED = booleanPreferencesKey("trackpad_enabled")
+        val TRACKPAD_ENABLED = booleanPreferencesKey("mouse_pad_mode_v2")
         val POINTER_SENSITIVITY = floatPreferencesKey("pointer_sensitivity")
         val POINTER_ACCELERATION = floatPreferencesKey("pointer_acceleration")
         val EDGE_SCROLL_STRIP_DP = floatPreferencesKey("edge_scroll_strip_dp")

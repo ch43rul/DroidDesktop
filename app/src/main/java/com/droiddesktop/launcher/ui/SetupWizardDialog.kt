@@ -16,8 +16,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -26,10 +26,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.RadioButtonUnchecked
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material.icons.rounded.Dialpad
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.KeyboardHide
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.PhonelinkSetup
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,8 +49,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -57,9 +65,17 @@ import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.shader.liquidGlass
 import com.droiddesktop.launcher.ui.theme.GlassPalette
 
+private enum class SetupBadgeState {
+    DONE,
+    ACTIVE,
+    ERROR,
+    PENDING,
+    NEUTRAL
+}
+
 /**
- * Compact 3-step zero-Shizuku / zero-Accessibility onboarding dialog with a fixed header,
- * scrollable body, notification status chip, and sticky bottom CTA button.
+ * Ultra-minimal icon-first Setup dialog: fixed header, scrollable 4×2 circular Liquid Glass
+ * action grid with live status badges, single-line status pill, and sticky primary CTA.
  */
 @Composable
 fun SetupWizardDialog(
@@ -73,6 +89,7 @@ fun SetupWizardDialog(
     val daemonMessage by container.daemonBridge.statusMessage.collectAsState()
     val devStatus by container.daemonBridge.developerModeStatus.collectAsState()
     val isPaired by container.daemonBridge.isPaired.collectAsState()
+    val pairingOverlayOpen by container.isPairingOverlayOpen.collectAsState()
     var refreshNonce by remember { mutableIntStateOf(0) }
 
     DisposableEffect(lifecycleOwner) {
@@ -104,6 +121,25 @@ fun SetupWizardDialog(
     }
     val homeOk = remember(refreshNonce) { container.isDefaultHome() }
 
+    val statusDotColor = when (daemonState) {
+        DaemonConnectionState.CONNECTED -> GlassPalette.PrismEmerald
+        DaemonConnectionState.PAIRING, DaemonConnectionState.CONNECTING -> GlassPalette.PrismCyan
+        DaemonConnectionState.ERROR -> GlassPalette.PrismRose
+        DaemonConnectionState.DISCONNECTED ->
+            if (overlayOk) GlassPalette.PrismCyan else GlassPalette.PrismAmber
+    }
+    val statusText = when (daemonState) {
+        DaemonConnectionState.CONNECTED -> "Daemon aktif"
+        DaemonConnectionState.PAIRING -> "Masukkan 6 digit di notif atas"
+        DaemonConnectionState.CONNECTING -> "Menghubungkan daemon..."
+        DaemonConnectionState.ERROR -> daemonMessage.ifBlank { "Koneksi gagal" }
+        DaemonConnectionState.DISCONNECTED -> when {
+            !overlayOk -> "Aktifkan izin Overlay"
+            isPaired -> "Ketuk Daemon untuk hubungkan"
+            else -> "Ketuk Pairing → notif atas"
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -115,228 +151,184 @@ fun SetupWizardDialog(
     ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 380.dp)
-                .heightIn(max = 580.dp)
+                .widthIn(max = 320.dp)
                 .fillMaxWidth()
                 .liquidGlass(
                     shaderEngine = container.shaderEngine,
-                    cornerRadius = 16.dp,
+                    cornerRadius = 20.dp,
                     tintColor = GlassPalette.GlassSurfaceElevated,
                     borderWidth = 0.85.dp,
                     elevationShadow = true
                 )
-                .clip(RoundedCornerShape(16.dp))
+                .clip(RoundedCornerShape(20.dp))
                 .background(GlassPalette.DeepObsidian.copy(alpha = 0.86f))
                 .clickable(enabled = false) {}
                 .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Fixed Header
+            // Fixed minimal header: "Setup" + close button
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Top,
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = "Setup DroidDesktop",
-                        color = GlassPalette.TextPrimary,
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Tanpa Shizuku & tanpa Aksesibilitas.",
-                        color = GlassPalette.TextSecondary,
-                        fontSize = 10.sp
-                    )
-                }
+                Text(
+                    text = "Setup",
+                    color = GlassPalette.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "Tutup",
                     tint = GlassPalette.TextSecondary,
                     modifier = Modifier
-                        .size(20.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .size(22.dp)
+                        .clip(CircleShape)
                         .clickable(onClick = onDismiss)
-                        .padding(2.dp)
+                        .padding(3.dp)
                 )
             }
 
-            // Scrollable Middle Steps
+            // Scrollable body for small landscape screens
             Column(
                 modifier = Modifier
                     .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Step 1: Overlay
-                WizardStepCard(
-                    stepNumber = 1,
-                    title = "Izin Overlay",
-                    isDone = overlayOk
+                // Row 1: Overlay, Notif, Pairing, Daemon
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text(
-                        text = "Untuk taskbar, kursor mouse, dan keyboard mengambang.",
-                        color = GlassPalette.TextSecondary,
-                        fontSize = 10.sp
+                    SetupCircleTile(
+                        icon = Icons.Rounded.Layers,
+                        label = "Overlay",
+                        badgeState = if (overlayOk) SetupBadgeState.DONE else SetupBadgeState.PENDING,
+                        accent = if (overlayOk) GlassPalette.PrismEmerald else GlassPalette.PrismCyan,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            runCatching {
+                                val intent = Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${context.packageName}")
+                                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                                context.startActivity(intent)
+                            }
+                        }
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        WizardActionButton(
-                            label = if (overlayOk) "Aktif" else "Izinkan",
-                            accent = if (overlayOk) GlassPalette.PrismEmerald else GlassPalette.PrismCyan,
-                            onClick = {
+                    SetupCircleTile(
+                        icon = Icons.Rounded.Notifications,
+                        label = "Notif",
+                        badgeState = if (notifOk) SetupBadgeState.DONE else SetupBadgeState.PENDING,
+                        accent = if (notifOk) GlassPalette.PrismEmerald else GlassPalette.PrismCyan,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            onRequestNotificationPermission()
+                            val permGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                                ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                ) == PackageManager.PERMISSION_GRANTED
+                            if (permGranted && !NotificationManagerCompat.from(context).areNotificationsEnabled()) {
                                 runCatching {
-                                    val intent = Intent(
-                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        Uri.parse("package:${context.packageName}")
-                                    ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                                    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
                                     context.startActivity(intent)
                                 }
                             }
-                        )
-                    }
+                            refreshNonce++
+                        }
+                    )
+                    SetupCircleTile(
+                        icon = Icons.Rounded.PhonelinkSetup,
+                        label = "Pairing",
+                        badgeState = when {
+                            daemonOk || isPaired -> SetupBadgeState.DONE
+                            daemonState == DaemonConnectionState.PAIRING -> SetupBadgeState.ACTIVE
+                            else -> SetupBadgeState.PENDING
+                        },
+                        accent = when {
+                            daemonOk || isPaired -> GlassPalette.PrismEmerald
+                            else -> GlassPalette.PrismCyan
+                        },
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            onRequestNotificationPermission()
+                            container.startBuiltInWirelessPairing(context)
+                        }
+                    )
+                    SetupCircleTile(
+                        icon = Icons.Rounded.Bolt,
+                        label = "Daemon",
+                        badgeState = when (daemonState) {
+                            DaemonConnectionState.CONNECTED -> SetupBadgeState.DONE
+                            DaemonConnectionState.CONNECTING,
+                            DaemonConnectionState.PAIRING -> SetupBadgeState.ACTIVE
+                            DaemonConnectionState.ERROR -> SetupBadgeState.ERROR
+                            DaemonConnectionState.DISCONNECTED -> SetupBadgeState.PENDING
+                        },
+                        accent = when (daemonState) {
+                            DaemonConnectionState.CONNECTED -> GlassPalette.PrismEmerald
+                            DaemonConnectionState.ERROR -> GlassPalette.PrismRose
+                            else -> GlassPalette.PrismBlue
+                        },
+                        modifier = Modifier.weight(1f),
+                        onClick = { container.daemonBridge.connectAndBootstrapDaemon() }
+                    )
                 }
 
-                // Step 2: Wireless Debugging & Daemon
-                WizardStepCard(
-                    stepNumber = 2,
-                    title = "Wireless Debugging & Daemon",
-                    isDone = daemonOk
+                // Row 2: Freeform, Silent, Home, Manual
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text(
-                        text = when (daemonState) {
-                            DaemonConnectionState.CONNECTED -> "Daemon UID 2000 siap digunakan."
-                            DaemonConnectionState.PAIRING -> "Masukkan 6 digit kode di notifikasi atas."
-                            DaemonConnectionState.CONNECTING -> "Menghubungkan daemon lokal..."
-                            DaemonConnectionState.ERROR -> daemonMessage.ifBlank { "Koneksi gagal." }
-                            DaemonConnectionState.DISCONNECTED ->
-                                if (isPaired) "Aktifkan Wireless Debugging lalu ketuk Hubungkan."
-                                else "Pairing lewat notifikasi atas tanpa menutup Setelan."
-                        },
-                        color = GlassPalette.TextSecondary,
-                        fontSize = 10.sp
-                    )
-
-                    // 2x2 Live Status Chips
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            LiveStatusChip(
-                                label = "Opsi Pengembang",
-                                active = devStatus.developerOptionsEnabled,
-                                modifier = Modifier.weight(1f)
-                            )
-                            LiveStatusChip(
-                                label = "Notifikasi",
-                                active = notifOk,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            LiveStatusChip(
-                                label = "Freeform",
-                                active = devStatus.isFreeformReady,
-                                modifier = Modifier.weight(1f)
-                            )
-                            LiveStatusChip(
-                                label = "Daemon UID 2000",
-                                active = daemonOk,
-                                accentOverride = if (daemonState == DaemonConnectionState.CONNECTING ||
-                                    daemonState == DaemonConnectionState.PAIRING
-                                ) {
-                                    GlassPalette.PrismCyan
-                                } else {
-                                    null
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-
-                    // Primary pairing button
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(28.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(
-                                if (daemonOk) GlassPalette.PrismEmerald.copy(alpha = 0.22f)
-                                else GlassPalette.PrismCyan.copy(alpha = 0.26f)
-                            )
-                            .border(
-                                0.8.dp,
-                                if (daemonOk) GlassPalette.PrismEmerald.copy(alpha = 0.65f)
-                                else GlassPalette.PrismCyan.copy(alpha = 0.78f),
-                                RoundedCornerShape(9.dp)
-                            )
-                            .clickable {
-                                onRequestNotificationPermission()
-                                container.startBuiltInWirelessPairing(context)
+                    SetupCircleTile(
+                        icon = Icons.Rounded.GridView,
+                        label = "Freeform",
+                        badgeState = if (devStatus.isFreeformReady) SetupBadgeState.DONE else SetupBadgeState.PENDING,
+                        accent = if (devStatus.isFreeformReady) GlassPalette.PrismEmerald else GlassPalette.PrismCyan,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            if (daemonOk) {
+                                container.daemonBridge.enableFreeformSettings()
+                                container.daemonBridge.refreshDeveloperModeStatus()
+                                refreshNonce++
+                            } else {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    )
+                                }.onFailure {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Settings.ACTION_SETTINGS).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
+                                }
                             }
-                            .padding(horizontal = 10.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Pairing Otomatis (Notif Atas)",
-                            color = GlassPalette.TextPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // Secondary actions
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        WizardActionButton(
-                            label = "Hubungkan",
-                            accent = GlassPalette.PrismBlue,
-                            modifier = Modifier.weight(1f),
-                            onClick = { container.daemonBridge.connectAndBootstrapDaemon() }
-                        )
-                        WizardActionButton(
-                            label = "Input Manual",
-                            accent = GlassPalette.PrismViolet,
-                            modifier = Modifier.weight(1f),
-                            onClick = { container.floatingPairingOverlay.show() }
-                        )
-                    }
-                }
-
-                // Step 3: Silent IME & Home
-                WizardStepCard(
-                    stepNumber = 3,
-                    title = "Silent Keyboard & Home",
-                    isDone = nullImeOk && homeOk
-                ) {
-                    Text(
-                        text = "Sembunyikan keyboard sistem & atur launcher default.",
-                        color = GlassPalette.TextSecondary,
-                        fontSize = 10.sp
+                        }
                     )
-                    SubStepRow(
-                        label = "Silent IME",
-                        isDone = nullImeOk,
-                        actionLabel = when {
-                            nullImeActive -> "Aktif"
-                            daemonOk -> "Aktifkan"
-                            else -> "Buka IME"
+                    SetupCircleTile(
+                        icon = Icons.Rounded.KeyboardHide,
+                        label = "Silent",
+                        badgeState = when {
+                            nullImeActive -> SetupBadgeState.DONE
+                            nullImeOk -> SetupBadgeState.ACTIVE
+                            else -> SetupBadgeState.PENDING
                         },
-                        onAction = {
+                        accent = if (nullImeOk) GlassPalette.PrismEmerald else GlassPalette.PrismCyan,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
                             if (daemonOk) {
                                 container.applyNullImeIfPossible()
                                 refreshNonce++
@@ -351,11 +343,13 @@ fun SetupWizardDialog(
                             }
                         }
                     )
-                    SubStepRow(
-                        label = "Home Launcher",
-                        isDone = homeOk,
-                        actionLabel = if (homeOk) "Default" else "Atur",
-                        onAction = {
+                    SetupCircleTile(
+                        icon = Icons.Rounded.Home,
+                        label = "Home",
+                        badgeState = if (homeOk) SetupBadgeState.DONE else SetupBadgeState.PENDING,
+                        accent = if (homeOk) GlassPalette.PrismEmerald else GlassPalette.PrismCyan,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
                             runCatching {
                                 context.startActivity(
                                     Intent(Settings.ACTION_HOME_SETTINGS).apply {
@@ -365,11 +359,47 @@ fun SetupWizardDialog(
                             }
                         }
                     )
+                    SetupCircleTile(
+                        icon = Icons.Rounded.Dialpad,
+                        label = "Manual",
+                        badgeState = if (pairingOverlayOpen) SetupBadgeState.ACTIVE else SetupBadgeState.NEUTRAL,
+                        accent = GlassPalette.PrismViolet,
+                        modifier = Modifier.weight(1f),
+                        onClick = { container.floatingPairingOverlay.show() }
+                    )
+                }
+
+                // Single-line live status pill
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(statusDotColor.copy(alpha = 0.12f))
+                        .border(0.6.dp, statusDotColor.copy(alpha = 0.42f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(statusDotColor)
+                    )
+                    Text(
+                        text = statusText,
+                        color = GlassPalette.TextPrimary,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
 
-            // Sticky bottom CTA button
-            HorizontalDivider(thickness = 0.5.dp, color = GlassPalette.GlassBorderSubtle)
+            // Sticky bottom primary button
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -389,10 +419,12 @@ fun SetupWizardDialog(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = if (overlayOk) "Masuk Desktop" else "Lanjut",
+                    text = if (overlayOk) "Masuk" else "Lanjut",
                     color = GlassPalette.TextPrimary,
                     fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -400,149 +432,96 @@ fun SetupWizardDialog(
 }
 
 @Composable
-private fun WizardStepCard(
-    stepNumber: Int,
-    title: String,
-    isDone: Boolean,
-    content: @Composable () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(
-                if (isDone) GlassPalette.PrismEmerald.copy(alpha = 0.09f)
-                else Color.White.copy(alpha = 0.05f)
-            )
-            .border(
-                0.65.dp,
-                if (isDone) GlassPalette.PrismEmerald.copy(alpha = 0.45f)
-                else GlassPalette.GlassBorderSubtle,
-                RoundedCornerShape(12.dp)
-            )
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Icon(
-                imageVector = if (isDone) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                contentDescription = null,
-                tint = if (isDone) GlassPalette.PrismEmerald else GlassPalette.TextMuted,
-                modifier = Modifier.size(15.dp)
-            )
-            Text(
-                text = "$stepNumber. $title",
-                color = GlassPalette.TextPrimary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f)
-            )
-        }
-        content()
-    }
-}
-
-@Composable
-private fun LiveStatusChip(
+private fun SetupCircleTile(
+    icon: ImageVector,
     label: String,
-    active: Boolean,
-    modifier: Modifier = Modifier,
-    accentOverride: Color? = null
-) {
-    val accent = accentOverride ?: if (active) GlassPalette.PrismEmerald else GlassPalette.PrismAmber
-    Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(accent.copy(alpha = 0.14f))
-            .border(0.6.dp, accent.copy(alpha = 0.48f), RoundedCornerShape(8.dp))
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(5.dp)
-                .clip(CircleShape)
-                .background(accent)
-        )
-        Text(
-            text = label,
-            color = GlassPalette.TextPrimary,
-            fontSize = 8.5.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-@Composable
-private fun SubStepRow(
-    label: String,
-    isDone: Boolean,
-    actionLabel: String,
-    onAction: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color.White.copy(alpha = 0.04f))
-            .padding(horizontal = 7.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Icon(
-            imageVector = if (isDone) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-            contentDescription = null,
-            tint = if (isDone) GlassPalette.PrismEmerald else GlassPalette.TextMuted,
-            modifier = Modifier.size(13.dp)
-        )
-        Text(
-            text = label,
-            color = GlassPalette.TextPrimary,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.weight(1f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        WizardActionButton(
-            label = actionLabel,
-            accent = if (isDone) GlassPalette.PrismEmerald else GlassPalette.PrismCyan,
-            onClick = onAction
-        )
-    }
-}
-
-@Composable
-private fun WizardActionButton(
-    label: String,
+    badgeState: SetupBadgeState,
     accent: Color,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    Box(
+    val isHighlighted = badgeState == SetupBadgeState.DONE ||
+        badgeState == SetupBadgeState.ACTIVE ||
+        badgeState == SetupBadgeState.ERROR
+    val circleAccent = when (badgeState) {
+        SetupBadgeState.DONE -> GlassPalette.PrismEmerald
+        SetupBadgeState.ERROR -> GlassPalette.PrismRose
+        SetupBadgeState.ACTIVE -> accent
+        SetupBadgeState.PENDING, SetupBadgeState.NEUTRAL -> accent
+    }
+
+    Column(
         modifier = modifier
-            .height(28.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(accent.copy(alpha = 0.20f))
-            .border(0.65.dp, accent.copy(alpha = 0.60f), RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp),
-        contentAlignment = Alignment.Center
+            .padding(vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
+        Box(modifier = Modifier.size(42.dp)) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clip(CircleShape)
+                    .background(
+                        if (isHighlighted) circleAccent.copy(alpha = 0.24f)
+                        else Color.White.copy(alpha = 0.07f)
+                    )
+                    .border(
+                        width = if (isHighlighted) 0.9.dp else 0.65.dp,
+                        color = if (isHighlighted) circleAccent.copy(alpha = 0.78f)
+                        else GlassPalette.GlassBorderSubtle,
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = if (isHighlighted) circleAccent else GlassPalette.TextPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            if (badgeState != SetupBadgeState.NEUTRAL) {
+                val badgeColor = when (badgeState) {
+                    SetupBadgeState.DONE -> GlassPalette.PrismEmerald
+                    SetupBadgeState.ACTIVE -> GlassPalette.PrismCyan
+                    SetupBadgeState.ERROR -> GlassPalette.PrismRose
+                    SetupBadgeState.PENDING -> GlassPalette.PrismAmber
+                    SetupBadgeState.NEUTRAL -> Color.Transparent
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 2.dp, y = (-2).dp)
+                        .size(if (badgeState == SetupBadgeState.DONE) 13.dp else 8.dp)
+                        .clip(CircleShape)
+                        .background(badgeColor)
+                        .border(1.dp, GlassPalette.DeepObsidian, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (badgeState == SetupBadgeState.DONE) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = GlassPalette.DeepObsidian,
+                            modifier = Modifier.size(8.5.dp)
+                        )
+                    }
+                }
+            }
+        }
+
         Text(
             text = label,
-            color = GlassPalette.TextPrimary,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.SemiBold,
+            color = if (isHighlighted) GlassPalette.TextPrimary else GlassPalette.TextSecondary,
+            fontSize = 8.5.sp,
+            fontWeight = if (isHighlighted) FontWeight.SemiBold else FontWeight.Medium,
+            textAlign = TextAlign.Center,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth()
         )
     }
 }

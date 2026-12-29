@@ -165,7 +165,9 @@ class OverlayTrackpadController(
     fun setCaptureEnabled(enabled: Boolean) {
         captureDesired = enabled
         runOnMain {
-            if (!enabled) {
+            if (enabled) {
+                inputBridge.syncCursorPosition(trackpadEngine.cursorX, trackpadEngine.cursorY)
+            } else {
                 cancelHoldTicker()
                 twoFingerTrackingActive = false
                 val actions = trackpadEngine.onPointerCancel()
@@ -185,6 +187,7 @@ class OverlayTrackpadController(
         displayHeightPx = safeH
         trackpadEngine.setDisplaySize(safeW, safeH)
         trackpadEngine.setEdgeScrollRightEdgePx((safeW - safeSideInsetPx).toFloat())
+        inputBridge.syncCursorPosition(trackpadEngine.cursorX, trackpadEngine.cursorY)
         runOnMain {
             if (!edgeScrollActive && !scrollBoundsShrunk) {
                 restoreFullBounds()
@@ -237,22 +240,37 @@ class OverlayTrackpadController(
         runOnMain {
             cancelPassThroughRestore()
             passThroughActive = true
-            if (edgeScrollActive || scrollBoundsShrunk) {
-                restoreFullBounds()
-            }
-            applyTouchableStateLocked()
-
             val safeDuration = durationMs.coerceAtLeast(40L)
-            mainHandler.postDelayed({
-                runCatching { action() }
-            }, PASS_THROUGH_SETTLE_MS)
-
             val restore = Runnable {
-                passThroughActive = false
-                applyTouchableStateLocked()
+                try {
+                    passThroughActive = false
+                    restorePassThroughRunnable = null
+                    applyTouchableStateLocked()
+                } finally {
+                    passThroughActive = false
+                    restorePassThroughRunnable = null
+                }
             }
             restorePassThroughRunnable = restore
-            mainHandler.postDelayed(restore, PASS_THROUGH_SETTLE_MS + safeDuration)
+            try {
+                if (edgeScrollActive || scrollBoundsShrunk) {
+                    restoreFullBounds()
+                }
+                applyTouchableStateLocked()
+
+                mainHandler.postDelayed({
+                    try {
+                        action()
+                    } catch (_: Throwable) {
+                        // Guard against callback errors interrupting pass-through restore.
+                    }
+                }, PASS_THROUGH_SETTLE_MS)
+
+                mainHandler.postDelayed(restore, PASS_THROUGH_SETTLE_MS + safeDuration)
+            } catch (t: Throwable) {
+                restore.run()
+                throw t
+            }
         }
     }
 

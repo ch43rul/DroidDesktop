@@ -61,6 +61,19 @@ class InputInjectionBridge(
         cursorUiState.update { it.copy(visible = visible) }
     }
 
+    fun syncCursorPosition(x: Float, y: Float) {
+        if (!x.isFinite() || !y.isFinite()) return
+        val clampedX = if (x <= 0f) 0f else x
+        val clampedY = if (y <= 0f) 0f else y
+        cursorUiState.update { current ->
+            if (current.x == clampedX && current.y == clampedY) {
+                current
+            } else {
+                current.copy(x = clampedX, y = clampedY)
+            }
+        }
+    }
+
     fun dispatchAll(actions: List<TrackpadAction>) {
         for (action in actions) {
             dispatch(action)

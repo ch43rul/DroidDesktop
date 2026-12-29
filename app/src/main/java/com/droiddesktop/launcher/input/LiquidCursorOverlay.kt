@@ -1,48 +1,39 @@
 package com.droiddesktop.launcher.input
 
+import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.SweepGradient
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.withTransform
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.ViewCompositionStrategy
-import com.droiddesktop.launcher.ui.OverlayLifecycleOwner
-import com.droiddesktop.launcher.ui.theme.DroidDesktopTheme
-import com.droiddesktop.launcher.ui.theme.GlassPalette
+import android.view.animation.PathInterpolator
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
+const val CURSOR_SCALE_FACTOR = 0.74f
+
 /**
- * Top-most non-touchable `TYPE_APPLICATION_OVERLAY` window that renders the Liquid Glass
- * desktop cursor, 0.5s stationary right-click radial hold progress arc, and click ripple bursts.
+ * Top-most non-touchable `TYPE_APPLICATION_OVERLAY` window backed by a pure native Android [View]
+ * that renders the Liquid Glass desktop cursor, 0.5s stationary right-click radial hold progress
+ * arc, and 300ms click ripple bursts directly on [Canvas].
  */
 class LiquidCursorOverlay(
     private val context: Context,
@@ -50,31 +41,25 @@ class LiquidCursorOverlay(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(WindowManager::class.java)
-    private var composeView: ComposeView? = null
-    private var lifecycleOwner: OverlayLifecycleOwner? = null
+    private var cursorView: LiquidCursorView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var collectorScope: CoroutineScope? = null
 
     val isShowing: Boolean
-        get() = composeView != null
+        get() = cursorView != null
 
     fun show() {
         runOnMain {
-            if (composeView != null || windowManager == null) return@runOnMain
+            if (cursorView != null || windowManager == null) return@runOnMain
 
-            val owner = OverlayLifecycleOwner()
-            val view = ComposeView(context).apply {
+            val initial = cursorState.value
+            val view = LiquidCursorView(context).apply {
                 isClickable = false
                 isFocusable = false
                 isFocusableInTouchMode = false
-                // Preserve Compose state across removeViewImmediate + addView re-stacking in bringToFront().
-                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-                setContent {
-                    DroidDesktopTheme {
-                        LiquidCursorSurface(cursorState = cursorState)
-                    }
-                }
+                visibility = if (initial.visible) View.VISIBLE else View.GONE
+                applyState(initial, triggerRipple = false)
             }
-            owner.attachTo(view)
 
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -87,7 +72,8 @@ class LiquidCursorOverlay(
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 title = "DroidDesktopCursorOverlay"
             }
 
@@ -97,46 +83,74 @@ class LiquidCursorOverlay(
             }.getOrDefault(false)
 
             if (added) {
-                lifecycleOwner = owner
-                composeView = view
+                cursorView = view
                 layoutParams = params
-            } else {
-                owner.destroy()
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+                collectorScope = scope
+                scope.launch {
+                    cursorState.collect { state ->
+                        view.applyState(state, triggerRipple = true)
+                    }
+                }
             }
         }
     }
 
     /**
-     * Re-stacks the cursor overlay to the top of `TYPE_APPLICATION_OVERLAY` z-order so it
-     * stays strictly above the taskbar, popups, titlebars, keyboard, genie effects, and pairing card.
+     * Re-stacks the native cursor overlay view to the top of `TYPE_APPLICATION_OVERLAY` z-order
+     * so it stays strictly above the taskbar, popups, titlebars, keyboard, genie effects, and
+     * pairing card without disrupting rendering or frame scheduling.
      */
     fun bringToFront() {
         runOnMain {
-            val view = composeView ?: return@runOnMain
+            val view = cursorView ?: return@runOnMain
             val wm = windowManager ?: return@runOnMain
             val params = layoutParams ?: return@runOnMain
-            runCatching { wm.removeViewImmediate(view) }
+
+            if (view.parent != null || view.isAttachedToWindow) {
+                val removed = runCatching {
+                    wm.removeViewImmediate(view)
+                    true
+                }.getOrDefault(false)
+                if (!removed) {
+                    view.invalidate()
+                    return@runOnMain
+                }
+            }
+            if (view.parent != null) {
+                view.invalidate()
+                return@runOnMain
+            }
+
             val readded = runCatching {
                 wm.addView(view, params)
                 true
             }.getOrDefault(false)
-            if (!readded) {
-                composeView = null
+
+            if (readded) {
+                view.applyState(cursorState.value, triggerRipple = false)
+                view.invalidate()
+            } else {
+                view.stopRipple()
+                cursorView = null
                 layoutParams = null
-                lifecycleOwner?.destroy()
-                lifecycleOwner = null
+                collectorScope?.cancel()
+                collectorScope = null
             }
         }
     }
 
     fun hide() {
         runOnMain {
-            val view = composeView ?: return@runOnMain
-            composeView = null
+            collectorScope?.cancel()
+            collectorScope = null
+            val view = cursorView ?: return@runOnMain
+            cursorView = null
             layoutParams = null
-            runCatching { windowManager?.removeViewImmediate(view) }
-            lifecycleOwner?.destroy()
-            lifecycleOwner = null
+            view.stopRipple()
+            if (view.parent != null || view.isAttachedToWindow) {
+                runCatching { windowManager?.removeViewImmediate(view) }
+            }
         }
     }
 
@@ -149,382 +163,521 @@ class LiquidCursorOverlay(
     }
 }
 
-private const val CURSOR_SCALE_FACTOR = 0.74f
-
-@Composable
-private fun LiquidCursorSurface(cursorState: StateFlow<CursorUiState>) {
-    val state by cursorState.collectAsState()
-    val rippleProgress = remember { Animatable(1f) }
-    var rippleOrigin by remember { mutableStateOf(Offset.Zero) }
-    var hasRippled by remember { mutableStateOf(false) }
-
-    LaunchedEffect(state.clickRippleNonce) {
-        if (state.clickRippleNonce > 0L) {
-            hasRippled = true
-            rippleOrigin = Offset(state.x, state.y)
-            rippleProgress.snapTo(0f)
-            rippleProgress.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing)
-            )
-        }
+private class LiquidCursorView(context: Context) : View(context) {
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
     }
 
-    Canvas(modifier = Modifier.fillMaxSize()) {
-        val d = density * CURSOR_SCALE_FACTOR
-        val rp = rippleProgress.value
-        if (hasRippled && rp < 1f) {
-            drawClickRipple(origin = rippleOrigin, progress = rp, scale = d)
+    private val arrowPath = Path()
+    private val handPointerPath = Path()
+    private val handGrabPath = Path()
+    private val diamondPath = Path()
+    private val scrollUpPath = Path()
+    private val scrollDownPath = Path()
+    private val holdRectF = RectF()
+    private val scrollRectF = RectF()
+    private val scrollShadowRectF = RectF()
+
+    private var cachedScale: Float = -1f
+    private var arrowGradient: LinearGradient? = null
+    private var handPointerGradient: LinearGradient? = null
+    private var handGrabGradient: LinearGradient? = null
+    private var scrollBodyGradient: LinearGradient? = null
+    private var scrollRimGradient: LinearGradient? = null
+    private val holdSweepGradient = SweepGradient(0f, 0f, HOLD_SWEEP_COLORS, null)
+
+    private var cursorX: Float = 0f
+    private var cursorY: Float = 0f
+    private var cursorVisible: Boolean = false
+    private var cursorShape: CursorShape = CursorShape.ARROW
+    private var holdProgress: Float = 0f
+    private var lastRippleNonce: Long = 0L
+
+    private var rippleOriginX: Float = 0f
+    private var rippleOriginY: Float = 0f
+    private var rippleProgress: Float = 1f
+    private var rippleActive: Boolean = false
+    private var rippleAnimator: ValueAnimator? = null
+
+    fun applyState(state: CursorUiState, triggerRipple: Boolean) {
+        if (state.x.isFinite()) cursorX = state.x
+        if (state.y.isFinite()) cursorY = state.y
+        cursorVisible = state.visible
+        cursorShape = state.shape
+        holdProgress = if (state.rightClickHoldProgress.isFinite()) {
+            state.rightClickHoldProgress.coerceIn(0f, 1f)
+        } else {
+            0f
         }
 
-        if (!state.visible) return@Canvas
-
-        if (state.rightClickHoldProgress > 0f) {
-            drawHoldProgressRing(
-                center = Offset(state.x, state.y),
-                progress = state.rightClickHoldProgress.coerceIn(0f, 1f),
-                scale = d
-            )
+        val targetVisibility = if (cursorVisible) VISIBLE else GONE
+        if (visibility != targetVisibility) {
+            visibility = targetVisibility
         }
 
-        withTransform({
-            translate(left = state.x, top = state.y)
-        }) {
-            when (state.shape) {
-                CursorShape.ARROW -> drawArrowCursor(d)
-                CursorShape.HAND_POINTER -> drawHandPointerCursor(d)
-                CursorShape.HAND_GRAB -> drawHandGrabCursor(d)
-                CursorShape.FREE_TRANSFORM -> drawFreeTransformCursor(d)
-                CursorShape.TEXT_IBEAM -> drawTextIBeamCursor(d)
-                CursorShape.SCROLL_BADGE -> drawScrollBadgeCursor(d)
+        if (triggerRipple) {
+            if (state.clickRippleNonce != lastRippleNonce) {
+                lastRippleNonce = state.clickRippleNonce
+                if (state.clickRippleNonce > 0L) {
+                    startRipple(cursorX, cursorY)
+                }
             }
+        } else {
+            lastRippleNonce = state.clickRippleNonce
+        }
+
+        if (cursorVisible || rippleActive) {
+            invalidate()
         }
     }
-}
 
-private fun DrawScope.drawClickRipple(origin: Offset, progress: Float, scale: Float) {
-    val alpha = (1f - progress).coerceIn(0f, 1f)
-    val outerRadius = (6f + 22f * progress) * scale
-    val innerRadius = (3f + 13f * progress) * scale
-
-    drawCircle(
-        color = GlassPalette.PrismCyan.copy(alpha = alpha * 0.22f),
-        radius = outerRadius,
-        center = origin
-    )
-    drawCircle(
-        color = GlassPalette.GlassBorderHighlight.copy(alpha = alpha * 0.85f),
-        radius = outerRadius,
-        center = origin,
-        style = Stroke(width = (1.6f * scale) * (1f - 0.4f * progress))
-    )
-    drawCircle(
-        color = GlassPalette.PrismCyan.copy(alpha = alpha * 0.65f),
-        radius = innerRadius,
-        center = origin,
-        style = Stroke(width = 1.1f * scale)
-    )
-}
-
-private fun DrawScope.drawHoldProgressRing(center: Offset, progress: Float, scale: Float) {
-    val radius = 19f * scale
-    val strokeWidth = 3.2f * scale
-    val topLeft = Offset(center.x - radius, center.y - radius)
-    val arcSize = Size(radius * 2f, radius * 2f)
-
-    // Subtle frosted halo behind the radial hold ring.
-    drawCircle(
-        color = GlassPalette.DeepObsidian.copy(alpha = 0.32f + 0.18f * progress),
-        radius = radius + 3f * scale,
-        center = center
-    )
-    drawCircle(
-        color = GlassPalette.GlassBorderSubtle,
-        radius = radius,
-        center = center,
-        style = Stroke(width = strokeWidth)
-    )
-
-    val sweepAngle = 360f * progress
-    drawArc(
-        brush = Brush.sweepGradient(
-            colors = listOf(
-                GlassPalette.PrismCyan,
-                GlassPalette.PrismBlue,
-                GlassPalette.PrismViolet,
-                GlassPalette.PrismCyan
-            ),
-            center = center
-        ),
-        startAngle = -90f,
-        sweepAngle = sweepAngle,
-        useCenter = false,
-        topLeft = topLeft,
-        size = arcSize,
-        style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
-    )
-
-    // Specular leading orb at arc tip.
-    val angleRad = (-90.0 + sweepAngle) * (PI / 180.0)
-    val tip = Offset(
-        x = center.x + (cos(angleRad) * radius).toFloat(),
-        y = center.y + (sin(angleRad) * radius).toFloat()
-    )
-    drawCircle(
-        color = Color.White.copy(alpha = 0.95f),
-        radius = 2.6f * scale,
-        center = tip
-    )
-}
-
-private fun DrawScope.drawArrowCursor(s: Float) {
-    val path = Path().apply {
-        moveTo(0f, 0f)
-        lineTo(0f, 19.5f * s)
-        lineTo(4.9f * s, 14.9f * s)
-        lineTo(8.5f * s, 22.0f * s)
-        lineTo(11.3f * s, 20.6f * s)
-        lineTo(7.7f * s, 13.7f * s)
-        lineTo(14.1f * s, 13.5f * s)
-        close()
+    fun stopRipple() {
+        rippleAnimator?.cancel()
+        rippleAnimator = null
+        rippleActive = false
+        rippleProgress = 1f
     }
 
-    drawShadowedLiquidPath(path = path, s = s, gradEnd = Offset(14f * s, 22f * s))
-
-    // Specular edge glint on top-left spine.
-    drawLine(
-        color = Color.White.copy(alpha = 0.9f),
-        start = Offset(1.0f * s, 2.2f * s),
-        end = Offset(1.0f * s, 15.8f * s),
-        strokeWidth = 1.0f * s,
-        cap = StrokeCap.Round
-    )
-}
-
-private fun DrawScope.drawHandPointerCursor(s: Float) {
-    // Hotspot at index fingertip (0, 0).
-    val path = Path().apply {
-        moveTo(0f, 0f)
-        lineTo(-2.1f * s, 2.0f * s)
-        lineTo(-2.1f * s, 11.2f * s)
-        lineTo(-5.0f * s, 9.6f * s)
-        lineTo(-6.8f * s, 11.6f * s)
-        lineTo(-1.8f * s, 19.0f * s)
-        lineTo(6.8f * s, 19.0f * s)
-        lineTo(8.6f * s, 13.2f * s)
-        lineTo(8.6f * s, 8.6f * s)
-        lineTo(6.6f * s, 7.6f * s)
-        lineTo(6.6f * s, 9.6f * s)
-        lineTo(4.6f * s, 7.4f * s)
-        lineTo(4.6f * s, 9.2f * s)
-        lineTo(2.4f * s, 6.8f * s)
-        lineTo(2.2f * s, 2.0f * s)
-        close()
+    private fun startRipple(originX: Float, originY: Float) {
+        rippleAnimator?.cancel()
+        rippleOriginX = originX
+        rippleOriginY = originY
+        rippleProgress = 0f
+        rippleActive = true
+        rippleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CLICK_RIPPLE_DURATION_MS
+            interpolator = FAST_OUT_SLOW_IN
+            addUpdateListener { animator ->
+                rippleProgress = animator.animatedValue as Float
+                if (rippleProgress >= 1f) {
+                    rippleActive = false
+                }
+                if (cursorVisible) {
+                    invalidate()
+                }
+            }
+            start()
+        }
     }
 
-    drawShadowedLiquidPath(path = path, s = s, gradEnd = Offset(9f * s, 19f * s))
-    // Subtle cyan knuckle accent lines.
-    drawLine(
-        color = GlassPalette.DeepObsidian.copy(alpha = 0.35f),
-        start = Offset(2.3f * s, 9.6f * s),
-        end = Offset(2.3f * s, 13.0f * s),
-        strokeWidth = 0.9f * s,
-        cap = StrokeCap.Round
-    )
-    drawLine(
-        color = GlassPalette.DeepObsidian.copy(alpha = 0.35f),
-        start = Offset(4.5f * s, 10.0f * s),
-        end = Offset(4.5f * s, 13.2f * s),
-        strokeWidth = 0.9f * s,
-        cap = StrokeCap.Round
-    )
-}
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val scale = resources.displayMetrics.density * CURSOR_SCALE_FACTOR
+        if (scale <= 0f || !scale.isFinite()) return
+        ensureGeometryAndShaders(scale)
 
-private fun DrawScope.drawHandGrabCursor(s: Float) {
-    // Centered gripping fist around hotspot (0, 0).
-    val path = Path().apply {
-        moveTo(-7.2f * s, -2.5f * s)
-        lineTo(-5.0f * s, -5.8f * s)
-        lineTo(-2.4f * s, -5.8f * s)
-        lineTo(-2.2f * s, -7.2f * s)
-        lineTo(0.8f * s, -7.2f * s)
-        lineTo(1.2f * s, -6.2f * s)
-        lineTo(4.0f * s, -6.2f * s)
-        lineTo(4.4f * s, -4.4f * s)
-        lineTo(7.2f * s, -4.4f * s)
-        lineTo(7.8f * s, 2.6f * s)
-        lineTo(5.6f * s, 8.2f * s)
-        lineTo(-3.4f * s, 8.2f * s)
-        lineTo(-7.4f * s, 2.4f * s)
-        close()
+        if (rippleActive && rippleProgress < 1f) {
+            drawClickRipple(canvas, rippleOriginX, rippleOriginY, rippleProgress, scale)
+        }
+
+        if (!cursorVisible) return
+
+        canvas.save()
+        canvas.translate(cursorX, cursorY)
+        try {
+            if (holdProgress > 0f) {
+                drawHoldProgressRing(canvas, holdProgress, scale)
+            }
+            when (cursorShape) {
+                CursorShape.ARROW -> drawArrowCursor(canvas, scale)
+                CursorShape.HAND_POINTER -> drawHandPointerCursor(canvas, scale)
+                CursorShape.HAND_GRAB -> drawHandGrabCursor(canvas, scale)
+                CursorShape.FREE_TRANSFORM -> drawFreeTransformCursor(canvas, scale)
+                CursorShape.TEXT_IBEAM -> drawTextIBeamCursor(canvas, scale)
+                CursorShape.SCROLL_BADGE -> drawScrollBadgeCursor(canvas, scale)
+            }
+        } finally {
+            canvas.restore()
+        }
     }
 
-    drawShadowedLiquidPath(
-        path = path,
-        s = s,
-        gradStart = Offset(-7f * s, -7f * s),
-        gradEnd = Offset(8f * s, 8f * s),
-        accentTint = GlassPalette.PrismCyan.copy(alpha = 0.92f)
-    )
+    private fun ensureGeometryAndShaders(s: Float) {
+        if (abs(s - cachedScale) < 0.0001f) return
+        cachedScale = s
 
-    // Curled finger ridges.
-    for (fx in listOf(-2.4f, 0.8f, 3.8f)) {
-        drawLine(
-            color = GlassPalette.DeepObsidian.copy(alpha = 0.45f),
-            start = Offset(fx * s, -4.5f * s),
-            end = Offset(fx * s, 1.0f * s),
-            strokeWidth = 1.0f * s,
-            cap = StrokeCap.Round
+        arrowPath.apply {
+            reset()
+            moveTo(0f, 0f)
+            lineTo(0f, 19.5f * s)
+            lineTo(4.9f * s, 14.9f * s)
+            lineTo(8.5f * s, 22.0f * s)
+            lineTo(11.3f * s, 20.6f * s)
+            lineTo(7.7f * s, 13.7f * s)
+            lineTo(14.1f * s, 13.5f * s)
+            close()
+        }
+        arrowGradient = LinearGradient(
+            0f, 0f, 14f * s, 22f * s,
+            COLOR_SPECULAR_TOP, withAlpha(COLOR_PRISM_CYAN, 0.85f),
+            Shader.TileMode.CLAMP
         )
-    }
-}
 
-private fun DrawScope.drawFreeTransformCursor(s: Float) {
-    // 4-way diagonal/cardinal resize & transform reticle centered at (0, 0).
-    val arm = 10.5f * s
-    val head = 3.8f * s
-    val shadowOffset = Offset(1.0f * s, 1.8f * s)
-
-    // Dark drop shadow cross.
-    drawTransformCross(offset = shadowOffset, arm = arm, head = head, color = Color(0xAA02060D), stroke = 4.0f * s)
-    // Dark outline for high contrast on bright wallpapers/apps.
-    drawTransformCross(offset = Offset.Zero, arm = arm, head = head, color = Color(0xDD041020), stroke = 3.6f * s)
-    // Luminous liquid cyan core.
-    drawTransformCross(offset = Offset.Zero, arm = arm, head = head, color = GlassPalette.PrismCyan, stroke = 1.9f * s)
-
-    // Specular diamond center hub.
-    val diamond = Path().apply {
-        moveTo(0f, -3.2f * s)
-        lineTo(3.2f * s, 0f)
-        lineTo(0f, 3.2f * s)
-        lineTo(-3.2f * s, 0f)
-        close()
-    }
-    drawPath(path = diamond, color = Color(0xFF061626))
-    drawPath(path = diamond, color = Color.White, style = Stroke(width = 1.2f * s, join = StrokeJoin.Round))
-}
-
-private fun DrawScope.drawTransformCross(
-    offset: Offset,
-    arm: Float,
-    head: Float,
-    color: Color,
-    stroke: Float
-) {
-    val cx = offset.x
-    val cy = offset.y
-    drawLine(color, Offset(cx - arm, cy), Offset(cx + arm, cy), strokeWidth = stroke, cap = StrokeCap.Round)
-    drawLine(color, Offset(cx, cy - arm), Offset(cx, cy + arm), strokeWidth = stroke, cap = StrokeCap.Round)
-
-    val tips = listOf(
-        Pair(Offset(cx - arm, cy), Pair(Offset(cx - arm + head, cy - head * 0.7f), Offset(cx - arm + head, cy + head * 0.7f))),
-        Pair(Offset(cx + arm, cy), Pair(Offset(cx + arm - head, cy - head * 0.7f), Offset(cx + arm - head, cy + head * 0.7f))),
-        Pair(Offset(cx, cy - arm), Pair(Offset(cx - head * 0.7f, cy - arm + head), Offset(cx + head * 0.7f, cy - arm + head))),
-        Pair(Offset(cx, cy + arm), Pair(Offset(cx - head * 0.7f, cy + arm - head), Offset(cx + head * 0.7f, cy + arm - head)))
-    )
-    for ((tip, wings) in tips) {
-        drawLine(color, tip, wings.first, strokeWidth = stroke, cap = StrokeCap.Round)
-        drawLine(color, tip, wings.second, strokeWidth = stroke, cap = StrokeCap.Round)
-    }
-}
-
-private fun DrawScope.drawTextIBeamCursor(s: Float) {
-    val halfH = 10.5f * s
-    val serif = 3.8f * s
-
-    fun drawBeam(dx: Float, dy: Float, color: Color, width: Float) {
-        drawLine(color, Offset(dx, -halfH + dy), Offset(dx, halfH + dy), width, StrokeCap.Round)
-        drawLine(color, Offset(-serif + dx, -halfH + dy), Offset(serif + dx, -halfH + dy), width, StrokeCap.Round)
-        drawLine(color, Offset(-serif + dx, halfH + dy), Offset(serif + dx, halfH + dy), width, StrokeCap.Round)
-    }
-
-    drawBeam(1.0f * s, 1.8f * s, Color(0x9902060D), 3.6f * s)
-    drawBeam(0f, 0f, Color(0xDD041020), 3.2f * s)
-    drawBeam(0f, 0f, Color(0xFFF6FCFF), 1.5f * s)
-}
-
-private fun DrawScope.drawScrollBadgeCursor(s: Float) {
-    val width = 16f * s
-    val height = 28f * s
-    val topLeft = Offset(-width * 0.5f, -height * 0.5f)
-    val radius = CornerRadius(width * 0.5f, width * 0.5f)
-
-    // Drop shadow pill.
-    drawRoundRect(
-        color = Color(0x9902060D),
-        topLeft = Offset(topLeft.x + 1.4f * s, topLeft.y + 2.4f * s),
-        size = Size(width, height),
-        cornerRadius = radius
-    )
-    // Frosted glass pill body.
-    drawRoundRect(
-        brush = Brush.verticalGradient(
-            colors = listOf(Color(0xE6142B47), Color(0xD6081524)),
-            startY = topLeft.y,
-            endY = topLeft.y + height
-        ),
-        topLeft = topLeft,
-        size = Size(width, height),
-        cornerRadius = radius
-    )
-    // Liquid highlight rim.
-    drawRoundRect(
-        brush = Brush.verticalGradient(
-            colors = listOf(GlassPalette.GlassBorderHighlight, GlassPalette.PrismCyan),
-            startY = topLeft.y,
-            endY = topLeft.y + height
-        ),
-        topLeft = topLeft,
-        size = Size(width, height),
-        cornerRadius = radius,
-        style = Stroke(width = 1.4f * s)
-    )
-
-    // Up chevron.
-    val up = Path().apply {
-        moveTo(-3.8f * s, -5.0f * s)
-        lineTo(0f, -9.0f * s)
-        lineTo(3.8f * s, -5.0f * s)
-    }
-    drawPath(up, Color.White, style = Stroke(width = 1.6f * s, cap = StrokeCap.Round, join = StrokeJoin.Round))
-
-    // Center bead.
-    drawCircle(color = GlassPalette.PrismCyan, radius = 2.1f * s, center = Offset.Zero)
-
-    // Down chevron.
-    val down = Path().apply {
-        moveTo(-3.8f * s, 5.0f * s)
-        lineTo(0f, 9.0f * s)
-        lineTo(3.8f * s, 5.0f * s)
-    }
-    drawPath(down, Color.White, style = Stroke(width = 1.6f * s, cap = StrokeCap.Round, join = StrokeJoin.Round))
-}
-
-private fun DrawScope.drawShadowedLiquidPath(
-    path: Path,
-    s: Float,
-    gradStart: Offset = Offset.Zero,
-    gradEnd: Offset = Offset(12f * s, 20f * s),
-    accentTint: Color = GlassPalette.PrismCyan.copy(alpha = 0.85f)
-) {
-    withTransform({
-        translate(left = 1.2f * s, top = 2.2f * s)
-    }) {
-        drawPath(path = path, color = Color(0x8802060D))
-    }
-
-    drawPath(
-        path = path,
-        brush = Brush.linearGradient(
-            colors = listOf(Color(0xFFF7FDFF), accentTint),
-            start = gradStart,
-            end = gradEnd
+        // Hotspot at index fingertip (0, 0).
+        handPointerPath.apply {
+            reset()
+            moveTo(0f, 0f)
+            lineTo(-2.1f * s, 2.0f * s)
+            lineTo(-2.1f * s, 11.2f * s)
+            lineTo(-5.0f * s, 9.6f * s)
+            lineTo(-6.8f * s, 11.6f * s)
+            lineTo(-1.8f * s, 19.0f * s)
+            lineTo(6.8f * s, 19.0f * s)
+            lineTo(8.6f * s, 13.2f * s)
+            lineTo(8.6f * s, 8.6f * s)
+            lineTo(6.6f * s, 7.6f * s)
+            lineTo(6.6f * s, 9.6f * s)
+            lineTo(4.6f * s, 7.4f * s)
+            lineTo(4.6f * s, 9.2f * s)
+            lineTo(2.4f * s, 6.8f * s)
+            lineTo(2.2f * s, 2.0f * s)
+            close()
+        }
+        handPointerGradient = LinearGradient(
+            0f, 0f, 9f * s, 19f * s,
+            COLOR_SPECULAR_TOP, withAlpha(COLOR_PRISM_CYAN, 0.85f),
+            Shader.TileMode.CLAMP
         )
-    )
 
-    drawPath(
-        path = path,
-        color = Color(0xE0041224),
-        style = Stroke(width = 1.45f * s, join = StrokeJoin.Round)
-    )
+        // Centered gripping fist around hotspot (0, 0).
+        handGrabPath.apply {
+            reset()
+            moveTo(-7.2f * s, -2.5f * s)
+            lineTo(-5.0f * s, -5.8f * s)
+            lineTo(-2.4f * s, -5.8f * s)
+            lineTo(-2.2f * s, -7.2f * s)
+            lineTo(0.8f * s, -7.2f * s)
+            lineTo(1.2f * s, -6.2f * s)
+            lineTo(4.0f * s, -6.2f * s)
+            lineTo(4.4f * s, -4.4f * s)
+            lineTo(7.2f * s, -4.4f * s)
+            lineTo(7.8f * s, 2.6f * s)
+            lineTo(5.6f * s, 8.2f * s)
+            lineTo(-3.4f * s, 8.2f * s)
+            lineTo(-7.4f * s, 2.4f * s)
+            close()
+        }
+        handGrabGradient = LinearGradient(
+            -7f * s, -7f * s, 8f * s, 8f * s,
+            COLOR_SPECULAR_TOP, withAlpha(COLOR_PRISM_CYAN, 0.92f),
+            Shader.TileMode.CLAMP
+        )
+
+        diamondPath.apply {
+            reset()
+            moveTo(0f, -3.2f * s)
+            lineTo(3.2f * s, 0f)
+            lineTo(0f, 3.2f * s)
+            lineTo(-3.2f * s, 0f)
+            close()
+        }
+
+        val badgeWidth = 16f * s
+        val badgeHeight = 28f * s
+        val left = -badgeWidth * 0.5f
+        val top = -badgeHeight * 0.5f
+        scrollRectF.set(left, top, left + badgeWidth, top + badgeHeight)
+        scrollShadowRectF.set(
+            left + 1.4f * s,
+            top + 2.4f * s,
+            left + badgeWidth + 1.4f * s,
+            top + badgeHeight + 2.4f * s
+        )
+        scrollBodyGradient = LinearGradient(
+            0f, top, 0f, top + badgeHeight,
+            COLOR_SCROLL_BODY_TOP, COLOR_SCROLL_BODY_BOTTOM,
+            Shader.TileMode.CLAMP
+        )
+        scrollRimGradient = LinearGradient(
+            0f, top, 0f, top + badgeHeight,
+            COLOR_GLASS_BORDER_HIGHLIGHT, COLOR_PRISM_CYAN,
+            Shader.TileMode.CLAMP
+        )
+        scrollUpPath.apply {
+            reset()
+            moveTo(-3.8f * s, -5.0f * s)
+            lineTo(0f, -9.0f * s)
+            lineTo(3.8f * s, -5.0f * s)
+        }
+        scrollDownPath.apply {
+            reset()
+            moveTo(-3.8f * s, 5.0f * s)
+            lineTo(0f, 9.0f * s)
+            lineTo(3.8f * s, 5.0f * s)
+        }
+
+        val holdRadius = 19f * s
+        holdRectF.set(-holdRadius, -holdRadius, holdRadius, holdRadius)
+    }
+
+    private fun drawClickRipple(
+        canvas: Canvas,
+        originX: Float,
+        originY: Float,
+        progress: Float,
+        scale: Float
+    ) {
+        val alpha = (1f - progress).coerceIn(0f, 1f)
+        val outerRadius = (6f + 22f * progress) * scale
+        val innerRadius = (3f + 13f * progress) * scale
+
+        fillPaint.shader = null
+        fillPaint.color = withAlpha(COLOR_PRISM_CYAN, alpha * 0.22f)
+        canvas.drawCircle(originX, originY, outerRadius, fillPaint)
+
+        strokePaint.shader = null
+        strokePaint.strokeCap = Paint.Cap.BUTT
+        strokePaint.strokeJoin = Paint.Join.MITER
+        strokePaint.color = withAlpha(COLOR_GLASS_BORDER_HIGHLIGHT, alpha * 0.85f)
+        strokePaint.strokeWidth = (1.6f * scale) * (1f - 0.4f * progress)
+        canvas.drawCircle(originX, originY, outerRadius, strokePaint)
+
+        strokePaint.color = withAlpha(COLOR_PRISM_CYAN, alpha * 0.65f)
+        strokePaint.strokeWidth = 1.1f * scale
+        canvas.drawCircle(originX, originY, innerRadius, strokePaint)
+    }
+
+    private fun drawHoldProgressRing(canvas: Canvas, progress: Float, scale: Float) {
+        val radius = 19f * scale
+        val strokeWidth = 3.2f * scale
+
+        fillPaint.shader = null
+        fillPaint.color = withAlpha(COLOR_DEEP_OBSIDIAN, 0.32f + 0.18f * progress)
+        canvas.drawCircle(0f, 0f, radius + 3f * scale, fillPaint)
+
+        strokePaint.shader = null
+        strokePaint.strokeCap = Paint.Cap.BUTT
+        strokePaint.strokeJoin = Paint.Join.MITER
+        strokePaint.color = COLOR_GLASS_BORDER_SUBTLE
+        strokePaint.strokeWidth = strokeWidth
+        canvas.drawCircle(0f, 0f, radius, strokePaint)
+
+        val sweepAngle = 360f * progress
+        strokePaint.shader = holdSweepGradient
+        strokePaint.color = Color.WHITE
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        strokePaint.strokeWidth = strokeWidth
+        canvas.drawArc(holdRectF, -90f, sweepAngle, false, strokePaint)
+        strokePaint.shader = null
+
+        val angleRad = (-90.0 + sweepAngle) * (PI / 180.0)
+        val tipX = (cos(angleRad) * radius).toFloat()
+        val tipY = (sin(angleRad) * radius).toFloat()
+        fillPaint.shader = null
+        fillPaint.color = withAlpha(Color.WHITE, 0.95f)
+        canvas.drawCircle(tipX, tipY, 2.6f * scale, fillPaint)
+    }
+
+    private fun drawArrowCursor(canvas: Canvas, s: Float) {
+        drawShadowedLiquidPath(canvas, arrowPath, arrowGradient, s)
+
+        // Specular edge glint on top-left spine.
+        strokePaint.shader = null
+        strokePaint.color = withAlpha(Color.WHITE, 0.9f)
+        strokePaint.strokeWidth = 1.0f * s
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        canvas.drawLine(1.0f * s, 2.2f * s, 1.0f * s, 15.8f * s, strokePaint)
+    }
+
+    private fun drawHandPointerCursor(canvas: Canvas, s: Float) {
+        drawShadowedLiquidPath(canvas, handPointerPath, handPointerGradient, s)
+
+        strokePaint.shader = null
+        strokePaint.color = withAlpha(COLOR_DEEP_OBSIDIAN, 0.35f)
+        strokePaint.strokeWidth = 0.9f * s
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        canvas.drawLine(2.3f * s, 9.6f * s, 2.3f * s, 13.0f * s, strokePaint)
+        canvas.drawLine(4.5f * s, 10.0f * s, 4.5f * s, 13.2f * s, strokePaint)
+    }
+
+    private fun drawHandGrabCursor(canvas: Canvas, s: Float) {
+        drawShadowedLiquidPath(canvas, handGrabPath, handGrabGradient, s)
+
+        strokePaint.shader = null
+        strokePaint.color = withAlpha(COLOR_DEEP_OBSIDIAN, 0.45f)
+        strokePaint.strokeWidth = 1.0f * s
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        canvas.drawLine(-2.4f * s, -4.5f * s, -2.4f * s, 1.0f * s, strokePaint)
+        canvas.drawLine(0.8f * s, -4.5f * s, 0.8f * s, 1.0f * s, strokePaint)
+        canvas.drawLine(3.8f * s, -4.5f * s, 3.8f * s, 1.0f * s, strokePaint)
+    }
+
+    private fun drawFreeTransformCursor(canvas: Canvas, s: Float) {
+        val arm = 10.5f * s
+        val head = 3.8f * s
+
+        drawTransformCross(canvas, 1.0f * s, 1.8f * s, arm, head, COLOR_TRANSFORM_SHADOW, 4.0f * s)
+        drawTransformCross(canvas, 0f, 0f, arm, head, COLOR_OUTLINE_DARK, 3.6f * s)
+        drawTransformCross(canvas, 0f, 0f, arm, head, COLOR_PRISM_CYAN, 1.9f * s)
+
+        fillPaint.shader = null
+        fillPaint.color = COLOR_DIAMOND_HUB
+        canvas.drawPath(diamondPath, fillPaint)
+
+        strokePaint.shader = null
+        strokePaint.color = Color.WHITE
+        strokePaint.strokeWidth = 1.2f * s
+        strokePaint.strokeCap = Paint.Cap.BUTT
+        strokePaint.strokeJoin = Paint.Join.ROUND
+        canvas.drawPath(diamondPath, strokePaint)
+    }
+
+    private fun drawTransformCross(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        arm: Float,
+        head: Float,
+        color: Int,
+        stroke: Float
+    ) {
+        strokePaint.shader = null
+        strokePaint.color = color
+        strokePaint.strokeWidth = stroke
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        strokePaint.strokeJoin = Paint.Join.ROUND
+
+        val wing = head * 0.7f
+        canvas.drawLine(cx - arm, cy, cx + arm, cy, strokePaint)
+        canvas.drawLine(cx, cy - arm, cx, cy + arm, strokePaint)
+
+        canvas.drawLine(cx - arm, cy, cx - arm + head, cy - wing, strokePaint)
+        canvas.drawLine(cx - arm, cy, cx - arm + head, cy + wing, strokePaint)
+        canvas.drawLine(cx + arm, cy, cx + arm - head, cy - wing, strokePaint)
+        canvas.drawLine(cx + arm, cy, cx + arm - head, cy + wing, strokePaint)
+        canvas.drawLine(cx, cy - arm, cx - wing, cy - arm + head, strokePaint)
+        canvas.drawLine(cx, cy - arm, cx + wing, cy - arm + head, strokePaint)
+        canvas.drawLine(cx, cy + arm, cx - wing, cy + arm - head, strokePaint)
+        canvas.drawLine(cx, cy + arm, cx + wing, cy + arm - head, strokePaint)
+    }
+
+    private fun drawTextIBeamCursor(canvas: Canvas, s: Float) {
+        val halfH = 10.5f * s
+        val serif = 3.8f * s
+
+        drawBeam(canvas, 1.0f * s, 1.8f * s, halfH, serif, COLOR_BEAM_SHADOW, 3.6f * s)
+        drawBeam(canvas, 0f, 0f, halfH, serif, COLOR_OUTLINE_DARK, 3.2f * s)
+        drawBeam(canvas, 0f, 0f, halfH, serif, COLOR_BEAM_CORE, 1.5f * s)
+    }
+
+    private fun drawBeam(
+        canvas: Canvas,
+        dx: Float,
+        dy: Float,
+        halfH: Float,
+        serif: Float,
+        color: Int,
+        width: Float
+    ) {
+        strokePaint.shader = null
+        strokePaint.color = color
+        strokePaint.strokeWidth = width
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        canvas.drawLine(dx, -halfH + dy, dx, halfH + dy, strokePaint)
+        canvas.drawLine(-serif + dx, -halfH + dy, serif + dx, -halfH + dy, strokePaint)
+        canvas.drawLine(-serif + dx, halfH + dy, serif + dx, halfH + dy, strokePaint)
+    }
+
+    private fun drawScrollBadgeCursor(canvas: Canvas, s: Float) {
+        val cornerRadius = 8f * s
+
+        // Drop shadow pill.
+        fillPaint.shader = null
+        fillPaint.color = COLOR_BEAM_SHADOW
+        canvas.drawRoundRect(scrollShadowRectF, cornerRadius, cornerRadius, fillPaint)
+
+        // Frosted glass pill body.
+        fillPaint.shader = scrollBodyGradient
+        fillPaint.color = Color.WHITE
+        canvas.drawRoundRect(scrollRectF, cornerRadius, cornerRadius, fillPaint)
+        fillPaint.shader = null
+
+        // Liquid specular rim highlight.
+        strokePaint.shader = scrollRimGradient
+        strokePaint.color = Color.WHITE
+        strokePaint.strokeWidth = 1.4f * s
+        strokePaint.strokeCap = Paint.Cap.BUTT
+        strokePaint.strokeJoin = Paint.Join.ROUND
+        canvas.drawRoundRect(scrollRectF, cornerRadius, cornerRadius, strokePaint)
+        strokePaint.shader = null
+
+        // Up chevron.
+        strokePaint.color = Color.WHITE
+        strokePaint.strokeWidth = 1.6f * s
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        strokePaint.strokeJoin = Paint.Join.ROUND
+        canvas.drawPath(scrollUpPath, strokePaint)
+
+        // Center bead.
+        fillPaint.shader = null
+        fillPaint.color = COLOR_PRISM_CYAN
+        canvas.drawCircle(0f, 0f, 2.1f * s, fillPaint)
+
+        // Down chevron.
+        canvas.drawPath(scrollDownPath, strokePaint)
+    }
+
+    private fun drawShadowedLiquidPath(
+        canvas: Canvas,
+        path: Path,
+        gradient: LinearGradient?,
+        s: Float
+    ) {
+        canvas.save()
+        canvas.translate(1.2f * s, 2.2f * s)
+        fillPaint.shader = null
+        fillPaint.color = COLOR_PATH_SHADOW
+        canvas.drawPath(path, fillPaint)
+        canvas.restore()
+
+        fillPaint.shader = gradient
+        fillPaint.color = Color.WHITE
+        canvas.drawPath(path, fillPaint)
+        fillPaint.shader = null
+
+        strokePaint.shader = null
+        strokePaint.color = COLOR_PATH_OUTLINE
+        strokePaint.strokeWidth = 1.45f * s
+        strokePaint.strokeCap = Paint.Cap.BUTT
+        strokePaint.strokeJoin = Paint.Join.ROUND
+        canvas.drawPath(path, strokePaint)
+    }
+
+    private companion object {
+        const val CLICK_RIPPLE_DURATION_MS = 300L
+        val FAST_OUT_SLOW_IN = PathInterpolator(0.4f, 0f, 0.2f, 1f)
+
+        // Mirrors GlassPalette values without depending on Jetpack Compose Color.
+        val COLOR_DEEP_OBSIDIAN = 0xFF070C17.toInt()
+        val COLOR_GLASS_BORDER_HIGHLIGHT = 0x99DDF4FF.toInt()
+        val COLOR_GLASS_BORDER_SUBTLE = 0x38A7DCFF.toInt()
+        val COLOR_PRISM_CYAN = 0xFF72E8FF.toInt()
+        val COLOR_PRISM_BLUE = 0xFF7AA7FF.toInt()
+        val COLOR_PRISM_VIOLET = 0xFFA78BFA.toInt()
+
+        val COLOR_SPECULAR_TOP = 0xFFF7FDFF.toInt()
+        val COLOR_PATH_SHADOW = 0x8802060D.toInt()
+        val COLOR_PATH_OUTLINE = 0xE0041224.toInt()
+        val COLOR_TRANSFORM_SHADOW = 0xAA02060D.toInt()
+        val COLOR_OUTLINE_DARK = 0xDD041020.toInt()
+        val COLOR_DIAMOND_HUB = 0xFF061626.toInt()
+        val COLOR_BEAM_SHADOW = 0x9902060D.toInt()
+        val COLOR_BEAM_CORE = 0xFFF6FCFF.toInt()
+        val COLOR_SCROLL_BODY_TOP = 0xE6142B47.toInt()
+        val COLOR_SCROLL_BODY_BOTTOM = 0xD6081524.toInt()
+
+        val HOLD_SWEEP_COLORS = intArrayOf(
+            COLOR_PRISM_CYAN,
+            COLOR_PRISM_BLUE,
+            COLOR_PRISM_VIOLET,
+            COLOR_PRISM_CYAN
+        )
+
+        fun withAlpha(color: Int, alpha: Float): Int {
+            val a = (alpha.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            return (color and 0x00FFFFFF) or (a shl 24)
+        }
+    }
 }

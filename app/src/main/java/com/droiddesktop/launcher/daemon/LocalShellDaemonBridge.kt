@@ -367,6 +367,9 @@ class LocalShellDaemonBridge(private val context: Context) {
         var pairingRequired = false
         var adbConnected = false
 
+        // AbsAdbConnectionManager.connect() returns false if already connected.
+        runCatching { adbManager.disconnect() }
+
         val explicitPort = connectPort?.takeIf { it in 1..65535 }
         if (explicitPort != null) {
             val targetHost = connectHost?.trim()?.takeIf { it.isNotEmpty() } ?: LOOPBACK_HOST
@@ -381,6 +384,7 @@ class LocalShellDaemonBridge(private val context: Context) {
         if (!adbConnected && !pairingRequired) {
             val discovered = discovery.connectEndpoint.value
             if (discovered != null && discovered.port in 1..65535) {
+                runCatching { adbManager.disconnect() }
                 adbConnected = runCatching {
                     adbManager.connect(discovered.host, discovered.port)
                 }.onFailure { err ->
@@ -391,6 +395,7 @@ class LocalShellDaemonBridge(private val context: Context) {
         }
 
         if (!adbConnected && !pairingRequired) {
+            runCatching { adbManager.disconnect() }
             adbConnected = runCatching {
                 adbManager.autoConnect(appContext, AUTO_CONNECT_TIMEOUT_MS)
             }.onFailure { err ->
@@ -430,30 +435,35 @@ class LocalShellDaemonBridge(private val context: Context) {
         _statusMessage.value = "Menjalankan daemon lokal di port $port..."
         val escapedApk = escapeShellSingleQuoted(apkPath)
         val escapedToken = escapeShellSingleQuoted(token)
-        val bootstrapCmd = buildString {
-            append("if [ -f $PID_FILE_PATH ]; then kill \$(cat $PID_FILE_PATH) 2>/dev/null || true; rm -f $PID_FILE_PATH; fi; ")
-            append("CLASSPATH='$escapedApk' nohup app_process /system/bin ")
+        val bootstrapScript = buildString {
+            append("if [ -f $PID_FILE_PATH ]; then kill \$(cat $PID_FILE_PATH) 2>/dev/null || true; rm -f $PID_FILE_PATH; fi\n")
+            append("(trap '' HUP; CLASSPATH='$escapedApk' app_process /system/bin --nice-name=droiddesktop_daemon ")
             append(DAEMON_MAIN_CLASS)
             append(" --port $port --token '$escapedToken' ")
-            append(">/dev/null 2>&1 </dev/null & echo \$! > $PID_FILE_PATH; sleep 0.25")
+            append("</dev/null >$LOG_FILE_PATH 2>&1 & echo \$! > $PID_FILE_PATH)\n")
+            append("sleep 0.4\n")
+            append("echo $BOOTSTRAP_SENTINEL")
         }
 
+        // Never abort before polling: Android 14 adbd / libadb may close the stream early even after launch.
         val bootstrapError = runCatching {
-            adbManager.runShellCommand(bootstrapCmd, BOOTSTRAP_SHELL_TIMEOUT_MS)
+            adbManager.runInteractiveShellScript(
+                script = bootstrapScript,
+                sentinel = BOOTSTRAP_SENTINEL,
+                timeoutMs = BOOTSTRAP_SHELL_TIMEOUT_MS
+            )
             null
-        }.getOrElse { it }
-
-        if (bootstrapError != null) {
-            Log.w(TAG, "Failed to launch daemon via ADB shell", bootstrapError)
-            runCatching { adbManager.disconnect() }
-            val msg = "Gagal menjalankan daemon: ${bootstrapError.message ?: bootstrapError.javaClass.simpleName}"
-            _connectionState.value = DaemonConnectionState.ERROR
-            _statusMessage.value = msg
-            postCallback(onComplete, false, msg)
-            return
+        }.getOrElse { err ->
+            Log.w(TAG, "Transient error during ADB daemon bootstrap shell", err)
+            err
         }
 
         val connected = pollAndConnectDaemon(port, token, DAEMON_POLL_TIMEOUT_MS)
+        val logErrorLine = if (!connected && adbManager.isConnected) {
+            readDaemonLogErrorLine()
+        } else {
+            null
+        }
         // Always drop the temporary ADB TLS session once bootstrap attempt completes.
         runCatching { adbManager.disconnect() }
 
@@ -470,11 +480,76 @@ class LocalShellDaemonBridge(private val context: Context) {
             enableFreeformSettings()
             postCallback(onComplete, true, msg)
         } else {
-            val msg = "Daemon gagal merespons di port $port"
+            if (logErrorLine != null) {
+                Log.w(TAG, "Daemon failed to start on port $port; log: $logErrorLine")
+            }
+            val msg = when {
+                logErrorLine != null -> "Daemon gagal start: $logErrorLine"
+                bootstrapError != null && !isStreamClosedMessage(bootstrapError.message) -> {
+                    val detail = (bootstrapError.message ?: bootstrapError.javaClass.simpleName)
+                        .take(MAX_LOG_ERROR_CHARS)
+                    "Daemon gagal di port $port: $detail"
+                }
+                else -> "Daemon gagal merespons di port $port"
+            }
             _connectionState.value = DaemonConnectionState.ERROR
             _statusMessage.value = msg
             postCallback(onComplete, false, msg)
         }
+    }
+
+    private fun readDaemonLogErrorLine(): String? {
+        val tailCmd = "tail -n 12 $LOG_FILE_PATH 2>/dev/null"
+        val rawOutput = runCatching {
+            adbManager.runShellCommand(tailCmd, LOG_READ_TIMEOUT_MS)
+        }.getOrNull().orEmpty().ifBlank {
+            runCatching {
+                adbManager.runInteractiveShellScript(tailCmd, timeoutMs = LOG_READ_TIMEOUT_MS)
+            }.getOrNull().orEmpty()
+        }
+        return extractMeaningfulLogLine(rawOutput)
+    }
+
+    private fun extractMeaningfulLogLine(rawOutput: String): String? {
+        val lines = rawOutput.lineSequence()
+            .map { it.trim() }
+            .filter { line ->
+                line.isNotEmpty() &&
+                    line != "exit" &&
+                    !line.contains("tail -n 12") &&
+                    !line.endsWith(":/ $") &&
+                    !line.endsWith(":/ #") &&
+                    !line.endsWith(":/ $ exit") &&
+                    !line.endsWith(":/ # exit") &&
+                    !isStreamClosedMessage(line) &&
+                    !SHELL_PROMPT_ONLY_REGEX.matches(line)
+            }
+            .toList()
+        if (lines.isEmpty()) return null
+        val preferred = lines.lastOrNull { line ->
+            line.contains("exception", ignoreCase = true) ||
+                line.contains("error", ignoreCase = true) ||
+                line.contains("failed", ignoreCase = true) ||
+                line.contains("unable", ignoreCase = true) ||
+                line.contains("permission", ignoreCase = true) ||
+                line.contains("denied", ignoreCase = true) ||
+                line.contains("killed", ignoreCase = true) ||
+                line.contains("fatal", ignoreCase = true) ||
+                line.contains("not found", ignoreCase = true) ||
+                line.contains("caused by", ignoreCase = true) ||
+                line.contains("usage:", ignoreCase = true)
+        } ?: lines.last()
+        return if (preferred.length > MAX_LOG_ERROR_CHARS) {
+            preferred.take(MAX_LOG_ERROR_CHARS - 3) + "..."
+        } else {
+            preferred
+        }
+    }
+
+    private fun isStreamClosedMessage(message: String?): Boolean {
+        val trimmed = message?.trim().orEmpty()
+        return trimmed.equals("stream closed.", ignoreCase = true) ||
+            trimmed.equals("stream closed", ignoreCase = true)
     }
 
     private fun pollAndConnectDaemon(port: Int, token: String, timeoutMs: Long): Boolean {
@@ -716,17 +791,22 @@ class LocalShellDaemonBridge(private val context: Context) {
         private const val PORT_RANGE_START = 38411
         private const val PORT_RANGE_END = 48411
         private const val PID_FILE_PATH = "/data/local/tmp/droiddesktop_daemon.pid"
+        private const val LOG_FILE_PATH = "/data/local/tmp/droiddesktop_daemon.log"
+        private const val BOOTSTRAP_SENTINEL = "DD_BOOT_DONE"
         private const val DAEMON_MAIN_CLASS = "com.droiddesktop.launcher.daemon.DroidDesktopDaemonMain"
 
         private const val AUTO_CONNECT_TIMEOUT_MS = 6000L
         private const val BOOTSTRAP_SHELL_TIMEOUT_MS = 6000L
-        private const val DAEMON_POLL_TIMEOUT_MS = 3500L
+        private const val DAEMON_POLL_TIMEOUT_MS = 5000L
         private const val DAEMON_POLL_INTERVAL_MS = 150L
+        private const val LOG_READ_TIMEOUT_MS = 2000L
+        private const val MAX_LOG_ERROR_CHARS = 90
         private const val LOOPBACK_CONNECT_TIMEOUT_MS = 1000
         private const val HANDSHAKE_READ_TIMEOUT_MS = 3000
         private const val COMMAND_READ_TIMEOUT_MS = 5000
         private const val SOCKET_CONNECT_FUTURE_TIMEOUT_MS = 4500L
 
         private val HEX_DIGITS = "0123456789abcdef".toCharArray()
+        private val SHELL_PROMPT_ONLY_REGEX = Regex("^\\S+\\s*[$#]$")
     }
 }

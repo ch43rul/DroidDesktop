@@ -478,4 +478,32 @@ class XfceTrackpadEngineTest {
             register(OverlayHitTarget("taskbar:start", PixelRect(0, 1000, 120, 1080), zLayer = 3))
         }.hitTest(50f, 1040f))
     }
+
+    @Test
+    fun inputBridge_syncCursorPositionUpdatesCoordsWithoutShowingCursorAndIgnoresInvalidValues() {
+        val bridge = InputInjectionBridge(hitTestRegistry = OverlayHitTestRegistry())
+        assertEquals(0f, bridge.cursorUiState.value.x, 0.001f)
+        assertEquals(0f, bridge.cursorUiState.value.y, 0.001f)
+        assertFalse(bridge.cursorUiState.value.visible)
+
+        bridge.syncCursorPosition(540f, 1200f)
+        assertEquals(540f, bridge.cursorUiState.value.x, 0.001f)
+        assertEquals(1200f, bridge.cursorUiState.value.y, 0.001f)
+        assertFalse(bridge.cursorUiState.value.visible)
+
+        bridge.syncCursorPosition(Float.NaN, 100f)
+        assertEquals(540f, bridge.cursorUiState.value.x, 0.001f)
+        assertEquals(1200f, bridge.cursorUiState.value.y, 0.001f)
+        assertFalse(bridge.cursorUiState.value.visible)
+
+        bridge.syncCursorPosition(200f, Float.POSITIVE_INFINITY)
+        assertEquals(540f, bridge.cursorUiState.value.x, 0.001f)
+        assertEquals(1200f, bridge.cursorUiState.value.y, 0.001f)
+        assertFalse(bridge.cursorUiState.value.visible)
+
+        bridge.syncCursorPosition(-25f, -10f)
+        assertEquals(0f, bridge.cursorUiState.value.x, 0.001f)
+        assertEquals(0f, bridge.cursorUiState.value.y, 0.001f)
+        assertFalse(bridge.cursorUiState.value.visible)
+    }
 }
