@@ -126,6 +126,7 @@ class DesktopContextMenuBoundsTest {
         val small = computeContextMenuBounds(request, screenW, screenH, density, bottomReservedPx, uiScale = 0.50f)
         val medium = computeContextMenuBounds(request, screenW, screenH, density, bottomReservedPx, uiScale = 0.80f)
         val large = computeContextMenuBounds(request, screenW, screenH, density, bottomReservedPx, uiScale = 1.25f)
+        val maxCompensated = computeContextMenuBounds(request, screenW, screenH, density, bottomReservedPx, uiScale = 3.20f)
 
         assertTrue("Expected width(0.50)=${small.width} < width(0.80)=${medium.width}", small.width < medium.width)
         assertTrue("Expected width(0.80)=${medium.width} < width(1.25)=${large.width}", medium.width < large.width)
@@ -133,9 +134,9 @@ class DesktopContextMenuBoundsTest {
         assertTrue("Expected height(0.80)=${medium.height} < height(1.25)=${large.height}", medium.height < large.height)
 
         val clampedLow = computeContextMenuBounds(request, screenW, screenH, density, bottomReservedPx, uiScale = 0.10f)
-        val clampedHigh = computeContextMenuBounds(request, screenW, screenH, density, bottomReservedPx, uiScale = 3.00f)
+        val clampedHigh = computeContextMenuBounds(request, screenW, screenH, density, bottomReservedPx, uiScale = 5.00f)
         assertEquals(small, clampedLow)
-        assertEquals(large, clampedHigh)
+        assertEquals(maxCompensated, clampedHigh)
     }
 
     @Test

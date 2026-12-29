@@ -117,6 +117,10 @@ class DesktopActivity : ComponentActivity() {
 
         setContent {
             val effectiveUiScale by container.effectiveOverlayUiScale.collectAsState()
+            val currentSettings by container.settingsStore.settingsFlow.collectAsState()
+            androidx.compose.runtime.LaunchedEffect(currentSettings.hideNavBarEnabled) {
+                applySystemNavigationBarVisibility(currentSettings.hideNavBarEnabled)
+            }
             DroidDesktopTheme(uiScale = effectiveUiScale) {
                 Box(
                     modifier = Modifier
@@ -146,15 +150,26 @@ class DesktopActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         configureTranslucentSystemBars()
+        applySystemNavigationBarVisibility(container.settingsStore.settingsFlow.value.hideNavBarEnabled)
         container.setActivityResumed(true)
         container.daemonBridge.start()
         container.daemonBridge.refreshDeveloperModeStatus()
+        if (!container.daemonBridge.isReady) {
+            container.daemonBridge.discovery.startDiscovery()
+        }
         container.otgDeviceMonitor.start()
         container.sensorTiltTracker.start()
         container.attachOverlaysIfPermitted(getSystemService(WindowManager::class.java))
         pushCurrentDisplayMetrics()
         if (container.daemonBridge.isReady && container.settingsStore.settingsFlow.value.silentKeyboardEnabled) {
             container.applyNullImeIfPossible()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && container.settingsStore.settingsFlow.value.hideNavBarEnabled) {
+            applySystemNavigationBarVisibility(true)
         }
     }
 
@@ -225,6 +240,25 @@ class DesktopActivity : ComponentActivity() {
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.isAppearanceLightStatusBars = false
         controller.isAppearanceLightNavigationBars = false
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+
+    private fun applySystemNavigationBarVisibility(hidden: Boolean) {
+        DisplayInsetsReader.ignoreHiddenNavBar = hidden
+        DisplayInsetsReader.clearCache()
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (hidden) {
+            controller.hide(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+        } else {
+            controller.show(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+        }
+        window.decorView.post {
+            window.decorView.requestApplyInsets()
+            pushCurrentDisplayMetrics()
+        }
     }
 
     companion object {

@@ -50,7 +50,9 @@ data class DroidDesktopSettings(
     val setupWizardDismissed: Boolean = false,
     val uiScalePercent: Int = SettingsStore.DEFAULT_UI_SCALE_PERCENT,
     val silentKeyboardEnabled: Boolean = true,
-    val appDpiScalingEnabled: Boolean = false
+    val appDpiScalingEnabled: Boolean = false,
+    val appScalePreset: String = com.droiddesktop.launcher.daemon.AppScalePreset.OFF.name,
+    val hideNavBarEnabled: Boolean = false
 ) {
     val uiScale: Float
         get() = uiScalePercent.coerceIn(
@@ -201,6 +203,17 @@ class SettingsStore(
         update { prefs -> prefs[Keys.APP_DPI_SCALING_ENABLED] = enabled }
     }
 
+    fun setAppScalePreset(preset: com.droiddesktop.launcher.daemon.AppScalePreset) {
+        update { prefs ->
+            prefs[Keys.APP_SCALE_PRESET] = preset.name
+            prefs[Keys.APP_DPI_SCALING_ENABLED] = preset != com.droiddesktop.launcher.daemon.AppScalePreset.OFF
+        }
+    }
+
+    fun setHideNavBarEnabled(enabled: Boolean) {
+        update { prefs -> prefs[Keys.HIDE_NAV_BAR_ENABLED] = enabled }
+    }
+
     private fun update(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
         scope.launch {
             dataStore.edit { prefs -> block(prefs) }
@@ -211,6 +224,9 @@ class SettingsStore(
         val presetName = this[Keys.GLASS_QUALITY_PRESET]
         val layoutName = this[Keys.LAYOUT_MODE]
         val wallpaperName = this[Keys.WALLPAPER_MODE]
+        val appScalePresetName = com.droiddesktop.launcher.daemon.AppScalePreset
+            .fromName(this[Keys.APP_SCALE_PRESET])
+            .name
         return DroidDesktopSettings(
             glassQualityPreset = GlassQualityPreset.entries
                 .firstOrNull { it.name == presetName } ?: GlassQualityPreset.BALANCED,
@@ -238,7 +254,9 @@ class SettingsStore(
             uiScalePercent = (this[Keys.UI_SCALE_PERCENT] ?: DEFAULT_UI_SCALE_PERCENT)
                 .coerceIn(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT),
             silentKeyboardEnabled = this[Keys.SILENT_KEYBOARD_ENABLED] ?: true,
-            appDpiScalingEnabled = this[Keys.APP_DPI_SCALING_ENABLED] ?: false
+            appDpiScalingEnabled = this[Keys.APP_DPI_SCALING_ENABLED] ?: false,
+            appScalePreset = appScalePresetName,
+            hideNavBarEnabled = this[Keys.HIDE_NAV_BAR_ENABLED] ?: false
         )
     }
 
@@ -299,6 +317,8 @@ class SettingsStore(
         val UI_SCALE_PERCENT = intPreferencesKey("ui_scale_percent")
         val SILENT_KEYBOARD_ENABLED = booleanPreferencesKey("silent_keyboard_enabled")
         val APP_DPI_SCALING_ENABLED = booleanPreferencesKey("app_dpi_scaling_enabled")
+        val APP_SCALE_PRESET = stringPreferencesKey("app_scale_preset_v1")
+        val HIDE_NAV_BAR_ENABLED = booleanPreferencesKey("hide_nav_bar_enabled")
     }
 
     companion object {

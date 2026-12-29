@@ -1,6 +1,5 @@
 package com.droiddesktop.launcher.ui
 
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -24,20 +23,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ViewQuilt
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Brightness6
-import androidx.compose.material.icons.rounded.DesktopWindows
-import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Keyboard
-import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Mouse
-import androidx.compose.material.icons.rounded.PhonelinkSetup
-import androidx.compose.material.icons.rounded.TouchApp
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
@@ -69,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droiddesktop.launcher.core.AppContainer
 import com.droiddesktop.launcher.core.SettingsStore
+import com.droiddesktop.launcher.daemon.AppScalePreset
 import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.input.HoverContext
 import com.droiddesktop.launcher.input.OverlayHitTarget
@@ -82,7 +76,7 @@ import kotlin.math.roundToInt
 
 /**
  * Compact Liquid Glass Control Panel anchored bottom-right above the System Tray.
- * Designed as a crisp 4x3 circular quick-toggle grid with 1-word labels and two slim sliders.
+ * Designed as a crisp 3x2 circular quick-toggle grid with 1-word labels and slim sliders.
  */
 @Composable
 fun ControlPanelOverlay(
@@ -95,7 +89,6 @@ fun ControlPanelOverlay(
     val isKeyboardOpen by container.isVirtualKeyboardOpen.collectAsState()
     val daemonState by container.daemonBridge.connectionState.collectAsState()
     val devStatus by container.daemonBridge.developerModeStatus.collectAsState()
-    val otgConnected by container.otgDeviceMonitor.isHardwareMouseConnected.collectAsState()
     val availRamMb by container.memoryGuard.availableRamMb.collectAsState()
     val underPressure by container.memoryGuard.isUnderMemoryPressure.collectAsState()
     val volumeFraction by container.volumeFraction.collectAsState()
@@ -103,18 +96,7 @@ fun ControlPanelOverlay(
     val displaySize by container.currentDisplaySize.collectAsState()
 
     val isDaemonConnected = daemonState == DaemonConnectionState.CONNECTED
-    var isNullImeActive by remember { mutableStateOf(false) }
-    var isDefaultHome by remember { mutableStateOf(false) }
-    LaunchedEffect(daemonState) {
-        val imeActive = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            container.isNullImeActive()
-        }
-        val homeActive = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            container.isDefaultHome()
-        }
-        isNullImeActive = imeActive
-        isDefaultHome = homeActive
-    }
+    val appScalePreset = AppScalePreset.fromName(settings.appScalePreset)
 
     val daemonDotColor = when {
         isDaemonConnected -> GlassPalette.PrismEmerald
@@ -123,8 +105,8 @@ fun ControlPanelOverlay(
     }
 
     val scaledDensity = LocalDensity.current.density
-    val panelWidth = 264f.coerceAtMost((displaySize.first / scaledDensity) * 0.90f).coerceAtLeast(208f).dp
-    val maxHeight = 440f.coerceAtMost((displaySize.second / scaledDensity) * 0.72f).coerceAtLeast(220f).dp
+    val panelWidth = 248f.coerceAtMost((displaySize.first / scaledDensity) * 0.90f).coerceAtLeast(204f).dp
+    val maxHeight = 400f.coerceAtMost((displaySize.second / scaledDensity) * 0.72f).coerceAtLeast(220f).dp
 
     val layoutLabel = when (settings.layoutMode) {
         TilingLayoutMode.ADAPTIVE_MASTER_STACK -> "Split"
@@ -181,7 +163,7 @@ fun ControlPanelOverlay(
                 elevationShadow = true
             )
             .clip(RoundedCornerShape(18.dp))
-            .background(GlassPalette.DeepObsidian.copy(alpha = 0.64f))
+            .background(GlassPalette.DeepObsidian.copy(alpha = 0.68f))
             .onGloballyPositioned { coords ->
                 containerCoords = coords
                 registerContainer(coords)
@@ -243,24 +225,13 @@ fun ControlPanelOverlay(
                 }
             }
 
-            // 4x3 Circular Icon Grid
+            // 3x2 Circular Icon Grid
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                // Row 1: Mouse/OTG, Keyboard, Layout, Glass
+                // Row 1: Keyboard, Layout, App Scale (OFF / 50% / 25% / 15% / 10%)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    CircleControlTile(
-                        icon = if (otgConnected || settings.trackpadEnabled) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
-                        label = if (otgConnected) "OTG" else "Mouse",
-                        active = otgConnected || settings.trackpadEnabled,
-                        accent = if (otgConnected) GlassPalette.PrismEmerald else GlassPalette.PrismViolet,
-                        hitId = "popup:control:mouse",
-                        container = container,
-                        scrollValue = panelScrollState.value,
-                        modifier = Modifier.weight(1f),
-                        onClick = { container.toggleTrackpadMode() }
-                    )
                     CircleControlTile(
                         icon = Icons.Rounded.Keyboard,
                         label = "Keyboard",
@@ -288,71 +259,33 @@ fun ControlPanelOverlay(
                         }
                     )
                     CircleControlTile(
-                        icon = Icons.Rounded.AutoAwesome,
-                        label = glassLabel,
-                        active = true,
-                        accent = if (underPressure) GlassPalette.PrismAmber else GlassPalette.PrismCyan,
-                        hitId = "popup:control:glass",
+                        icon = Icons.Rounded.Apps,
+                        label = appScalePreset.label,
+                        active = appScalePreset != AppScalePreset.OFF,
+                        accent = GlassPalette.PrismCyan,
+                        hitId = "popup:control:app_scale",
                         container = container,
                         scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
-                        onClick = {
-                            val next = when (settings.glassQualityPreset) {
-                                GlassQualityPreset.ULTRA -> GlassQualityPreset.BALANCED
-                                GlassQualityPreset.BALANCED -> GlassQualityPreset.ECO
-                                GlassQualityPreset.ECO -> GlassQualityPreset.ULTRA
-                            }
-                            container.settingsStore.setGlassQualityPreset(next)
-                        }
+                        onClick = { container.cycleAppScalePreset() }
                     )
                 }
 
-                // Row 2: Pairing, Daemon, Silent, Wall
+                // Row 2: Hide Android Nav Bar, Wall, Glass
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     CircleControlTile(
-                        icon = Icons.Rounded.PhonelinkSetup,
-                        label = "Pairing",
-                        active = daemonState == DaemonConnectionState.PAIRING,
-                        accent = GlassPalette.PrismCyan,
-                        hitId = "popup:control:pair",
-                        container = container,
-                        scrollValue = panelScrollState.value,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            container.dismissAllPopups()
-                            container.startBuiltInWirelessPairing(context)
-                        }
-                    )
-                    CircleControlTile(
-                        icon = Icons.Rounded.Bolt,
-                        label = "Daemon",
-                        active = isDaemonConnected || daemonState == DaemonConnectionState.CONNECTING,
-                        accent = if (isDaemonConnected) GlassPalette.PrismEmerald else GlassPalette.PrismCyan,
-                        hitId = "popup:control:daemon",
-                        container = container,
-                        scrollValue = panelScrollState.value,
-                        modifier = Modifier.weight(1f),
-                        onClick = { container.daemonBridge.connectAndBootstrapDaemon() }
-                    )
-                    CircleControlTile(
-                        icon = Icons.Rounded.KeyboardHide,
-                        label = "Silent",
-                        active = isNullImeActive,
+                        icon = if (settings.hideNavBarEnabled) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                        label = if (settings.hideNavBarEnabled) "Nav Off" else "Nav",
+                        active = settings.hideNavBarEnabled,
                         accent = GlassPalette.PrismEmerald,
-                        hitId = "popup:control:silent",
+                        hitId = "popup:control:nav_bar",
                         container = container,
                         scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
-                        onClick = {
-                            if (isDaemonConnected) {
-                                container.setSilentKeyboardEnabled(!isNullImeActive)
-                            } else {
-                                openImeSettings(context)
-                            }
-                        }
+                        onClick = { container.toggleHideNavBar() }
                     )
                     CircleControlTile(
                         icon = Icons.Rounded.Wallpaper,
@@ -375,67 +308,22 @@ fun ControlPanelOverlay(
                             }
                         }
                     )
-                }
-
-                // Row 3: Freeform, Setup, Desktop, Home
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
                     CircleControlTile(
-                        icon = Icons.Rounded.GridView,
-                        label = "Freeform",
-                        active = devStatus.isFreeformReady,
-                        accent = GlassPalette.PrismEmerald,
-                        hitId = "popup:control:freeform",
+                        icon = Icons.Rounded.AutoAwesome,
+                        label = glassLabel,
+                        active = true,
+                        accent = if (underPressure) GlassPalette.PrismAmber else GlassPalette.PrismCyan,
+                        hitId = "popup:control:glass",
                         container = container,
                         scrollValue = panelScrollState.value,
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            if (isDaemonConnected) {
-                                container.daemonBridge.enableFreeformSettings()
-                            } else {
-                                openDeveloperSettings(context)
+                            val next = when (settings.glassQualityPreset) {
+                                GlassQualityPreset.ULTRA -> GlassQualityPreset.BALANCED
+                                GlassQualityPreset.BALANCED -> GlassQualityPreset.ECO
+                                GlassQualityPreset.ECO -> GlassQualityPreset.ULTRA
                             }
-                        }
-                    )
-                    CircleControlTile(
-                        icon = Icons.Rounded.Tune,
-                        label = "Setup",
-                        active = false,
-                        accent = GlassPalette.PrismCyan,
-                        hitId = "popup:control:setup",
-                        container = container,
-                        scrollValue = panelScrollState.value,
-                        modifier = Modifier.weight(1f),
-                        onClick = { container.openSetupWizard() }
-                    )
-                    CircleControlTile(
-                        icon = Icons.Rounded.DesktopWindows,
-                        label = "Desktop",
-                        active = false,
-                        accent = GlassPalette.PrismBlue,
-                        hitId = "popup:control:desktop",
-                        container = container,
-                        scrollValue = panelScrollState.value,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            container.dismissAllPopups()
-                            container.tilingCoordinator.showDesktop()
-                        }
-                    )
-                    CircleControlTile(
-                        icon = Icons.Rounded.Home,
-                        label = "Home",
-                        active = isDefaultHome,
-                        accent = GlassPalette.PrismEmerald,
-                        hitId = "popup:control:home",
-                        container = container,
-                        scrollValue = panelScrollState.value,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            container.onLeavingToHomeSettings()
-                            openHomeSettings(context)
+                            container.settingsStore.setGlassQualityPreset(next)
                         }
                     )
                 }
@@ -486,14 +374,6 @@ fun ControlPanelOverlay(
                     onScalePercentChange = { percent ->
                         container.settingsStore.setUiScalePercent(percent)
                     }
-                )
-                AppDpiToggleRow(
-                    enabled = settings.appDpiScalingEnabled,
-                    daemonConnected = isDaemonConnected,
-                    scalePercent = settings.uiScalePercent,
-                    container = container,
-                    scrollValue = panelScrollState.value,
-                    onToggle = { container.toggleAppDpiScaling() }
                 )
             }
         }
@@ -825,119 +705,6 @@ private fun ScaleSliderRow(
 }
 
 @Composable
-private fun AppDpiToggleRow(
-    enabled: Boolean,
-    daemonConnected: Boolean,
-    scalePercent: Int,
-    container: AppContainer,
-    scrollValue: Int,
-    onToggle: () -> Unit
-) {
-    val hitId = "popup:control:app_dpi"
-    val hitEpoch = LocalHitRefreshEpoch.current
-    val currentOnToggle by rememberUpdatedState(onToggle)
-    var lastCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
-
-    fun registerRow(coords: LayoutCoordinates) {
-        if (!coords.isAttached) return
-        val pos = coords.positionOnScreen()
-        container.hitTestRegistry.register(
-            OverlayHitTarget(
-                id = hitId,
-                rect = PixelRect(
-                    pos.x.roundToInt(),
-                    pos.y.roundToInt(),
-                    (pos.x + coords.size.width).roundToInt(),
-                    (pos.y + coords.size.height).roundToInt()
-                ),
-                zLayer = AppContainer.Z_POPUP + 2,
-                hoverContext = HoverContext.CLICKABLE,
-                onClick = { currentOnToggle() }
-            )
-        )
-    }
-
-    LaunchedEffect(hitEpoch, scrollValue, lastCoords) {
-        lastCoords?.let(::registerRow)
-    }
-
-    DisposableEffect(hitId) {
-        onDispose { container.hitTestRegistry.unregister(hitId) }
-    }
-
-    val accent = if (enabled) GlassPalette.PrismCyan else GlassPalette.TextMuted
-    val badgeText = when {
-        enabled && scalePercent != 100 -> "ON $scalePercent%"
-        enabled -> "ON"
-        else -> "OFF"
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(26.dp)
-            .padding(top = 2.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(
-                if (enabled) GlassPalette.PrismCyan.copy(alpha = 0.16f)
-                else Color.White.copy(alpha = 0.05f)
-            )
-            .border(
-                width = if (enabled) 0.85.dp else 0.55.dp,
-                color = if (enabled) GlassPalette.PrismCyan.copy(alpha = 0.72f)
-                else GlassPalette.GlassBorderSubtle,
-                shape = RoundedCornerShape(8.dp)
-            )
-            .onGloballyPositioned { coords ->
-                lastCoords = coords
-                registerRow(coords)
-            }
-            .clickable { currentOnToggle() }
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.AspectRatio,
-                contentDescription = "Skala App",
-                tint = if (enabled) GlassPalette.PrismCyan else if (daemonConnected) GlassPalette.TextSecondary else GlassPalette.TextMuted,
-                modifier = Modifier.size(13.dp)
-            )
-            Text(
-                text = "Skala App",
-                color = if (enabled) GlassPalette.TextPrimary else GlassPalette.TextSecondary,
-                fontSize = 9.5.sp,
-                fontWeight = if (enabled) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .background(
-                    if (enabled) GlassPalette.PrismCyan.copy(alpha = 0.28f)
-                    else Color.White.copy(alpha = 0.08f)
-                )
-                .padding(horizontal = 6.dp, vertical = 2.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = badgeText,
-                color = accent,
-                fontSize = 8.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1
-            )
-        }
-    }
-}
-
-@Composable
 private fun ScaleStepButton(
     label: String,
     hitId: String,
@@ -995,44 +762,6 @@ private fun ScaleStepButton(
             lineHeight = 11.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1
-        )
-    }
-}
-
-private fun openDeveloperSettings(context: Context) {
-    runCatching {
-        context.startActivity(
-            Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-        )
-    }.onFailure {
-        runCatching {
-            context.startActivity(
-                Intent(Settings.ACTION_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            )
-        }
-    }
-}
-
-private fun openImeSettings(context: Context) {
-    runCatching {
-        context.startActivity(
-            Intent(Settings.ACTION_INPUT_METHOD_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-        )
-    }
-}
-
-private fun openHomeSettings(context: Context) {
-    runCatching {
-        context.startActivity(
-            Intent(Settings.ACTION_HOME_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
         )
     }
 }

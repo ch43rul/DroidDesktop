@@ -124,11 +124,18 @@ class FloatingPairingOverlay(
     @Volatile
     private var visible = false
 
+    @Volatile
+    private var manualMode = false
+
     val isVisible: Boolean
         get() = visible
 
-    fun show(startExpanded: Boolean = false) {
+    val isManualMode: Boolean
+        get() = manualMode
+
+    fun show(startExpanded: Boolean = false, manualMode: Boolean = false) {
         runOnMain {
+            this.manualMode = manualMode
             manualExpandedFlow.value = startExpanded
             if (visible) {
                 val shouldFocus = PairingInputPolicy.shouldBeFocusable(
@@ -315,6 +322,7 @@ class FloatingPairingOverlay(
         composeView = null
         lifecycleOwner = null
         layoutParams = null
+        manualMode = false
         manualExpandedFlow.value = false
         isOverlayFocusable = false
         hasCustomPosition = false

@@ -63,11 +63,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -162,9 +159,8 @@ class FloatingFullKeyboardOverlay(
         )
         val SHELL_BORDER_BRUSH = Brush.verticalGradient(
             colors = listOf(
-                GlassPalette.GlassBorderHighlight,
-                GlassPalette.GlassBorderSubtle,
-                Color(0x2A72E8FF)
+                Color(0x33FFFFFF),
+                Color(0x18FFFFFF)
             )
         )
     }
@@ -1022,24 +1018,6 @@ class FloatingFullKeyboardOverlay(
                 .clip(SHELL_SHAPE)
                 .background(SHELL_BRUSH)
                 .border(width = 1.dp, brush = SHELL_BORDER_BRUSH, shape = SHELL_SHAPE)
-                .drawWithContent {
-                    drawContent()
-                    // Subtle glowing L-shaped corner resize grips at bottom-left and bottom-right.
-                    val len = 18.dp.toPx().coerceAtMost(minOf(size.width, size.height) * 0.25f)
-                    val pad = 2.dp.toPx()
-                    val stroke = 2.2.dp.toPx()
-                    val glow = 4.4.dp.toPx()
-                    val glowColor = Color(0x4472E8FF)
-                    val gripColor = GlassPalette.PrismCyan
-                    drawLine(glowColor, Offset(pad, size.height - pad), Offset(pad + len, size.height - pad), glow, StrokeCap.Round)
-                    drawLine(glowColor, Offset(pad, size.height - pad - len), Offset(pad, size.height - pad), glow, StrokeCap.Round)
-                    drawLine(glowColor, Offset(size.width - pad - len, size.height - pad), Offset(size.width - pad, size.height - pad), glow, StrokeCap.Round)
-                    drawLine(glowColor, Offset(size.width - pad, size.height - pad - len), Offset(size.width - pad, size.height - pad), glow, StrokeCap.Round)
-                    drawLine(gripColor, Offset(pad, size.height - pad), Offset(pad + len, size.height - pad), stroke, StrokeCap.Round)
-                    drawLine(gripColor, Offset(pad, size.height - pad - len), Offset(pad, size.height - pad), stroke, StrokeCap.Round)
-                    drawLine(gripColor, Offset(size.width - pad - len, size.height - pad), Offset(size.width - pad, size.height - pad), stroke, StrokeCap.Round)
-                    drawLine(gripColor, Offset(size.width - pad, size.height - pad - len), Offset(size.width - pad, size.height - pad), stroke, StrokeCap.Round)
-                }
                 .padding(horizontal = 5.dp, vertical = 4.dp)
         ) {
             Column(

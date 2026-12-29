@@ -54,6 +54,7 @@ class GhostFrameOverlay(
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.LEFT
+                alpha = 0.72f
                 windowAnimations = 0
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -148,9 +149,6 @@ private class GhostFrameView(context: Context) : View(context) {
     private val borderWidthPx: Float = 2f * density
     private val highlightWidthPx: Float = 3.5f * density
     private val swapBorderWidthPx: Float = 2.5f * density
-    private val pillPadXPx: Float = 8f * density
-    private val pillHeightPx: Float = 22f * density
-    private val pillRadiusPx: Float = 7f * density
     private val badgeRadiusPx: Float = 18f * density
     private val badgeOffsetYPx: Float = 44f * density
 
@@ -161,11 +159,6 @@ private class GhostFrameView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
-    }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = COLOR_TEXT_PRIMARY
-        textSize = 11f * density
-        isFakeBoldText = true
     }
     private val badgeArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -180,9 +173,7 @@ private class GhostFrameView(context: Context) : View(context) {
 
     private val previewRectF = RectF()
     private val swapRectF = RectF()
-    private val pillRectF = RectF()
     private val doubleArrowPath = Path()
-    private val dimensionBuilder = StringBuilder(32)
 
     private var cachedGradTop = Float.NaN
     private var cachedGradBottom = Float.NaN
@@ -194,16 +185,12 @@ private class GhostFrameView(context: Context) : View(context) {
     private var showTouchCursorBadge = false
     private var pointerX = 0f
     private var pointerY = 0f
-    private var label: String = ""
-    private var pillText: String = ""
-    private var pillTextWidth: Float = 0f
-    private var lastW = -1
-    private var lastH = -1
 
     init {
         buildDoubleArrowPath(9.5f * density)
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun show(
         initialRect: PixelRect,
         label: String,
@@ -214,10 +201,7 @@ private class GhostFrameView(context: Context) : View(context) {
         showTouchCursorBadge: Boolean
     ) {
         this.active = !initialRect.isEmpty()
-        this.label = label
         this.showTouchCursorBadge = showTouchCursorBadge
-        this.lastW = -1
-        this.lastH = -1
         applyState(initialRect, activeEdge, swapTargetRect, pointerX, pointerY)
         visibility = if (active) VISIBLE else GONE
         invalidate()
@@ -293,26 +277,6 @@ private class GhostFrameView(context: Context) : View(context) {
             hasSwapTarget = false
         }
 
-        val w = rect.width
-        val h = rect.height
-        if (w != lastW || h != lastH) {
-            lastW = w
-            lastH = h
-            dimensionBuilder.setLength(0)
-            if (label.isNotBlank()) {
-                val maxLabelChars = 18
-                if (label.length > maxLabelChars) {
-                    dimensionBuilder.append(label, 0, maxLabelChars - 1).append('…')
-                } else {
-                    dimensionBuilder.append(label)
-                }
-                dimensionBuilder.append("  ")
-            }
-            dimensionBuilder.append(w).append('×').append(h)
-            pillText = dimensionBuilder.toString()
-            pillTextWidth = textPaint.measureText(pillText)
-        }
-
         if (abs(previewRectF.top - cachedGradTop) > 1f || abs(previewRectF.bottom - cachedGradBottom) > 1f) {
             cachedGradTop = previewRectF.top
             cachedGradBottom = previewRectF.bottom
@@ -367,30 +331,7 @@ private class GhostFrameView(context: Context) : View(context) {
         // 3) Highlighted active resize edge or corner indicator.
         drawActiveEdgeHighlight(canvas)
 
-        // 4) Dimension & label pill near the top edge.
-        if (pillText.isNotEmpty() && previewRectF.width() > pillPadXPx * 2f) {
-            val pillW = (pillTextWidth + pillPadXPx * 2f).coerceAtMost(previewRectF.width() - 8f * density)
-            val pillLeft = previewRectF.centerX() - pillW * 0.5f
-            val pillTop = (previewRectF.top + 8f * density).coerceAtLeast(4f * density)
-            pillRectF.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillHeightPx)
-
-            fillPaint.shader = null
-            fillPaint.color = COLOR_PILL_BG
-            canvas.drawRoundRect(pillRectF, pillRadiusPx, pillRadiusPx, fillPaint)
-
-            borderPaint.color = COLOR_PILL_BORDER
-            borderPaint.strokeWidth = 1f * density
-            canvas.drawRoundRect(pillRectF, pillRadiusPx, pillRadiusPx, borderPaint)
-
-            val textX = pillRectF.centerX() - pillTextWidth * 0.5f
-            val baselineY = pillRectF.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f
-            canvas.save()
-            canvas.clipRect(pillRectF)
-            canvas.drawText(pillText, textX, baselineY, textPaint)
-            canvas.restore()
-        }
-
-        // 5) Floating double-arrow badge for direct-touch resize feedback.
+        // 4) Floating double-arrow badge for direct-touch resize feedback.
         if (showTouchCursorBadge && activeEdge != ResizeEdge.NONE) {
             drawTouchResizeBadge(canvas)
         }
@@ -486,10 +427,7 @@ private class GhostFrameView(context: Context) : View(context) {
         val COLOR_SWAP_FILL = 0x2E34D399.toInt()
         val COLOR_PRISM_EMERALD = 0xFF34D399.toInt()
         val COLOR_PRISM_CYAN = 0xFF72E8FF.toInt()
-        val COLOR_PILL_BG = 0xCC071222.toInt()
-        val COLOR_PILL_BORDER = 0x8872E8FF.toInt()
         val COLOR_BADGE_BG = 0xE0071222.toInt()
-        val COLOR_TEXT_PRIMARY = 0xFFF4FAFF.toInt()
         val COLOR_OUTLINE_DARK = 0xDD041020.toInt()
     }
 }

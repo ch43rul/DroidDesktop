@@ -4,26 +4,17 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Four beveled Liquid Glass desktop window panes -->
+    <!-- Bold DroidDesktop 'D' monolith silhouette + piercing cursor spear -->
+    <!-- Left vertical sculpted blade -->
     <path
-        android:fillColor="#7CE7FF"
-        android:fillAlpha="0.88"
-        android:pathData="M28,28 h23 a4,4 0 0 1 4,4 v20 a4,4 0 0 1 -4,4 h-23 a4,4 0 0 1 -4,-4 v-20 a4,4 0 0 1 4,-4 z" />
+        android:fillColor="#38D8FF"
+        android:pathData="M28,29 L38,39 L38,67 L28,79 Z" />
+    <!-- Top & outer right D arch -->
     <path
-        android:fillColor="#8CB8FF"
-        android:fillAlpha="0.72"
-        android:pathData="M59,28 h21 a4,4 0 0 1 4,4 v20 a4,4 0 0 1 -4,4 h-21 a4,4 0 0 1 -4,-4 v-20 a4,4 0 0 1 4,-4 z" />
+        android:fillColor="#5B8EFF"
+        android:pathData="M31,27 L55,27 C69,27 80,37.5 81,51.5 C82,67 70,81 53.5,81 L32,81 L42,72 L53.5,72 C64.5,72 72,63.5 71.5,52.5 C71,42.5 64,36 54,36 L40,36 Z" />
+    <!-- Piercing diagonal desktop cursor spear -->
     <path
-        android:fillColor="#A799FF"
-        android:fillAlpha="0.68"
-        android:pathData="M28,60 h23 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-23 a4,4 0 0 1 -4,-4 v-14 a4,4 0 0 1 4,-4 z" />
-    <path
-        android:fillColor="#C6F7FF"
-        android:fillAlpha="0.82"
-        android:pathData="M59,60 h21 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-21 a4,4 0 0 1 -4,-4 v-14 a4,4 0 0 1 4,-4 z" />
-    <!-- Floating rounded pill taskbar bar -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:fillAlpha="0.9"
-        android:pathData="M30,86 h48 a3,3 0 0 1 0,6 h-48 a3,3 0 0 1 0,-6 z" />
+        android:fillColor="#E9FCFF"
+        android:pathData="M32.5,77.5 L53,55.5 L47,53 L75.5,33.5 L61.5,65 L58.5,58.5 Z" />
 </vector>

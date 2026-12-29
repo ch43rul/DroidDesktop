@@ -108,6 +108,7 @@ class OverlayTrackpadController(
             }.apply {
                 isClickable = true
                 isFocusable = false
+                visibility = View.GONE
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
             }
 
@@ -126,6 +127,7 @@ class OverlayTrackpadController(
                 gravity = Gravity.TOP or Gravity.LEFT
                 x = rect.left
                 y = rect.top
+                alpha = 0f
                 windowAnimations = 0
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -487,17 +489,29 @@ class OverlayTrackpadController(
         val view = captureView ?: return
         val params = layoutParams ?: return
         val shouldBeTouchable = captureDesired && !passThroughActive
-        val hasNotTouchable = (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
         val targetFlags = if (shouldBeTouchable) {
             params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
         } else {
             params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         }
-        if ((hasNotTouchable && !shouldBeTouchable) || (!hasNotTouchable && shouldBeTouchable)) {
+        val targetVisibility = if (shouldBeTouchable) View.VISIBLE else View.GONE
+        val targetAlpha = if (shouldBeTouchable) CAPTURE_ACTIVE_ALPHA else 0f
+
+        val flagsChanged = params.flags != targetFlags
+        val alphaChanged = params.alpha != targetAlpha
+        val visibilityChanged = view.visibility != targetVisibility
+
+        if (!flagsChanged && !alphaChanged && !visibilityChanged) {
             return
         }
-        params.flags = targetFlags
-        runCatching { wm.updateViewLayout(view, params) }
+        if (visibilityChanged) {
+            view.visibility = targetVisibility
+        }
+        if (flagsChanged || alphaChanged || visibilityChanged) {
+            params.flags = targetFlags
+            params.alpha = targetAlpha
+            runCatching { wm.updateViewLayout(view, params) }
+        }
     }
 
     private fun syncHoldTicker() {
@@ -541,6 +555,7 @@ class OverlayTrackpadController(
         internal const val SIDE_GESTURE_INSET_DP = 20f
         private const val DEFAULT_EDGE_SCROLL_DP = 22f
         private const val HOLD_TICK_INTERVAL_MS = 16L
-        private const val PASS_THROUGH_SETTLE_MS = 16L
+        private const val PASS_THROUGH_SETTLE_MS = 24L
+        private const val CAPTURE_ACTIVE_ALPHA = 0.01f
     }
 }

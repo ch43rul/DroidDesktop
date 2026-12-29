@@ -20,16 +20,26 @@ object DisplayInsetsReader {
 
     private val cache = DisplayInsetsCache()
 
+    @Volatile
+    var ignoreHiddenNavBar: Boolean = false
+
+    fun clearCache() {
+        cache.clear()
+    }
+
     fun fromWindowInsets(insets: WindowInsets): SystemSafeInsets {
-        val bars = insets.getInsetsIgnoringVisibility(
-            WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
-        )
+        val statusBars = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())
+        val navBars = if (ignoreHiddenNavBar) {
+            insets.getInsets(WindowInsets.Type.navigationBars())
+        } else {
+            insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())
+        }
         val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
         return SystemSafeInsets(
-            left = maxOf(bars.left, cutout.left).coerceAtLeast(0),
-            top = maxOf(bars.top, cutout.top).coerceAtLeast(0),
-            right = maxOf(bars.right, cutout.right).coerceAtLeast(0),
-            bottom = maxOf(bars.bottom, cutout.bottom).coerceAtLeast(0)
+            left = maxOf(statusBars.left, navBars.left, cutout.left).coerceAtLeast(0),
+            top = maxOf(statusBars.top, navBars.top, cutout.top).coerceAtLeast(0),
+            right = maxOf(statusBars.right, navBars.right, cutout.right).coerceAtLeast(0),
+            bottom = maxOf(statusBars.bottom, navBars.bottom, cutout.bottom).coerceAtLeast(0)
         )
     }
 
@@ -71,7 +81,7 @@ object DisplayInsetsReader {
 
         // Last-resort dimens fallback only when both WindowMetrics and full-display caches are empty.
         val statusBarFallback = readDimenPx(context, "status_bar_height")
-        val navBarBottomFallback = if (!isLandscape) {
+        val navBarBottomFallback = if (!isLandscape && !ignoreHiddenNavBar) {
             readDimenPx(context, "navigation_bar_height")
         } else {
             0

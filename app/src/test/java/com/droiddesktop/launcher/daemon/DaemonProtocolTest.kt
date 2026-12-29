@@ -255,4 +255,10 @@ class DaemonProtocolTest {
         assertFalse(9999 in DaemonProtocol.ALLOWED_POINTER_ICON_TYPES)
         assertFalse(-1 in DaemonProtocol.ALLOWED_POINTER_ICON_TYPES)
     }
+
+    @Test
+    fun fastAnimationsAndNavBarCommands_haveStableWireTokens() {
+        assertEquals("SET_FAST_ANIMATIONS", DaemonProtocol.CMD_SET_FAST_ANIMATIONS)
+        assertEquals("SET_NAV_BAR_HIDDEN", DaemonProtocol.CMD_SET_NAV_BAR_HIDDEN)
+    }
 }

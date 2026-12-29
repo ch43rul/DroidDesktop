@@ -79,10 +79,12 @@ import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.droiddesktop.launcher.R
 import com.droiddesktop.launcher.core.AppContainer
 import com.droiddesktop.launcher.core.AppInfo
 import com.droiddesktop.launcher.core.DisplayInsetsReader
@@ -90,7 +92,6 @@ import com.droiddesktop.launcher.core.SettingsStore
 import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.input.HoverContext
 import com.droiddesktop.launcher.input.OverlayHitTarget
-import com.droiddesktop.launcher.shader.applyCrossWindowBlur
 import com.droiddesktop.launcher.shader.liquidGlass
 import com.droiddesktop.launcher.tiling.ManagedWindow
 import com.droiddesktop.launcher.tiling.PixelRect
@@ -228,7 +229,7 @@ class FloatingTaskbarOverlay(
     fun updateUiScale(scale: Float) {
         val clamped = scale.coerceIn(
             SettingsStore.MIN_UI_SCALE_PERCENT / 100f,
-            SettingsStore.MAX_UI_SCALE_PERCENT / 100f
+            MAX_EFFECTIVE_UI_SCALE
         )
         runOnMain {
             if (uiScale == clamped) return@runOnMain
@@ -263,7 +264,7 @@ class FloatingTaskbarOverlay(
             lastInsets = DisplayInsetsReader.read(context, windowManager)
             uiScale = container.effectiveOverlayUiScale.value.coerceIn(
                 SettingsStore.MIN_UI_SCALE_PERCENT / 100f,
-                SettingsStore.MAX_UI_SCALE_PERCENT / 100f
+                MAX_EFFECTIVE_UI_SCALE
             )
 
             val overlayType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -578,7 +579,6 @@ class FloatingTaskbarOverlay(
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             title = "DroidDesktopTaskbar"
         }
-        applyCrossWindowBlur(params, 22)
         return params
     }
 
@@ -619,6 +619,7 @@ class FloatingTaskbarOverlay(
         const val TASKBAR_EXTRA_CLEARANCE_DP = 4f
         const val TASKBAR_CORNER_RADIUS_DP = 18f
         const val TASKBAR_WIDTH_FRACTION = 0.95f
+        const val MAX_EFFECTIVE_UI_SCALE = 3.20f
 
         fun readSystemNavBarBottomPx(context: Context, windowManager: WindowManager? = null): Int =
             DisplayInsetsReader.readSystemNavBarBottomPx(context, windowManager)
@@ -630,7 +631,7 @@ class FloatingTaskbarOverlay(
         ): Int =
             navBarBottomPx.coerceAtLeast(0) +
                 ((TASKBAR_HEIGHT_DP + TASKBAR_BOTTOM_MARGIN_DP + TASKBAR_EXTRA_CLEARANCE_DP) *
-                    density * uiScale.coerceIn(0.50f, 1.25f)).roundToInt()
+                    density * uiScale.coerceIn(0.50f, MAX_EFFECTIVE_UI_SCALE)).roundToInt()
     }
 }
 
@@ -1205,37 +1206,13 @@ private fun StartEmblemButton(
             .clickable { currentOnClick() },
         contentAlignment = Alignment.Center
     ) {
-        // Minimal 15dp 4-pane luminous Liquid Glass desktop emblem
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                Box(
-                    Modifier
-                        .size(6.5.dp)
-                        .clip(RoundedCornerShape(1.5.dp))
-                        .background(GlassPalette.PrismCyan)
-                )
-                Box(
-                    Modifier
-                        .size(6.5.dp)
-                        .clip(RoundedCornerShape(1.5.dp))
-                        .background(GlassPalette.PrismBlue)
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                Box(
-                    Modifier
-                        .size(6.5.dp)
-                        .clip(RoundedCornerShape(1.5.dp))
-                        .background(GlassPalette.PrismBlue.copy(alpha = 0.85f))
-                )
-                Box(
-                    Modifier
-                        .size(6.5.dp)
-                        .clip(RoundedCornerShape(1.5.dp))
-                        .background(GlassPalette.PrismViolet)
-                )
-            }
-        }
+        // Iconic DroidDesktop faceted 'D' monolith + piercing cursor emblem
+        Icon(
+            painter = painterResource(id = R.drawable.ic_launcher_monochrome),
+            contentDescription = "Start",
+            tint = if (active) Color.White else GlassPalette.PrismCyan,
+            modifier = Modifier.size(20.dp)
+        )
     }
 }
 

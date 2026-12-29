@@ -72,6 +72,8 @@ object DaemonProtocol {
     const val CMD_GET_TOP_HOME = "GET_TOP_HOME"
     const val CMD_GET_DENSITY = "GET_DENSITY"
     const val CMD_SET_DENSITY = "SET_DENSITY"
+    const val CMD_SET_FAST_ANIMATIONS = "SET_FAST_ANIMATIONS"
+    const val CMD_SET_NAV_BAR_HIDDEN = "SET_NAV_BAR_HIDDEN"
     const val CMD_SHUTDOWN = "SHUTDOWN"
 
     const val RESP_OK = "OK"

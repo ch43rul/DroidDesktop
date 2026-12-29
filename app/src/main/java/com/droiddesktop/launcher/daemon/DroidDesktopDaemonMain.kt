@@ -62,15 +62,15 @@ object DroidDesktopDaemonMain {
     private const val RESIZE_MODE_FORCED = 2
     private const val RESIZE_MODE_USER_FORCED = 3
     private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
-    private const val CLICK_HOLD_MS = 18L
-    private const val DOUBLE_CLICK_GAP_MS = 35L
+    private const val CLICK_HOLD_MS = 12L
+    private const val DOUBLE_CLICK_GAP_MS = 28L
     private const val CLICK_TAIL_PAD_MS = 2L
     private const val MS_TO_NS = 1_000_000L
-    private const val LAUNCH_RESIZE_ATTEMPTS = 50
-    private const val RESTORE_PRIMARY_ATTEMPTS = 20
-    private const val RESTORE_FALLBACK_ATTEMPTS = 30
-    private const val LAUNCH_RESIZE_POLL_MS = 10L
-    private const val SETTLE_CHECK_DELAY_MS = 50L
+    private const val LAUNCH_RESIZE_ATTEMPTS = 90
+    private const val RESTORE_PRIMARY_ATTEMPTS = 35
+    private const val RESTORE_FALLBACK_ATTEMPTS = 50
+    private const val LAUNCH_RESIZE_POLL_MS = 4L
+    private const val SETTLE_CHECK_DELAY_MS = 24L
     private const val BOUNDS_DRIFT_TOLERANCE_PX = 12
 
     private val WHITESPACE_REGEX = Regex("\\s+")
@@ -104,6 +104,7 @@ object DroidDesktopDaemonMain {
 
     private val reflectionLock = Any()
     private val densityLock = Any()
+    private val systemOverrideLock = Any()
     private val running = AtomicBoolean(true)
     private val activeAuthenticatedClients = AtomicInteger(0)
     private val resizeSeqGen = AtomicLong(0L)
@@ -116,6 +117,15 @@ object DroidDesktopDaemonMain {
 
     @Volatile
     private var customDensityApplied = false
+
+    @Volatile
+    private var fastAnimationsApplied = false
+    private var savedWindowAnimScale: String? = null
+    private var savedTransitionAnimScale: String? = null
+
+    @Volatile
+    private var navBarHiddenApplied = false
+    private var savedPolicyControl: String? = null
 
     private val asyncPool = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "DroidDesktop-DaemonAsync").apply { isDaemon = true }
@@ -226,9 +236,7 @@ object DroidDesktopDaemonMain {
                 }
             }
         } finally {
-            if (customDensityApplied) {
-                resetDisplayDensityImmediate()
-            }
+            restoreAllSystemOverridesImmediate()
             runCatching { serverSocket.close() }
             clientPool.shutdownNow()
             inputQueue.shutdown()
@@ -302,9 +310,7 @@ object DroidDesktopDaemonMain {
                 if (shouldShutdown) {
                     running.set(false)
                     setSystemCursorVisibility(true)
-                    if (customDensityApplied) {
-                        resetDisplayDensityImmediate()
-                    }
+                    restoreAllSystemOverridesImmediate()
                     inputQueue.shutdown()
                     runCatching { socket.close() }
                     runCatching { serverSocketRef?.close() }
@@ -317,8 +323,8 @@ object DroidDesktopDaemonMain {
             if (authenticated) {
                 setSystemCursorVisibility(true)
                 val remaining = activeAuthenticatedClients.decrementAndGet().coerceAtLeast(0)
-                if (remaining == 0 && customDensityApplied) {
-                    resetDisplayDensityImmediate()
+                if (remaining == 0) {
+                    restoreAllSystemOverridesImmediate()
                 }
             }
             runCatching { socket.close() }
@@ -651,6 +657,26 @@ object DroidDesktopDaemonMain {
                     } else {
                         "${DaemonProtocol.RESP_ERR} APPLY_FAILED" to false
                     }
+                }
+            }
+
+            DaemonProtocol.CMD_SET_FAST_ANIMATIONS -> {
+                val flag = parts.getOrNull(1)
+                if (flag != "0" && flag != "1") {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    setFastAnimations(flag == "1")
+                    DaemonProtocol.RESP_OK to false
+                }
+            }
+
+            DaemonProtocol.CMD_SET_NAV_BAR_HIDDEN -> {
+                val flag = parts.getOrNull(1)
+                if (flag != "0" && flag != "1") {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    setNavBarHidden(flag == "1")
+                    DaemonProtocol.RESP_OK to false
                 }
             }
 
@@ -1268,19 +1294,20 @@ object DroidDesktopDaemonMain {
         button: Int,
         displayId: Int
     ): Boolean {
+        val isPrimary = button == MotionEvent.BUTTON_PRIMARY
         val downInjected = dispatchMotionEvent(
             downTime = downTime,
             eventTime = downTime,
             action = MotionEvent.ACTION_DOWN,
             x = x,
             y = y,
-            buttonState = button,
+            buttonState = if (isPrimary) 0 else button,
             pressure = 1f,
-            source = InputDevice.SOURCE_MOUSE,
-            toolType = MotionEvent.TOOL_TYPE_MOUSE,
+            source = if (isPrimary) InputDevice.SOURCE_TOUCHSCREEN else InputDevice.SOURCE_MOUSE,
+            toolType = if (isPrimary) MotionEvent.TOOL_TYPE_FINGER else MotionEvent.TOOL_TYPE_MOUSE,
             displayId = displayId
         )
-        if (setActionButtonMethod != null) {
+        if (!isPrimary && setActionButtonMethod != null) {
             dispatchMotionEvent(
                 downTime = downTime,
                 eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime),
@@ -1305,7 +1332,8 @@ object DroidDesktopDaemonMain {
         button: Int,
         displayId: Int
     ): Boolean {
-        if (setActionButtonMethod != null) {
+        val isPrimary = button == MotionEvent.BUTTON_PRIMARY
+        if (!isPrimary && setActionButtonMethod != null) {
             dispatchMotionEvent(
                 downTime = downTime,
                 eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + 1L),
@@ -1328,8 +1356,8 @@ object DroidDesktopDaemonMain {
             y = y,
             buttonState = 0,
             pressure = 0f,
-            source = InputDevice.SOURCE_MOUSE,
-            toolType = MotionEvent.TOOL_TYPE_MOUSE,
+            source = if (isPrimary) InputDevice.SOURCE_TOUCHSCREEN else InputDevice.SOURCE_MOUSE,
+            toolType = if (isPrimary) MotionEvent.TOOL_TYPE_FINGER else MotionEvent.TOOL_TYPE_MOUSE,
             displayId = displayId
         )
     }
@@ -1345,7 +1373,6 @@ object DroidDesktopDaemonMain {
             val now = SystemClock.uptimeMillis()
             val effectiveDownTime = if (downTime in 1L..now) downTime else now
             val isReleased = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
-            val buttonState = if (isReleased) 0 else MotionEvent.BUTTON_PRIMARY
             val pressure = if (isReleased) 0f else 1f
             dispatchMotionEvent(
                 downTime = effectiveDownTime,
@@ -1353,10 +1380,10 @@ object DroidDesktopDaemonMain {
                 action = action,
                 x = x,
                 y = y,
-                buttonState = buttonState,
+                buttonState = 0,
                 pressure = pressure,
-                source = InputDevice.SOURCE_MOUSE,
-                toolType = MotionEvent.TOOL_TYPE_MOUSE,
+                source = InputDevice.SOURCE_TOUCHSCREEN,
+                toolType = MotionEvent.TOOL_TYPE_FINGER,
                 displayId = displayId
             )
         }
@@ -1459,6 +1486,74 @@ object DroidDesktopDaemonMain {
             }
             customDensityApplied = false
         }
+    }
+
+    private fun setFastAnimations(enabled: Boolean) {
+        synchronized(systemOverrideLock) {
+            if (enabled) {
+                if (!fastAnimationsApplied) {
+                    savedWindowAnimScale = readGlobalSetting("window_animation_scale") ?: "1.0"
+                    savedTransitionAnimScale = readGlobalSetting("transition_animation_scale") ?: "1.0"
+                }
+                runCommand(arrayOf("settings", "put", "global", "window_animation_scale", "0"))
+                runCommand(arrayOf("settings", "put", "global", "transition_animation_scale", "0"))
+                fastAnimationsApplied = true
+            } else {
+                restoreFastAnimationsLocked()
+            }
+        }
+    }
+
+    private fun restoreFastAnimationsLocked() {
+        if (!fastAnimationsApplied) return
+        val winScale = savedWindowAnimScale?.takeIf { it.isNotBlank() && it != "null" } ?: "1.0"
+        val transScale = savedTransitionAnimScale?.takeIf { it.isNotBlank() && it != "null" } ?: "1.0"
+        runCommand(arrayOf("settings", "put", "global", "window_animation_scale", winScale))
+        runCommand(arrayOf("settings", "put", "global", "transition_animation_scale", transScale))
+        savedWindowAnimScale = null
+        savedTransitionAnimScale = null
+        fastAnimationsApplied = false
+    }
+
+    private fun setNavBarHidden(hidden: Boolean) {
+        synchronized(systemOverrideLock) {
+            if (hidden) {
+                if (!navBarHiddenApplied) {
+                    savedPolicyControl = readGlobalSetting("policy_control")
+                }
+                runCommand(arrayOf("settings", "put", "global", "policy_control", "immersive.navigation=*"))
+                navBarHiddenApplied = true
+            } else {
+                restoreNavBarHiddenLocked()
+            }
+        }
+    }
+
+    private fun restoreNavBarHiddenLocked() {
+        if (!navBarHiddenApplied) return
+        val previous = savedPolicyControl?.trim()
+        if (previous.isNullOrEmpty() || previous == "null") {
+            runCommand(arrayOf("settings", "delete", "global", "policy_control"))
+        } else {
+            runCommand(arrayOf("settings", "put", "global", "policy_control", previous))
+        }
+        savedPolicyControl = null
+        navBarHiddenApplied = false
+    }
+
+    private fun restoreAllSystemOverridesImmediate() {
+        if (customDensityApplied) {
+            resetDisplayDensityImmediate()
+        }
+        synchronized(systemOverrideLock) {
+            restoreFastAnimationsLocked()
+            restoreNavBarHiddenLocked()
+        }
+    }
+
+    private fun readGlobalSetting(key: String): String? {
+        val output = runCommandWithOutput(arrayOf("settings", "get", "global", key))?.trim()
+        return if (output.isNullOrEmpty() || output == "null") null else output
     }
 
     private fun queryRawTasks(maxNum: Int): List<TaskSnapshot> {

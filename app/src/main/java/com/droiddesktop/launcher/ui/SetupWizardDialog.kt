@@ -366,7 +366,7 @@ fun SetupWizardDialog(
                         badgeState = if (pairingOverlayOpen) SetupBadgeState.ACTIVE else SetupBadgeState.NEUTRAL,
                         accent = GlassPalette.PrismViolet,
                         modifier = Modifier.weight(1f),
-                        onClick = { container.floatingPairingOverlay.show(startExpanded = true) }
+                        onClick = { container.floatingPairingOverlay.show(startExpanded = true, manualMode = true) }
                     )
                 }
 

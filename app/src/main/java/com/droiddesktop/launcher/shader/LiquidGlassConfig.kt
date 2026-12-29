@@ -21,7 +21,7 @@ enum class GlassQualityPreset(val displayName: String, val targetFps: Int) {
  * Desktop wallpaper rendering source.
  */
 enum class WallpaperMode(val displayName: String) {
-    LIQUID_MESH("Liquid Mesh"),
+    LIQUID_MESH("Default"),
     GALLERY_IMAGE("Gallery"),
     SYSTEM_WALLPAPER("System")
 }

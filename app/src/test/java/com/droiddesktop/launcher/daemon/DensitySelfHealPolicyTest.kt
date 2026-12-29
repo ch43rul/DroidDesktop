@@ -53,6 +53,7 @@ class DensitySelfHealPolicyTest {
     fun isAllowedSetDensityArg_acceptsResetAndBoundedRangeOnly() {
         assertTrue(DensitySelfHealPolicy.isAllowedSetDensityArg("reset"))
         assertTrue(DensitySelfHealPolicy.isAllowedSetDensityArg("  reset  "))
+        assertTrue(DensitySelfHealPolicy.isAllowedSetDensityArg("160"))
         assertTrue(DensitySelfHealPolicy.isAllowedSetDensityArg("200"))
         assertTrue(DensitySelfHealPolicy.isAllowedSetDensityArg("352"))
         assertTrue(DensitySelfHealPolicy.isAllowedSetDensityArg("440"))
@@ -60,7 +61,7 @@ class DensitySelfHealPolicyTest {
         assertTrue(DensitySelfHealPolicy.isAllowedSetDensityArg(" 320 "))
 
         assertFalse(DensitySelfHealPolicy.isAllowedSetDensityArg(""))
-        assertFalse(DensitySelfHealPolicy.isAllowedSetDensityArg("199"))
+        assertFalse(DensitySelfHealPolicy.isAllowedSetDensityArg("159"))
         assertFalse(DensitySelfHealPolicy.isAllowedSetDensityArg("641"))
         assertFalse(DensitySelfHealPolicy.isAllowedSetDensityArg("-320"))
         assertFalse(DensitySelfHealPolicy.isAllowedSetDensityArg("0"))
@@ -79,7 +80,39 @@ class DensitySelfHealPolicyTest {
         assertEquals(330, DensitySelfHealPolicy.computeTargetDpi(440, 75))
         assertEquals(220, DensitySelfHealPolicy.computeTargetDpi(440, 50))
         assertEquals(550, DensitySelfHealPolicy.computeTargetDpi(440, 125))
-        assertEquals(200, DensitySelfHealPolicy.computeTargetDpi(320, 50))
+        assertEquals(160, DensitySelfHealPolicy.computeTargetDpi(300, 50))
         assertEquals(640, DensitySelfHealPolicy.computeTargetDpi(560, 125))
+    }
+
+    @Test
+    fun appScalePreset_cyclesOff50_25_15_10_Off_withMonotonicTargetDpis() {
+        assertEquals(AppScalePreset.OFF, AppScalePreset.fromName(null))
+        assertEquals(AppScalePreset.OFF, AppScalePreset.fromName("unknown"))
+
+        val seq = listOf(
+            AppScalePreset.OFF,
+            AppScalePreset.OFF.next(),
+            AppScalePreset.SCALE_50.next(),
+            AppScalePreset.SCALE_25.next(),
+            AppScalePreset.SCALE_15.next(),
+            AppScalePreset.SCALE_10.next()
+        )
+        assertEquals(
+            listOf("OFF", "50%", "25%", "15%", "10%", "OFF"),
+            seq.map { it.label }
+        )
+
+        assertEquals(null, DensitySelfHealPolicy.computeTargetDpiForPreset(480, AppScalePreset.OFF))
+        assertEquals(null, DensitySelfHealPolicy.computeTargetDpiForPreset(0, AppScalePreset.SCALE_50))
+
+        val dpis480 = listOf(
+            DensitySelfHealPolicy.computeTargetDpiForPreset(480, AppScalePreset.SCALE_50)!!,
+            DensitySelfHealPolicy.computeTargetDpiForPreset(480, AppScalePreset.SCALE_25)!!,
+            DensitySelfHealPolicy.computeTargetDpiForPreset(480, AppScalePreset.SCALE_15)!!,
+            DensitySelfHealPolicy.computeTargetDpiForPreset(480, AppScalePreset.SCALE_10)!!
+        )
+        assertEquals(listOf(312, 250, 202, 163), dpis480)
+        assertTrue(dpis480.zipWithNext().all { (a, b) -> a > b })
+        assertTrue(dpis480.all { DensitySelfHealPolicy.isAllowedSetDensityArg(it.toString()) })
     }
 }

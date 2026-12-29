@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.CropSquare
 import androidx.compose.material.icons.rounded.FilterNone
 import androidx.compose.material.icons.rounded.Remove
 import com.droiddesktop.launcher.daemon.AdbPairingNotificationHelper
+import com.droiddesktop.launcher.daemon.AppScalePreset
 import com.droiddesktop.launcher.daemon.DaemonConnectionState
 import com.droiddesktop.launcher.daemon.DaemonTaskInfo
 import com.droiddesktop.launcher.daemon.DensitySelfHealPolicy
@@ -195,7 +196,9 @@ class AppContainer(context: Context) {
     private var physicalDisplayDpi: Int = 0
     private val _appliedSystemDensityDpi = MutableStateFlow<Int?>(null)
     private var lastObservedUiScalePercent: Int = settingsStore.settingsFlow.value.uiScalePercent
-    private var lastObservedAppDpiEnabled: Boolean = settingsStore.settingsFlow.value.appDpiScalingEnabled
+    private var lastObservedAppScalePreset: AppScalePreset =
+        AppScalePreset.fromName(settingsStore.settingsFlow.value.appScalePreset)
+    private var lastObservedHideNavBar: Boolean = settingsStore.settingsFlow.value.hideNavBarEnabled
     @Volatile
     private var lastUnroutedClickToastMs: Long = 0L
     @Volatile
@@ -231,9 +234,9 @@ class AppContainer(context: Context) {
                         bounds.bottom
                     )
                     appScope.launch {
-                        delay(90L)
+                        delay(35L)
                         tilingCoordinator.syncFromPlatform()
-                        delay(180L)
+                        delay(90L)
                         tilingCoordinator.syncFromPlatform()
                     }
                 } else {
@@ -499,16 +502,20 @@ class AppContainer(context: Context) {
     }
 
     private fun recomputeEffectiveOverlayUiScale() {
-        _effectiveOverlayUiScale.value = if (_appliedSystemDensityDpi.value != null) {
-            1.0f
+        val userScale = settingsStore.settingsFlow.value.uiScale
+        val appliedDpi = _appliedSystemDensityDpi.value
+        _effectiveOverlayUiScale.value = if (appliedDpi != null && physicalDisplayDpi > 0 && appliedDpi > 0) {
+            (userScale * (physicalDisplayDpi.toFloat() / appliedDpi.toFloat()))
+                .coerceIn(0.50f, MAX_COMPENSATED_UI_SCALE)
         } else {
-            settingsStore.settingsFlow.value.uiScale
+            userScale
         }
     }
 
     private fun scheduleSystemDensitySync(immediate: Boolean = false) {
         densitySyncJob?.cancel()
-        if (!settingsStore.settingsFlow.value.appDpiScalingEnabled) {
+        val preset = AppScalePreset.fromName(settingsStore.settingsFlow.value.appScalePreset)
+        if (preset == AppScalePreset.OFF) {
             resetSystemDensityIfApplied()
             return
         }
@@ -517,15 +524,17 @@ class AppContainer(context: Context) {
                 delay(DENSITY_SYNC_DEBOUNCE_MS)
             }
             val current = settingsStore.settingsFlow.value
-            if (!current.appDpiScalingEnabled || !daemonBridge.isReady || _otherHomeInForeground.value || physicalDisplayDpi <= 0) {
+            val currentPreset = AppScalePreset.fromName(current.appScalePreset)
+            if (currentPreset == AppScalePreset.OFF || !daemonBridge.isReady || _otherHomeInForeground.value || physicalDisplayDpi <= 0) {
                 return@launch
             }
-            val targetDpi = DensitySelfHealPolicy.computeTargetDpi(physicalDisplayDpi, current.uiScalePercent)
+            val targetDpi = DensitySelfHealPolicy.computeTargetDpiForPreset(physicalDisplayDpi, currentPreset)
             if (targetDpi == null) {
                 resetSystemDensityIfApplied()
             } else if (_appliedSystemDensityDpi.value != targetDpi) {
                 daemonBridge.setDisplayDensity(targetDpi) { ok ->
-                    if (ok && settingsStore.settingsFlow.value.appDpiScalingEnabled && !_otherHomeInForeground.value) {
+                    val latestPreset = AppScalePreset.fromName(settingsStore.settingsFlow.value.appScalePreset)
+                    if (ok && latestPreset == currentPreset && !_otherHomeInForeground.value) {
                         _appliedSystemDensityDpi.value = targetDpi
                         recomputeEffectiveOverlayUiScale()
                     }
@@ -546,44 +555,77 @@ class AppContainer(context: Context) {
         }
     }
 
-    fun toggleAppDpiScaling() {
-        val next = !settingsStore.settingsFlow.value.appDpiScalingEnabled
-        if (next && !daemonBridge.isReady) {
+    fun cycleAppScalePreset() {
+        val currentPreset = AppScalePreset.fromName(settingsStore.settingsFlow.value.appScalePreset)
+        val nextPreset = currentPreset.next()
+        if (nextPreset != AppScalePreset.OFF && !daemonBridge.isReady) {
             appScope.launch(Dispatchers.Main.immediate) {
                 Toast.makeText(
                     appContext,
-                    "Hubungkan Daemon dulu untuk aktifkan Skala App",
+                    "Hubungkan Daemon dulu untuk Skala App",
                     Toast.LENGTH_SHORT
                 ).show()
             }
             return
         }
-        settingsStore.setAppDpiScalingEnabled(next)
-        if (next) {
-            val pct = settingsStore.settingsFlow.value.uiScalePercent
+        settingsStore.setAppScalePreset(nextPreset)
+        if (nextPreset == AppScalePreset.OFF) {
+            resetSystemDensityIfApplied()
+            appScope.launch(Dispatchers.Main.immediate) {
+                Toast.makeText(appContext, "Skala App: OFF", Toast.LENGTH_SHORT).show()
+            }
+        } else {
             if (physicalDisplayDpi <= 0) {
                 daemonBridge.getDisplayDensity { physical, _ ->
                     if (physical > 0) physicalDisplayDpi = physical
-                    if (settingsStore.settingsFlow.value.appDpiScalingEnabled && !_otherHomeInForeground.value) {
+                    if (AppScalePreset.fromName(settingsStore.settingsFlow.value.appScalePreset) != AppScalePreset.OFF &&
+                        !_otherHomeInForeground.value
+                    ) {
                         scheduleSystemDensitySync(immediate = true)
                     }
                 }
             } else {
                 scheduleSystemDensitySync(immediate = true)
             }
-            val msg = if (pct == 100) {
-                "Skala App ON (geser Skala % < 100%)"
-            } else {
-                "Skala App ON ($pct%)"
-            }
             appScope.launch(Dispatchers.Main.immediate) {
-                Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
+                Toast.makeText(appContext, "Skala App: ${nextPreset.label}", Toast.LENGTH_SHORT).show()
             }
-        } else {
-            resetSystemDensityIfApplied()
-            appScope.launch(Dispatchers.Main.immediate) {
-                Toast.makeText(appContext, "Skala App OFF — DPI normal", Toast.LENGTH_SHORT).show()
-            }
+        }
+    }
+
+    fun toggleHideNavBar() {
+        val next = !settingsStore.settingsFlow.value.hideNavBarEnabled
+        DisplayInsetsReader.ignoreHiddenNavBar = next
+        DisplayInsetsReader.clearCache()
+        settingsStore.setHideNavBarEnabled(next)
+        if (daemonBridge.isReady && !_otherHomeInForeground.value) {
+            daemonBridge.setNavBarHidden(next)
+        }
+        val (w, h) = _currentDisplaySize.value
+        updateDisplayMetrics(appContext, w, h)
+        appScope.launch(Dispatchers.Main.immediate) {
+            Toast.makeText(
+                appContext,
+                if (next) "Navigasi Android disembunyikan" else "Navigasi Android ditampilkan",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun syncFastAnimationsAndNavBar() {
+        if (!daemonBridge.isReady) return
+        val activeInDesktop = !_otherHomeInForeground.value
+        daemonBridge.setFastAnimations(activeInDesktop)
+        daemonBridge.setNavBarHidden(activeInDesktop && settingsStore.settingsFlow.value.hideNavBarEnabled)
+    }
+
+    fun restoreSystemOverridesOnExit() {
+        resetSystemDensityIfApplied()
+        DisplayInsetsReader.ignoreHiddenNavBar = false
+        DisplayInsetsReader.clearCache()
+        if (daemonBridge.isReady) {
+            daemonBridge.setFastAnimations(false)
+            daemonBridge.setNavBarHidden(false)
         }
     }
 
@@ -610,15 +652,28 @@ class AppContainer(context: Context) {
                 overlayTrackpadController.setEdgeScrollStripDp(settings.edgeScrollStripDp)
 
                 val scalePctChanged = settings.uiScalePercent != lastObservedUiScalePercent
-                val appDpiChanged = settings.appDpiScalingEnabled != lastObservedAppDpiEnabled
+                val appPreset = AppScalePreset.fromName(settings.appScalePreset)
+                val appPresetChanged = appPreset != lastObservedAppScalePreset
+                val hideNavChanged = settings.hideNavBarEnabled != lastObservedHideNavBar
                 lastObservedUiScalePercent = settings.uiScalePercent
-                lastObservedAppDpiEnabled = settings.appDpiScalingEnabled
+                lastObservedAppScalePreset = appPreset
+                lastObservedHideNavBar = settings.hideNavBarEnabled
+
+                if (hideNavChanged) {
+                    DisplayInsetsReader.ignoreHiddenNavBar = settings.hideNavBarEnabled && !_otherHomeInForeground.value
+                    DisplayInsetsReader.clearCache()
+                    if (daemonBridge.isReady && !_otherHomeInForeground.value) {
+                        daemonBridge.setNavBarHidden(settings.hideNavBarEnabled)
+                    }
+                    val (w, h) = _currentDisplaySize.value
+                    updateDisplayMetrics(appContext, w, h)
+                }
 
                 recomputeEffectiveOverlayUiScale()
-                if (!settings.appDpiScalingEnabled) {
+                if (appPreset == AppScalePreset.OFF) {
                     resetSystemDensityIfApplied()
-                } else if (scalePctChanged || appDpiChanged) {
-                    scheduleSystemDensitySync(immediate = appDpiChanged)
+                } else if (appPresetChanged || scalePctChanged) {
+                    scheduleSystemDensitySync(immediate = appPresetChanged)
                 }
 
                 syncOverlayTrackpadAndCursorState()
@@ -728,10 +783,11 @@ class AppContainer(context: Context) {
                     }
                     daemonBridge.enableFreeformSettings()
                     daemonBridge.refreshDeveloperModeStatus()
+                    syncFastAnimationsAndNavBar()
                     daemonBridge.getDisplayDensity { physical, overrideDpi ->
                         if (physical > 0) physicalDisplayDpi = physical
-                        val appDpiEnabled = settingsStore.settingsFlow.value.appDpiScalingEnabled
-                        if (appDpiEnabled && !_otherHomeInForeground.value) {
+                        val appPreset = AppScalePreset.fromName(settingsStore.settingsFlow.value.appScalePreset)
+                        if (appPreset != AppScalePreset.OFF && !_otherHomeInForeground.value) {
                             _appliedSystemDensityDpi.value = overrideDpi.takeIf { it > 0 && it != physical }
                             recomputeEffectiveOverlayUiScale()
                             scheduleSystemDensitySync(immediate = true)
@@ -764,16 +820,31 @@ class AppContainer(context: Context) {
 
         appScope.launch {
             daemonBridge.discovery.pairingEndpoint.collect { endpoint ->
-                if (endpoint != null &&
-                    !floatingPairingOverlay.isVisible &&
-                    (_isPairingWatchActive.value || (!daemonBridge.isReady && daemonBridge.discovery.isDiscovering.value))
+                if (endpoint != null && !daemonBridge.isReady) {
+                    if (isNullImeActive()) {
+                        restorePreviousIme()
+                    }
+                    if (isOverlayGranted()) {
+                        AdbPairingNotificationHelper.dismiss(appContext)
+                        floatingPairingOverlay.show(startExpanded = true, manualMode = false)
+                    } else {
+                        runCatching {
+                            AdbPairingNotificationHelper.showPairingCodeHeadsUp(
+                                appContext,
+                                endpoint.host,
+                                endpoint.port
+                            )
+                        }
+                    }
+                } else if (endpoint == null &&
+                    floatingPairingOverlay.isVisible &&
+                    !floatingPairingOverlay.isManualMode
                 ) {
-                    runCatching {
-                        AdbPairingNotificationHelper.showPairingCodeHeadsUp(
-                            appContext,
-                            endpoint.host,
-                            endpoint.port
-                        )
+                    val connState = daemonBridge.connectionState.value
+                    if (connState != DaemonConnectionState.PAIRING &&
+                        connState != DaemonConnectionState.CONNECTING
+                    ) {
+                        floatingPairingOverlay.hide()
                     }
                 }
             }
@@ -811,9 +882,6 @@ class AppContainer(context: Context) {
         }
         _isPairingWatchActive.value = true
         daemonBridge.discovery.startDiscovery()
-        if (isOverlayGranted()) {
-            floatingPairingOverlay.show(startExpanded = false)
-        }
         runCatching { AdbPairingNotificationHelper.showWaitingNotification(appContext) }
         val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -916,9 +984,12 @@ class AppContainer(context: Context) {
         _isActivityResumed.value = resumed
         if (resumed) {
             _otherHomeInForeground.value = false
-            if (settingsStore.settingsFlow.value.appDpiScalingEnabled) {
+            val settings = settingsStore.settingsFlow.value
+            DisplayInsetsReader.ignoreHiddenNavBar = settings.hideNavBarEnabled
+            if (AppScalePreset.fromName(settings.appScalePreset) != AppScalePreset.OFF) {
                 scheduleSystemDensitySync(immediate = true)
             }
+            syncFastAnimationsAndNavBar()
             refreshMemoryAndSensors()
             if (tilingCoordinator.visibleWindows.value.isEmpty()) {
                 shaderEngine.setDesktopVisible(true)
@@ -976,6 +1047,9 @@ class AppContainer(context: Context) {
     fun openSetupWizard(launchActivityIfBackground: Boolean = true) {
         dismissAllPopups()
         _isSetupWizardOpen.value = true
+        if (!daemonBridge.isReady) {
+            daemonBridge.discovery.startDiscovery()
+        }
         taskbarOverlay.setHidden(true)
         windowChromeManager.setSuppressed(true)
         syncOverlayTrackpadAndCursorState()
@@ -1145,7 +1219,7 @@ class AppContainer(context: Context) {
 
     fun onLeavingToHomeSettings() {
         dismissAllPopups()
-        resetSystemDensityIfApplied()
+        restoreSystemOverridesOnExit()
         if (isNullImeActive()) {
             restorePreviousIme()
         }
@@ -1153,7 +1227,7 @@ class AppContainer(context: Context) {
 
     fun onActivityStopped() {
         if (!isDefaultHome() && tilingCoordinator.visibleWindows.value.isEmpty()) {
-            resetSystemDensityIfApplied()
+            restoreSystemOverridesOnExit()
             if (isNullImeActive()) {
                 restorePreviousIme()
             }
@@ -1295,8 +1369,8 @@ class AppContainer(context: Context) {
         if (isNullImeActive()) {
             restorePreviousIme()
         }
-        resetSystemDensityIfApplied()
-        // daemonBridge.destroy() synchronously sends CMD_SET_SYSTEM_CURSOR 1 and density reset before closing the socket.
+        restoreSystemOverridesOnExit()
+        // daemonBridge.destroy() synchronously restores cursor, density, animations, and nav bar before closing socket.
         daemonBridge.destroy()
     }
 
@@ -1392,7 +1466,7 @@ class AppContainer(context: Context) {
                     if (otherHome) {
                         if (!_otherHomeInForeground.value) {
                             _otherHomeInForeground.value = true
-                            resetSystemDensityIfApplied()
+                            restoreSystemOverridesOnExit()
                             syncOverlayTrackpadAndCursorState()
                             syncSystemCursorVisibility()
                         }
@@ -1401,9 +1475,13 @@ class AppContainer(context: Context) {
                         }
                     } else if (_otherHomeInForeground.value) {
                         _otherHomeInForeground.value = false
-                        if (settingsStore.settingsFlow.value.appDpiScalingEnabled) {
+                        val settings = settingsStore.settingsFlow.value
+                        DisplayInsetsReader.ignoreHiddenNavBar = settings.hideNavBarEnabled
+                        DisplayInsetsReader.clearCache()
+                        if (AppScalePreset.fromName(settings.appScalePreset) != AppScalePreset.OFF) {
                             scheduleSystemDensitySync(immediate = true)
                         }
+                        syncFastAnimationsAndNavBar()
                         syncOverlayTrackpadAndCursorState()
                         syncSystemCursorVisibility()
                     }
@@ -1795,9 +1873,9 @@ class AppContainer(context: Context) {
         if (daemonBridge.isReady) {
             daemonBridge.launchComponentInFreeform(pkg, cls, bounds.left, bounds.top, bounds.right, bounds.bottom)
             appScope.launch {
-                delay(90L)
+                delay(35L)
                 tilingCoordinator.syncFromPlatform()
-                delay(180L)
+                delay(90L)
                 tilingCoordinator.syncFromPlatform()
             }
             return
@@ -1880,6 +1958,7 @@ class AppContainer(context: Context) {
         private const val DENSITY_SYNC_DEBOUNCE_MS = 220L
         private const val UNROUTED_CLICK_TOAST_THROTTLE_MS = 8000L
         private const val PENDING_TRACKPAD_TTL_MS = 500L
+        private const val MAX_COMPENSATED_UI_SCALE = 3.20f
 
         private val IGNORED_SYSTEM_TASK_PACKAGES = setOf(
             "com.android.systemui",
@@ -1927,7 +2006,7 @@ class AppContainer(context: Context) {
         ): LayoutConstraints {
             val clampedScale = uiScale.coerceIn(
                 SettingsStore.MIN_UI_SCALE_PERCENT / 100f,
-                SettingsStore.MAX_UI_SCALE_PERCENT / 100f
+                MAX_COMPENSATED_UI_SCALE
             )
             val rawDensity = context.resources.displayMetrics.density
             val statusBarInset = if (insets.top > 0) {

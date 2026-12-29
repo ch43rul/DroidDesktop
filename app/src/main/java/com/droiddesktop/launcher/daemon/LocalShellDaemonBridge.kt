@@ -463,6 +463,46 @@ class LocalShellDaemonBridge(private val context: Context) {
         }.getOrDefault(false)
     }
 
+    fun setFastAnimations(enabled: Boolean) {
+        val flag = if (enabled) "1" else "0"
+        dispatchCommand("${DaemonProtocol.CMD_SET_FAST_ANIMATIONS} $flag")
+    }
+
+    fun setFastAnimationsSync(enabled: Boolean, timeoutMs: Long = CURSOR_RESTORE_TIMEOUT_MS): Boolean {
+        if (destroyed || socketExecutor.isShutdown || !isReady) return false
+        val flag = if (enabled) "1" else "0"
+        val cmd = "${DaemonProtocol.CMD_SET_FAST_ANIMATIONS} $flag"
+        val future = runCatching {
+            socketExecutor.submit<String?> { sendLineSync(cmd) }
+        }.getOrNull() ?: return false
+        return runCatching {
+            val resp = future.get(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+            resp != null && resp.startsWith(DaemonProtocol.RESP_OK)
+        }.onFailure {
+            future.cancel(true)
+        }.getOrDefault(false)
+    }
+
+    fun setNavBarHidden(hidden: Boolean) {
+        val flag = if (hidden) "1" else "0"
+        dispatchCommand("${DaemonProtocol.CMD_SET_NAV_BAR_HIDDEN} $flag")
+    }
+
+    fun setNavBarHiddenSync(hidden: Boolean, timeoutMs: Long = CURSOR_RESTORE_TIMEOUT_MS): Boolean {
+        if (destroyed || socketExecutor.isShutdown || !isReady) return false
+        val flag = if (hidden) "1" else "0"
+        val cmd = "${DaemonProtocol.CMD_SET_NAV_BAR_HIDDEN} $flag"
+        val future = runCatching {
+            socketExecutor.submit<String?> { sendLineSync(cmd) }
+        }.getOrNull() ?: return false
+        return runCatching {
+            val resp = future.get(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+            resp != null && resp.startsWith(DaemonProtocol.RESP_OK)
+        }.onFailure {
+            future.cancel(true)
+        }.getOrDefault(false)
+    }
+
     /**
      * Closes the local TCP socket without shutting down the remote daemon process so it can
      * be reconnected later without Wireless Debugging.
@@ -480,6 +520,8 @@ class LocalShellDaemonBridge(private val context: Context) {
         if (isReady) {
             setSystemCursorVisibilitySync(visible = true, timeoutMs = CURSOR_RESTORE_TIMEOUT_MS)
             resetDisplayDensitySync(timeoutMs = CURSOR_RESTORE_TIMEOUT_MS)
+            setFastAnimationsSync(enabled = false, timeoutMs = CURSOR_RESTORE_TIMEOUT_MS)
+            setNavBarHiddenSync(hidden = false, timeoutMs = CURSOR_RESTORE_TIMEOUT_MS)
         }
         destroyed = true
         discovery.stopDiscovery()

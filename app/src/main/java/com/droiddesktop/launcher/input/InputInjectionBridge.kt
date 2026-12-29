@@ -379,8 +379,8 @@ class InputInjectionBridge(
     }
 
     private companion object {
-        const val PASS_THROUGH_CLICK_MS = 65L
-        const val PASS_THROUGH_DOUBLE_CLICK_MS = 155L
+        const val PASS_THROUGH_CLICK_MS = 90L
+        const val PASS_THROUGH_DOUBLE_CLICK_MS = 185L
         const val FOCUS_SWITCH_SETTLE_MS = 45L
     }
 }

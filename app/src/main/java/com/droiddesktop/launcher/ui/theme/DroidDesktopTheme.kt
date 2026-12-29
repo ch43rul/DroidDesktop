@@ -100,7 +100,7 @@ fun DroidDesktopTheme(
     content: @Composable () -> Unit
 ) {
     val baseDensity = LocalDensity.current
-    val clampedScale = uiScale.coerceIn(0.50f, 1.25f)
+    val clampedScale = uiScale.coerceIn(0.50f, 3.20f)
     val scaledDensity = remember(baseDensity.density, baseDensity.fontScale, clampedScale) {
         Density(
             density = baseDensity.density * clampedScale,

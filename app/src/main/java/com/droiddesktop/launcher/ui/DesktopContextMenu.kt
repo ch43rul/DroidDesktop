@@ -92,7 +92,7 @@ fun computeContextMenuBounds(
     rightInsetPx: Int = 0,
     topInsetPx: Int = 0
 ): PixelRect {
-    val effDensity = density * uiScale.coerceIn(0.50f, 1.25f)
+    val effDensity = density * uiScale.coerceIn(0.50f, 3.20f)
     val marginPx = (ContextMenuEdgeMarginDp.value * effDensity).roundToInt()
     val safeLeftInset = leftInsetPx.coerceAtLeast(0)
     val safeRightInset = rightInsetPx.coerceAtLeast(0)

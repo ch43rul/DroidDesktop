@@ -2,6 +2,30 @@ package com.droiddesktop.launcher.daemon
 
 import kotlin.math.roundToInt
 
+enum class AppScalePreset(
+    val label: String,
+    val densityMultiplier: Float?
+) {
+    OFF("OFF", null),
+    SCALE_50("50%", 0.65f),
+    SCALE_25("25%", 0.52f),
+    SCALE_15("15%", 0.42f),
+    SCALE_10("10%", 0.34f);
+
+    fun next(): AppScalePreset = when (this) {
+        OFF -> SCALE_50
+        SCALE_50 -> SCALE_25
+        SCALE_25 -> SCALE_15
+        SCALE_15 -> SCALE_10
+        SCALE_10 -> OFF
+    }
+
+    companion object {
+        fun fromName(raw: String?): AppScalePreset =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: OFF
+    }
+}
+
 /**
  * Pure JVM-testable policy governing opt-in bounded `wm density` overrides and self-healing
  * resets of leftover global overrides.
@@ -11,7 +35,7 @@ import kotlin.math.roundToInt
 object DensitySelfHealPolicy {
     const val KEY_DENSITY_HEALED_V026 = "density_self_heal_v026_done"
     const val RESET_ARG = "reset"
-    const val MIN_OVERRIDE_DPI = 200
+    const val MIN_OVERRIDE_DPI = 160
     const val MAX_OVERRIDE_DPI = 640
     private const val MIN_SCALE_PERCENT = 50
     private const val MAX_SCALE_PERCENT = 125
@@ -65,6 +89,18 @@ object DensitySelfHealPolicy {
         val clamped = scalePercent.coerceIn(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT)
         if (clamped == 100) return null
         return (physicalDpi * (clamped / 100f))
+            .roundToInt()
+            .coerceIn(MIN_OVERRIDE_DPI, MAX_OVERRIDE_DPI)
+    }
+
+    /**
+     * Computes a safe bounded target DPI for an [AppScalePreset] step (`OFF -> 50% -> 25% -> 15% -> 10%`),
+     * returning `null` when [preset] is [AppScalePreset.OFF] or [physicalDpi] is invalid.
+     */
+    fun computeTargetDpiForPreset(physicalDpi: Int, preset: AppScalePreset): Int? {
+        val multiplier = preset.densityMultiplier ?: return null
+        if (physicalDpi <= 0) return null
+        return (physicalDpi * multiplier)
             .roundToInt()
             .coerceIn(MIN_OVERRIDE_DPI, MAX_OVERRIDE_DPI)
     }

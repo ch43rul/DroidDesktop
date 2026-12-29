@@ -24,21 +24,22 @@ if grep -rnE "(wm|window)[[:space:]]+density[[:space:]]+[0-9]" app/src/main/ >/d
   grep -rnE "(wm|window)[[:space:]]+density[[:space:]]+[0-9]" app/src/main/ >&2
 elif ! grep -q "val appDpiScalingEnabled: Boolean = false" app/src/main/java/com/droiddesktop/launcher/core/SettingsStore.kt; then
   fail "appDpiScalingEnabled must default to false in SettingsStore.kt"
-elif ! grep -q "const val MIN_OVERRIDE_DPI = 200" app/src/main/java/com/droiddesktop/launcher/daemon/DensitySelfHealPolicy.kt || \
+elif ! grep -q "const val MIN_OVERRIDE_DPI = 160" app/src/main/java/com/droiddesktop/launcher/daemon/DensitySelfHealPolicy.kt || \
      ! grep -q "const val MAX_OVERRIDE_DPI = 640" app/src/main/java/com/droiddesktop/launcher/daemon/DensitySelfHealPolicy.kt; then
-  fail "Safe DPI bounds (200..640) missing in DensitySelfHealPolicy.kt"
+  fail "Safe DPI bounds (160..640) missing in DensitySelfHealPolicy.kt"
 else
-  pass "Safe opt-in DPI scaling (default false, bounded 200..640, no hardcoded numeric commands)"
+  pass "Safe opt-in DPI scaling (default false, bounded 160..640, no hardcoded numeric commands)"
 fi
 
-# 3. Zero RESIZE_DRAIN_PACING_MS and daemon auto-resets density on disconnect/shutdown.
+# 3. Zero RESIZE_DRAIN_PACING_MS and daemon auto-resets density/animations/nav bar on disconnect/shutdown.
 if grep -rnE "\bRESIZE_DRAIN_PACING_MS\b" app/src/main/ >/dev/null 2>&1; then
   fail "Deprecated blocking resize pacing found"
   grep -rnE "\bRESIZE_DRAIN_PACING_MS\b" app/src/main/ >&2
-elif ! grep -q "resetDisplayDensityImmediate()" app/src/main/java/com/droiddesktop/launcher/daemon/DroidDesktopDaemonMain.kt; then
-  fail "Daemon disconnect/shutdown auto-reset resetDisplayDensityImmediate() missing"
+elif ! grep -q "restoreAllSystemOverridesImmediate()" app/src/main/java/com/droiddesktop/launcher/daemon/DroidDesktopDaemonMain.kt || \
+     ! grep -q "resetDisplayDensityImmediate()" app/src/main/java/com/droiddesktop/launcher/daemon/DroidDesktopDaemonMain.kt; then
+  fail "Daemon disconnect/shutdown auto-reset restoreAllSystemOverridesImmediate() missing"
 else
-  pass "Zero RESIZE_DRAIN_PACING_MS and daemon disconnect DPI auto-reset present"
+  pass "Zero RESIZE_DRAIN_PACING_MS and daemon disconnect override auto-reset present"
 fi
 
 # 4. Zero executable FLAG_BLUR_BEHIND/blurBehindRadius in chrome, keyboard, ghost, or pairing overlays.
@@ -53,13 +54,18 @@ else
   pass "Zero FLAG_BLUR_BEHIND on chrome/keyboard/ghost/pairing overlays"
 fi
 
-# 5. Zero composition-scope cursorPosition/tiltVector collectAsState in hot shaders.
+# 5. Zero composition-scope cursorPosition/tiltVector collectAsState in hot shaders, static default wallpaper, and zero fullscreen chrome canvas.
 if grep -nE "(cursorPosition|tiltVector)\.collectAsState" \
   app/src/main/java/com/droiddesktop/launcher/shader/LiquidGlassModifier.kt \
   app/src/main/java/com/droiddesktop/launcher/shader/LiquidMeshWallpaper.kt >/dev/null 2>&1; then
   fail "Composition-scope cursorPosition/tiltVector collectAsState found in shader layer"
+elif grep -q "withFrameNanos" app/src/main/java/com/droiddesktop/launcher/shader/LiquidMeshWallpaper.kt; then
+  fail "Animated withFrameNanos loop still present in LiquidMeshWallpaper.kt"
+elif grep -nE "MATCH_PARENT|ChromeCanvasView" app/src/main/java/com/droiddesktop/launcher/tiling/WindowChromeOverlayManager.kt | \
+     grep -vE ":[[:space:]]*(//|\*|/\*)" >/dev/null 2>&1; then
+  fail "Fullscreen ChromeCanvasView/MATCH_PARENT still present in WindowChromeOverlayManager.kt"
 else
-  pass "Zero hot cursor/tilt collectAsState in shaders"
+  pass "Static default wallpaper, non-occluding titlebar chrome, and zero hot collectAsState"
 fi
 
 # 6. FLAG_ACTIVITY_NO_ANIMATION enforced in DaemonLaunchFlags and AppContainer.

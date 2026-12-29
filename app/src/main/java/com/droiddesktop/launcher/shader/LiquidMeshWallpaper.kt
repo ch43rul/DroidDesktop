@@ -5,43 +5,36 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
-import android.graphics.Paint
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.net.Uri
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import com.droiddesktop.launcher.ui.theme.GlassPalette
+import androidx.compose.ui.res.painterResource
+import com.droiddesktop.launcher.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.max
 
 /**
- * Interactive desktop wallpaper surface supporting:
- * - [WallpaperMode.LIQUID_MESH]: domain-warped AGSL caustic glass ribbons paced strictly at
- *   `effectivePreset.targetFps` (120/60/30fps) and **completely paused (0% GPU/CPU)** whenever
- *   [LiquidGlassShaderEngine.isDesktopVisible] is `false`.
+ * Zero-FPS static desktop wallpaper surface (zero continuous shader/frame loops):
+ * - [WallpaperMode.LIQUID_MESH]: static high-resolution dark glass ribbon image
+ *   (`R.drawable.default_desktop_wallpaper`) — zero GPU animation overhead.
  * - [WallpaperMode.GALLERY_IMAGE]: safe off-main-thread downsampled [Bitmap] decoding with
  *   `inSampleSize` bounding to avoid OOM.
  * - [WallpaperMode.SYSTEM_WALLPAPER]: best-effort Android [WallpaperManager] drawable load with
@@ -55,8 +48,6 @@ fun LiquidMeshWallpaper(
     customWallpaperUri: String? = null
 ) {
     val context = LocalContext.current
-    val isDesktopVisible by shaderEngine.isDesktopVisible.collectAsState()
-    val effectivePreset by shaderEngine.effectivePreset.collectAsState()
 
     val maxBitmapDim = remember(context) {
         val dm = context.resources.displayMetrics
@@ -115,12 +106,7 @@ fun LiquidMeshWallpaper(
                     )
                 }
             } else {
-                LiquidMeshCanvas(
-                    modifier = modifier,
-                    shaderEngine = shaderEngine,
-                    isDesktopVisible = isDesktopVisible,
-                    effectivePreset = effectivePreset
-                )
+                StaticDefaultWallpaper(modifier = modifier)
             }
         }
 
@@ -141,7 +127,6 @@ fun LiquidMeshWallpaper(
                     )
                 }
             } else {
-                // Transparent obsidian wash lets system wallpaper show through when permission is restricted.
                 Box(
                     modifier = modifier
                         .fillMaxSize()
@@ -159,127 +144,19 @@ fun LiquidMeshWallpaper(
         }
 
         WallpaperMode.LIQUID_MESH -> {
-            LiquidMeshCanvas(
-                modifier = modifier,
-                shaderEngine = shaderEngine,
-                isDesktopVisible = isDesktopVisible,
-                effectivePreset = effectivePreset
-            )
+            StaticDefaultWallpaper(modifier = modifier)
         }
     }
 }
 
 @Composable
-private fun LiquidMeshCanvas(
-    modifier: Modifier,
-    shaderEngine: LiquidGlassShaderEngine,
-    isDesktopVisible: Boolean,
-    effectivePreset: GlassQualityPreset
-) {
-    val shader = remember(shaderEngine) {
-        shaderEngine.getOrCreateShader(
-            LiquidGlassShaders.KEY_LIQUID_MESH,
-            LiquidGlassShaders.LIQUID_MESH_WALLPAPER_AGSL
-        )
-    }
-    val paint = remember { Paint(Paint.ANTI_ALIAS_FLAG) }
-    val timeSec = remember { mutableFloatStateOf(0f) }
-
-    // Zero-overhead pause: exits immediately without scheduling any frame callback when hidden.
-    LaunchedEffect(isDesktopVisible, effectivePreset, shader) {
-        if (!isDesktopVisible || shader == null) return@LaunchedEffect
-
-        val targetFps = effectivePreset.targetFps.coerceAtLeast(1)
-        val minIntervalNanos = 1_000_000_000L / targetFps
-        // 0.5ms jitter tolerance prevents accidental halving on 60/120Hz displays.
-        val toleranceNanos = 500_000L
-        var lastFrameNanos = 0L
-        var lastEmitNanos = 0L
-
-        while (true) {
-            withFrameNanos { frameNanos ->
-                if (lastFrameNanos != 0L) {
-                    val deltaSec = ((frameNanos - lastFrameNanos) / 1_000_000_000f)
-                        .coerceIn(0f, 0.05f)
-                    if (frameNanos - lastEmitNanos >= minIntervalNanos - toleranceNanos) {
-                        timeSec.floatValue += deltaSec
-                        lastEmitNanos = frameNanos
-                        lastFrameNanos = frameNanos
-                    }
-                } else {
-                    lastFrameNanos = frameNanos
-                    lastEmitNanos = frameNanos
-                }
-            }
-        }
-    }
-
-    Canvas(modifier = modifier.fillMaxSize()) {
-        val w = size.width
-        val h = size.height
-        if (w <= 0f || h <= 0f) return@Canvas
-
-        val t = timeSec.floatValue
-        val cursorPos = shaderEngine.cursorPosition.value
-        val tilt = shaderEngine.tiltVector.value
-        val nativeCanvas = drawContext.canvas.nativeCanvas
-        val renderedShader = if (shader != null && nativeCanvas.isHardwareAccelerated) {
-            runCatching {
-                val safeCursorX = if (cursorPos == Offset.Zero) w * 0.5f else cursorPos.x
-                val safeCursorY = if (cursorPos == Offset.Zero) h * 0.45f else cursorPos.y
-                shader.setFloatUniform("uResolution", w.coerceAtLeast(1f), h.coerceAtLeast(1f))
-                shader.setFloatUniform("uTime", t)
-                shader.setFloatUniform("uCursorX", safeCursorX)
-                shader.setFloatUniform("uCursorY", safeCursorY)
-                shader.setFloatUniform("uTiltX", tilt.first)
-                shader.setFloatUniform("uTiltY", tilt.second)
-                paint.shader = shader
-                nativeCanvas.drawRect(0f, 0f, w, h, paint)
-                true
-            }.getOrDefault(false)
-        } else {
-            false
-        }
-
-        if (!renderedShader) {
-            drawRect(
-                brush = Brush.linearGradient(
-                    colors = listOf(
-                        GlassPalette.DeepObsidian,
-                        Color(0xFF0E1D36),
-                        Color(0xFF142144),
-                        GlassPalette.DeepObsidian
-                    ),
-                    start = Offset.Zero,
-                    end = Offset(w, h)
-                )
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        GlassPalette.PrismCyan.copy(alpha = 0.22f),
-                        Color.Transparent
-                    ),
-                    center = Offset(w * 0.28f, h * 0.32f),
-                    radius = max(w, h) * 0.48f
-                ),
-                radius = max(w, h) * 0.48f,
-                center = Offset(w * 0.28f, h * 0.32f)
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        GlassPalette.PrismViolet.copy(alpha = 0.20f),
-                        Color.Transparent
-                    ),
-                    center = Offset(w * 0.74f, h * 0.68f),
-                    radius = max(w, h) * 0.50f
-                ),
-                radius = max(w, h) * 0.50f,
-                center = Offset(w * 0.74f, h * 0.68f)
-            )
-        }
-    }
+private fun StaticDefaultWallpaper(modifier: Modifier = Modifier) {
+    Image(
+        painter = painterResource(id = R.drawable.default_desktop_wallpaper),
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = modifier.fillMaxSize()
+    )
 }
 
 private fun decodeDownsampledUri(context: Context, uriString: String, maxDim: Int): Bitmap? {

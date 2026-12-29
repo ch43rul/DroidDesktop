@@ -6,7 +6,6 @@ import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Handler
@@ -62,7 +61,6 @@ private class CachedTitlebarDrawEntry(
     val maximizeRect: PixelRect,
     val closeRect: PixelRect,
     val dragRect: PixelRect,
-    val occluderRects: List<PixelRect>,
     val isFocused: Boolean,
     val isMaximized: Boolean,
     val isSwapPreviewTarget: Boolean,
@@ -92,7 +90,8 @@ private data class TouchSpanSpec(
     val minimizeRect: PixelRect,
     val maximizeRect: PixelRect,
     val closeRect: PixelRect,
-    val dragRect: PixelRect
+    val dragRect: PixelRect,
+    val drawEntry: CachedTitlebarDrawEntry
 )
 
 private data class ResizeTouchSpec(
@@ -102,12 +101,12 @@ private data class ResizeTouchSpec(
 )
 
 /**
- * Option A single-surface native Canvas window chrome overlay:
- * - 1 non-touchable `MATCH_PARENT` [ChromeCanvasView] rendering ALL visible titlebars & corner
- *   resize L-grips strictly back-to-front with exact `clipOutRect` occlusion subtraction
- *   (zero `FLAG_BLUR_BEHIND`, zero Compose, zero allocations in `onDraw()`).
- * - Recycled pools of tiny transparent native touch views covering only unoccluded titlebar
- *   spans and resize handles (zero `removeViewImmediate` flicker during updates).
+ * Zero-occlusion recycled native Canvas titlebar & invisible perimeter resize pool:
+ * - ZERO `MATCH_PARENT` window covering app content (completely eliminates Android 12–15
+ *   `BLOCK_UNTRUSTED_TOUCHES` and `filterTouchesWhenObscured` lockouts inside Gallery & 3P apps).
+ * - Each recycled `TitlebarSpanView` renders strictly inside its unoccluded titlebar strip
+ *   (`visibleRect` from [WindowOcclusionSolver]) with zero `FLAG_BLUR_BEHIND`, zero Compose,
+ *   and zero permanent blue corner grips.
  */
 class WindowChromeOverlayManager(
     private val context: Context,
@@ -131,8 +130,9 @@ class WindowChromeOverlayManager(
         var isAttached: Boolean = false
     )
 
-    private inner class ChromeCanvasView(context: Context) : View(context) {
-        private val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+    private inner class TitlebarSpanView(context: Context) : View(context) {
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        private val doubleTapTimeoutMs = ViewConfiguration.getDoubleTapTimeout().toLong()
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -140,51 +140,41 @@ class WindowChromeOverlayManager(
             strokeJoin = Paint.Join.ROUND
         }
         private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            isSubpixelText = true
-        }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { isSubpixelText = true }
         private val initialPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textAlign = Paint.Align.CENTER
             isFakeBoldText = true
         }
-        private val gripLenPx = 18f * density
-        private val gripStrokePx = 2.6f * density
-        private val gripGlowPx = 5.0f * density
-        private var entries: List<CachedTitlebarDrawEntry> = emptyList()
-        private var drawActive = false
 
-        fun updateEntries(newEntries: List<CachedTitlebarDrawEntry>) {
-            entries = newEntries
-            drawActive = newEntries.isNotEmpty()
-            val targetVis = if (drawActive) VISIBLE else GONE
-            if (visibility != targetVis) {
-                visibility = targetVis
+        var spec: TouchSpanSpec? = null
+            set(value) {
+                field = value
+                if (value != null && visibility == VISIBLE) {
+                    invalidate()
+                }
             }
-            if (drawActive) {
-                invalidate()
-            }
-        }
+
+        private var downRawX = 0f
+        private var downRawY = 0f
+        private var lastRawX = 0f
+        private var lastRawY = 0f
+        private var dragging = false
+        private var inDragArea = false
+        private var pressedBtn: Int = BTN_NONE
+        private var lastTapMs = 0L
+        private var lastTapWindowId = ""
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (!drawActive || entries.isEmpty()) return
-
-            for (i in entries.indices) {
-                val e = entries[i]
-                val save = canvas.save()
-                try {
-                    val occ = e.occluderRects
-                    for (j in occ.indices) {
-                        val r = occ[j]
-                        canvas.clipOutRect(r.left, r.top, r.right, r.bottom)
-                    }
-                    drawTitlebar(canvas, e)
-                    if (!e.isMaximized && !e.fullSlotRect.isEmpty()) {
-                        drawCornerResizeGrips(canvas, e)
-                    }
-                } finally {
-                    canvas.restoreToCount(save)
-                }
+            val s = spec ?: return
+            val e = s.drawEntry
+            val save = canvas.save()
+            try {
+                // Translate screen-space geometry into this clipped titlebar span window.
+                canvas.translate(-s.spanRect.left.toFloat(), -s.spanRect.top.toFloat())
+                drawTitlebar(canvas, e)
+            } finally {
+                canvas.restoreToCount(save)
             }
         }
 
@@ -277,44 +267,6 @@ class WindowChromeOverlayManager(
                 canvas.drawLine(cx + iconHalf, cy - iconHalf, cx - iconHalf, cy + iconHalf, strokePaint)
             }
         }
-
-        private fun drawCornerResizeGrips(canvas: Canvas, e: CachedTitlebarDrawEntry) {
-            val l = e.fullSlotRect.left.toFloat()
-            val r = e.fullSlotRect.right.toFloat()
-            val b = e.fullSlotRect.bottom.toFloat()
-            val len = gripLenPx.coerceAtMost(minOf(e.fullSlotRect.width, e.fullSlotRect.height) * 0.25f)
-            if (len < 4f) return
-
-            strokePaint.color = if (e.isFocused) COLOR_GRIP_GLOW_FOCUSED else COLOR_GRIP_GLOW_IDLE
-            strokePaint.strokeWidth = gripGlowPx
-            canvas.drawLine(l + 1f, b - 1f, l + 1f + len, b - 1f, strokePaint)
-            canvas.drawLine(l + 1f, b - 1f - len, l + 1f, b - 1f, strokePaint)
-            canvas.drawLine(r - 1f - len, b - 1f, r - 1f, b - 1f, strokePaint)
-            canvas.drawLine(r - 1f, b - 1f - len, r - 1f, b - 1f, strokePaint)
-
-            strokePaint.color = if (e.isFocused) COLOR_PRISM_CYAN else COLOR_GRIP_CORNER_IDLE
-            strokePaint.strokeWidth = gripStrokePx
-            canvas.drawLine(l + 1f, b - 1f, l + 1f + len, b - 1f, strokePaint)
-            canvas.drawLine(l + 1f, b - 1f - len, l + 1f, b - 1f, strokePaint)
-            canvas.drawLine(r - 1f - len, b - 1f, r - 1f, b - 1f, strokePaint)
-            canvas.drawLine(r - 1f, b - 1f - len, r - 1f, b - 1f, strokePaint)
-        }
-    }
-
-    private inner class TitlebarTouchView(context: Context) : View(context) {
-        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
-        private val doubleTapTimeoutMs = ViewConfiguration.getDoubleTapTimeout().toLong()
-        var spec: TouchSpanSpec? = null
-
-        private var downRawX = 0f
-        private var downRawY = 0f
-        private var lastRawX = 0f
-        private var lastRawY = 0f
-        private var dragging = false
-        private var inDragArea = false
-        private var pressedBtn: Int = BTN_NONE
-        private var lastTapMs = 0L
-        private var lastTapWindowId = ""
 
         override fun onTouchEvent(ev: MotionEvent): Boolean {
             val s = spec ?: return false
@@ -451,10 +403,9 @@ class WindowChromeOverlayManager(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val titlebarTouchPool = ArrayList<TouchPoolSlot>(MAX_TITLEBAR_TOUCH_SLOTS)
     private val resizeTouchPool = ArrayList<TouchPoolSlot>(MAX_RESIZE_TOUCH_SLOTS)
-    private var canvasView: ChromeCanvasView? = null
-    private var canvasParams: WindowManager.LayoutParams? = null
     private var windowManager: WindowManager? = null
     private var suppressed = false
+    private var hadVisibleChrome = false
 
     private var lastSlots: List<TileSlot> = emptyList()
     private var lastWindowsById: Map<String, ManagedWindow> = emptyMap()
@@ -470,52 +421,18 @@ class WindowChromeOverlayManager(
 
     fun attach(windowManager: WindowManager) {
         runOnMain {
-            if (this.windowManager === windowManager && canvasView != null) {
+            if (this.windowManager === windowManager && titlebarTouchPool.isNotEmpty()) {
                 return@runOnMain
             }
             detachInternal()
             this.windowManager = windowManager
 
-            val cv = ChromeCanvasView(context).apply {
-                isClickable = false
-                isFocusable = false
-                isFocusableInTouchMode = false
-                visibility = View.GONE
-            }
-            val cParams = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.LEFT
-                windowAnimations = 0
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                title = "DroidDesktopWindowChrome"
-            }
-            val addedCanvas = runCatching {
-                windowManager.addView(cv, cParams)
-                true
-            }.getOrDefault(false)
-            if (!addedCanvas) {
-                this.windowManager = null
-                return@runOnMain
-            }
-            canvasView = cv
-            canvasParams = cParams
-
             repeat(MAX_TITLEBAR_TOUCH_SLOTS) {
-                val tv = TitlebarTouchView(context).apply {
+                val tv = TitlebarSpanView(context).apply {
                     visibility = View.GONE
                     isFocusable = false
                 }
-                val params = createTouchSlotParams("DroidDesktopTitlebarTouch")
+                val params = createTouchSlotParams("DroidDesktopTitlebarSpan", activeAlpha = 1f)
                 val added = runCatching {
                     windowManager.addView(tv, params)
                     true
@@ -528,7 +445,7 @@ class WindowChromeOverlayManager(
                     visibility = View.GONE
                     isFocusable = false
                 }
-                val params = createTouchSlotParams("DroidDesktopResizeTouch")
+                val params = createTouchSlotParams("DroidDesktopResizeTouch", activeAlpha = 0.01f)
                 val added = runCatching {
                     windowManager.addView(rv, params)
                     true
@@ -566,7 +483,7 @@ class WindowChromeOverlayManager(
             lastFocusedWindowId = focusedWindowId
             lastSwapPreviewTargetId = swapPreviewTargetId
             lastQualityPreset = qualityPreset
-            lastUiScale = uiScale.coerceIn(0.50f, 1.25f)
+            lastUiScale = uiScale.coerceIn(0.50f, 3.20f)
             lastPlatformZOrderTaskIds = platformZOrderTaskIds
 
             val wm = windowManager ?: return@runOnMain
@@ -583,10 +500,10 @@ class WindowChromeOverlayManager(
     }
 
     private fun clearRenderedChrome(wm: WindowManager) {
-        canvasView?.updateEntries(emptyList())
+        hadVisibleChrome = false
         for (slot in titlebarTouchPool) {
             hideTouchSlot(wm, slot)
-            (slot.view as? TitlebarTouchView)?.spec = null
+            (slot.view as? TitlebarSpanView)?.spec = null
         }
         for (slot in resizeTouchPool) {
             hideTouchSlot(wm, slot)
@@ -613,13 +530,9 @@ class WindowChromeOverlayManager(
         }
         resizeTouchPool.clear()
 
-        canvasView?.let { cv ->
-            if (wm != null) runCatching { wm.removeViewImmediate(cv) }
-        }
-        canvasView = null
-        canvasParams = null
         windowManager = null
         suppressed = false
+        hadVisibleChrome = false
         lastSlots = emptyList()
         lastWindowsById = emptyMap()
         lastFocusedWindowId = null
@@ -629,8 +542,6 @@ class WindowChromeOverlayManager(
     }
 
     private fun applyChromeInternal(wm: WindowManager) {
-        val cv = canvasView ?: return
-        val wasCanvasHidden = cv.visibility != View.VISIBLE
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
         val scalePx = density * lastUiScale
         val capped = lastSlots.take(TilingLayoutEngine.MAX_VISIBLE_TILES)
@@ -643,10 +554,10 @@ class WindowChromeOverlayManager(
         val clippedList = WindowOcclusionSolver.computeClippedTitlebars(ordered)
         val optical = LiquidGlassMath.opticalParamsFor(lastQualityPreset)
 
-        val edgeThicknessPx = (EDGE_HANDLE_THICKNESS_DP * density).roundToInt().coerceAtLeast(8)
-        val cornerSizePx = (CORNER_HANDLE_SIZE_DP * density).roundToInt().coerceAtLeast(24)
+        val edgeThicknessPx = (EDGE_HANDLE_THICKNESS_DP * density).roundToInt().coerceAtLeast(6)
+        val cornerSizePx = (CORNER_HANDLE_SIZE_DP * density).roundToInt().coerceAtLeast(18)
 
-        val drawEntries = ArrayList<CachedTitlebarDrawEntry>(clippedList.size)
+        val drawEntriesById = HashMap<String, CachedTitlebarDrawEntry>(clippedList.size)
         val hitTargets = ArrayList<TitlebarHitTarget>(clippedList.size)
         val titlebarSpans = ArrayList<TouchSpanSpec>(MAX_TITLEBAR_TOUCH_SLOTS)
         val resizeTouches = ArrayList<ResizeTouchSpec>(MAX_RESIZE_TOUCH_SLOTS)
@@ -689,17 +600,15 @@ class WindowChromeOverlayManager(
             }
 
             if (!clipped.isFullyOccluded) {
-                drawEntries.add(
-                    buildDrawEntry(
-                        window = window,
-                        tile = tile,
-                        clipped = clipped,
-                        buttons = buttons,
-                        isFocused = isFocused,
-                        isSwap = isSwap,
-                        tintAlpha = optical.tintAlpha,
-                        scalePx = scalePx
-                    )
+                drawEntriesById[window.id] = buildDrawEntry(
+                    window = window,
+                    tile = tile,
+                    clipped = clipped,
+                    buttons = buttons,
+                    isFocused = isFocused,
+                    isSwap = isSwap,
+                    tintAlpha = optical.tintAlpha,
+                    scalePx = scalePx
                 )
             }
 
@@ -722,12 +631,13 @@ class WindowChromeOverlayManager(
             )
         }
 
-        // Front-to-back touch assignment so topmost windows always win if pool saturates.
+        // Front-to-back assignment so topmost windows always win if pool saturates.
         for (i in clippedList.indices.reversed()) {
             val clipped = clippedList[i]
             if (clipped.isFullyOccluded) continue
             val tile = clipped.slot
             val window = lastWindowsById[tile.windowId] ?: continue
+            val drawEntry = drawEntriesById[window.id] ?: continue
             val buttons = computeButtonRects(tile.titlebarRect, computeButtonMetrics(tile.titlebarRect, scalePx))
             for (span in clipped.visibleRects) {
                 if (titlebarSpans.size >= MAX_TITLEBAR_TOUCH_SLOTS) break
@@ -738,7 +648,8 @@ class WindowChromeOverlayManager(
                         minimizeRect = buttons.minimize,
                         maximizeRect = buttons.maximize,
                         closeRect = buttons.close,
-                        dragRect = buttons.drag
+                        dragRect = buttons.drag,
+                        drawEntry = drawEntry
                     )
                 )
             }
@@ -757,18 +668,17 @@ class WindowChromeOverlayManager(
             }
         }
 
-        cv.updateEntries(drawEntries)
-
         for (i in titlebarTouchPool.indices) {
             val slot = titlebarTouchPool[i]
             val span = titlebarSpans.getOrNull(i)
-            val tv = slot.view as TitlebarTouchView
+            val tv = slot.view as TitlebarSpanView
             if (span == null || span.spanRect.isEmpty()) {
                 tv.spec = null
                 hideTouchSlot(wm, slot)
             } else {
                 tv.spec = span
-                showTouchSlot(wm, slot, span.spanRect)
+                showTouchSlot(wm, slot, span.spanRect, activeAlpha = 1f)
+                tv.invalidate()
             }
         }
 
@@ -781,14 +691,16 @@ class WindowChromeOverlayManager(
                 hideTouchSlot(wm, slot)
             } else {
                 rv.spec = rt
-                showTouchSlot(wm, slot, rt.rect)
+                showTouchSlot(wm, slot, rt.rect, activeAlpha = 0.01f)
             }
         }
 
+        val nowVisible = titlebarSpans.isNotEmpty()
         onHitTargetsUpdated(hitTargets)
-        if (wasCanvasHidden && drawEntries.isNotEmpty()) {
+        if (!hadVisibleChrome && nowVisible) {
             onOverlayShown()
         }
+        hadVisibleChrome = nowVisible
     }
 
     private fun buildDrawEntry(
@@ -873,7 +785,6 @@ class WindowChromeOverlayManager(
             maximizeRect = buttons.maximize,
             closeRect = buttons.close,
             dragRect = buttons.drag,
-            occluderRects = clipped.occluderRects,
             isFocused = isFocused,
             isMaximized = window.isMaximized,
             isSwapPreviewTarget = isSwap,
@@ -939,7 +850,7 @@ class WindowChromeOverlayManager(
         return result
     }
 
-    private fun showTouchSlot(wm: WindowManager, slot: TouchPoolSlot, rect: PixelRect) {
+    private fun showTouchSlot(wm: WindowManager, slot: TouchPoolSlot, rect: PixelRect, activeAlpha: Float) {
         val params = slot.layoutParams
         val wasHidden = slot.view.visibility != View.VISIBLE
         val targetFlags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
@@ -948,12 +859,14 @@ class WindowChromeOverlayManager(
             params.y != rect.top ||
             params.width != rect.width ||
             params.height != rect.height ||
-            params.flags != targetFlags
+            params.flags != targetFlags ||
+            params.alpha != activeAlpha
         params.x = rect.left
         params.y = rect.top
         params.width = rect.width.coerceAtLeast(1)
         params.height = rect.height.coerceAtLeast(1)
         params.flags = targetFlags
+        params.alpha = activeAlpha
         slot.view.visibility = View.VISIBLE
         if (slot.isAttached) {
             if (changed) {
@@ -969,7 +882,8 @@ class WindowChromeOverlayManager(
 
     private fun hideTouchSlot(wm: WindowManager, slot: TouchPoolSlot) {
         if (slot.view.visibility == View.GONE &&
-            (slot.layoutParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
+            (slot.layoutParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0 &&
+            slot.layoutParams.alpha == 0f
         ) {
             return
         }
@@ -979,13 +893,14 @@ class WindowChromeOverlayManager(
         params.y = -10000
         params.width = 1
         params.height = 1
+        params.alpha = 0f
         params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         if (slot.isAttached) {
             runCatching { wm.updateViewLayout(slot.view, params) }
         }
     }
 
-    private fun createTouchSlotParams(titleName: String): WindowManager.LayoutParams =
+    private fun createTouchSlotParams(titleName: String, activeAlpha: Float): WindowManager.LayoutParams =
         WindowManager.LayoutParams(
             1,
             1,
@@ -993,12 +908,14 @@ class WindowChromeOverlayManager(
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.LEFT
             x = -10000
             y = -10000
+            alpha = 0f
             windowAnimations = 0
             layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -1053,8 +970,8 @@ class WindowChromeOverlayManager(
     private companion object {
         const val MAX_TITLEBAR_TOUCH_SLOTS = 12
         const val MAX_RESIZE_TOUCH_SLOTS = 16
-        const val EDGE_HANDLE_THICKNESS_DP = 10f
-        const val CORNER_HANDLE_SIZE_DP = 28f
+        const val EDGE_HANDLE_THICKNESS_DP = 6f
+        const val CORNER_HANDLE_SIZE_DP = 20f
 
         const val BTN_NONE = 0
         const val BTN_MIN = 1
@@ -1069,9 +986,6 @@ class WindowChromeOverlayManager(
         val COLOR_PRISM_ROSE = 0xFFFF6B8A.toInt()
         val COLOR_GRIP_ACTIVE = 0xC872E8FF.toInt()
         val COLOR_GRIP_IDLE = 0x998EA6C2.toInt()
-        val COLOR_GRIP_GLOW_FOCUSED = 0x4472E8FF
-        val COLOR_GRIP_GLOW_IDLE = 0x2272E8FF
-        val COLOR_GRIP_CORNER_IDLE = 0x9972E8FF.toInt()
         val COLOR_BADGE_FOCUSED = 0x4072E8FF
         val COLOR_BADGE_IDLE = 0x2E1A304A
         val COLOR_BORDER_SUBTLE = 0x44A7DCFF

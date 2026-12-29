@@ -105,15 +105,9 @@ class GenieEffectOverlay(
         isOpening: Boolean,
         onFinished: () -> Unit
     ) {
-        runOnMain {
-            val view = bloomView
-            if (view == null || rect.isEmpty()) {
-                onFinished()
-                return@runOnMain
-            }
-            // Keep overlay attached below cursor without invoking onShown/bringCursorToFront churn.
-            view.enqueue(rect, iconX, iconY, isOpening, onFinished)
-        }
+        // Zero-delay instant snap: skip synthetic fullscreen bloom overlay so window open,
+        // minimize, and split-screen transitions never glitch or lag behind WMS.
+        onFinished()
     }
 
     private fun detachInternal() {

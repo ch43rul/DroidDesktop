@@ -44,13 +44,14 @@ class LiquidCursorOverlay(
     private var cursorView: LiquidCursorView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var collectorScope: CoroutineScope? = null
+    private val safeCursorAlpha: Float = resolveSafeOverlayAlpha(context)
     private var uiScale: Float = 0.80f
 
     val isShowing: Boolean
         get() = cursorView != null
 
     fun setUiScale(scale: Float) {
-        val clamped = if (scale.isFinite()) scale.coerceIn(0.50f, 1.25f) else 0.80f
+        val clamped = if (scale.isFinite()) scale.coerceIn(0.50f, 3.20f) else 0.80f
         runOnMain {
             uiScale = clamped
             cursorView?.setUiScale(clamped)
@@ -82,6 +83,7 @@ class LiquidCursorOverlay(
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
+                alpha = if (initial.visible) safeCursorAlpha else 0f
                 windowAnimations = 0
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -100,6 +102,11 @@ class LiquidCursorOverlay(
                 collectorScope = scope
                 scope.launch {
                     cursorState.collect { state ->
+                        val targetAlpha = if (state.visible) safeCursorAlpha else 0f
+                        if (params.alpha != targetAlpha) {
+                            params.alpha = targetAlpha
+                            runCatching { windowManager.updateViewLayout(view, params) }
+                        }
                         view.applyState(state, triggerRipple = true)
                     }
                 }
@@ -174,6 +181,14 @@ class LiquidCursorOverlay(
     }
 }
 
+private fun resolveSafeOverlayAlpha(context: Context): Float {
+    val maxOpacity = runCatching {
+        context.getSystemService(android.hardware.input.InputManager::class.java)
+            ?.maximumObscuringOpacityForTouch
+    }.getOrNull() ?: 0.8f
+    return (maxOpacity - 0.08f).coerceIn(0.50f, 0.72f)
+}
+
 private class LiquidCursorView(context: Context) : View(context) {
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -217,7 +232,7 @@ private class LiquidCursorView(context: Context) : View(context) {
     private var uiScale: Float = 0.80f
 
     fun setUiScale(scale: Float) {
-        val clamped = if (scale.isFinite()) scale.coerceIn(0.50f, 1.25f) else 0.80f
+        val clamped = if (scale.isFinite()) scale.coerceIn(0.50f, 3.20f) else 0.80f
         if (abs(uiScale - clamped) < 0.001f) return
         uiScale = clamped
         if (cursorVisible || rippleActive) {
@@ -709,7 +724,7 @@ private class LiquidCursorView(context: Context) : View(context) {
     }
 
     private companion object {
-        const val CLICK_RIPPLE_DURATION_MS = 300L
+        const val CLICK_RIPPLE_DURATION_MS = 120L
         val FAST_OUT_SLOW_IN = PathInterpolator(0.4f, 0f, 0.2f, 1f)
 
         // Mirrors GlassPalette values without depending on Jetpack Compose Color.
