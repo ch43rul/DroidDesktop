@@ -129,6 +129,21 @@ class AppContainer(context: Context) {
     private val _isSetupWizardOpen = MutableStateFlow(false)
     val isSetupWizardOpen: StateFlow<Boolean> = _isSetupWizardOpen.asStateFlow()
 
+    private val _isSystemSettingsOpen = MutableStateFlow(false)
+    val isSystemSettingsOpen: StateFlow<Boolean> = _isSystemSettingsOpen.asStateFlow()
+
+    private val _systemSettingsInitialSection = MutableStateFlow("system")
+    val systemSettingsInitialSection: StateFlow<String> = _systemSettingsInitialSection.asStateFlow()
+
+    private val _isExitConfirmOpen = MutableStateFlow(false)
+    val isExitConfirmOpen: StateFlow<Boolean> = _isExitConfirmOpen.asStateFlow()
+
+    private val _isCleanExitInProgress = MutableStateFlow(false)
+    val isCleanExitInProgress: StateFlow<Boolean> = _isCleanExitInProgress.asStateFlow()
+
+    @Volatile
+    private var exitedToOtherLauncher: Boolean = false
+
     private val _isPairingOverlayOpen = MutableStateFlow(false)
     val isPairingOverlayOpen: StateFlow<Boolean> = _isPairingOverlayOpen.asStateFlow()
 
@@ -629,6 +644,31 @@ class AppContainer(context: Context) {
         }
     }
 
+    fun toggleDesktopTheme() {
+        val next = settingsStore.settingsFlow.value.desktopThemeMode.toggle()
+        setDesktopTheme(next)
+    }
+
+    fun setDesktopTheme(mode: com.droiddesktop.launcher.ui.theme.DesktopThemeMode) {
+        settingsStore.setDesktopThemeMode(mode)
+        windowChromeManager.setThemeMode(mode)
+        taskbarOverlay.setThemeMode(mode)
+        appScope.launch(Dispatchers.Main.immediate) {
+            Toast.makeText(appContext, "Tema: ${mode.displayName}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun onDesktopReentered() {
+        if (exitedToOtherLauncher) {
+            exitedToOtherLauncher = false
+            _otherHomeInForeground.value = false
+            if (daemonBridge.isReady) {
+                daemonBridge.enableFreeformSettings()
+                syncFastAnimationsAndNavBar()
+            }
+        }
+    }
+
     private fun observeFlows() {
         appScope.launch {
             settingsStore.settingsFlow.collect { settings ->
@@ -640,6 +680,8 @@ class AppContainer(context: Context) {
                     pendingTrackpadMode = null
                 }
                 shaderEngine.updateEffectivePreset(memoryGuard.effectivePreset(settings.glassQualityPreset))
+                windowChromeManager.setThemeMode(settings.desktopThemeMode)
+                taskbarOverlay.setThemeMode(settings.desktopThemeMode)
                 tilingCoordinator.setLayoutMode(settings.layoutMode)
                 floatingKeyboardOverlay.setCustomSizeRatios(
                     settings.keyboardCustomWidthRatio,
@@ -706,9 +748,11 @@ class AppContainer(context: Context) {
         }
 
         appScope.launch {
-            _isSetupWizardOpen.collect { wizardOpen ->
-                taskbarOverlay.setHidden(wizardOpen)
-                windowChromeManager.setSuppressed(wizardOpen)
+            combine(_isSetupWizardOpen, _isSystemSettingsOpen, _isExitConfirmOpen) { wizard, sysSettings, exitDialog ->
+                Triple(wizard, sysSettings, exitDialog)
+            }.collect { (wizardOpen, sysSettingsOpen, exitDialogOpen) ->
+                taskbarOverlay.setHidden(wizardOpen || exitDialogOpen)
+                windowChromeManager.setSuppressed(wizardOpen || sysSettingsOpen || exitDialogOpen)
                 syncOverlayTrackpadAndCursorState()
             }
         }
@@ -1068,9 +1112,202 @@ class AppContainer(context: Context) {
         if (markDismissed) {
             settingsStore.setSetupWizardDismissed(true)
         }
-        taskbarOverlay.setHidden(false)
-        windowChromeManager.setSuppressed(false)
         syncOverlayTrackpadAndCursorState()
+    }
+
+    fun openSystemSettings(section: String = "system", launchActivityIfBackground: Boolean = true) {
+        dismissAllPopups()
+        _systemSettingsInitialSection.value = section
+        _isSystemSettingsOpen.value = true
+        syncOverlayTrackpadAndCursorState()
+        if (launchActivityIfBackground && !_isActivityResumed.value) {
+            bringDesktopActivityToFront()
+        }
+    }
+
+    fun closeSystemSettings() {
+        _isSystemSettingsOpen.value = false
+        syncOverlayTrackpadAndCursorState()
+    }
+
+    fun requestExitLauncher(launchActivityIfBackground: Boolean = true) {
+        dismissAllPopups()
+        _isExitConfirmOpen.value = true
+        syncOverlayTrackpadAndCursorState()
+        if (launchActivityIfBackground && !_isActivityResumed.value) {
+            bringDesktopActivityToFront()
+        }
+    }
+
+    fun dismissExitLauncher() {
+        if (_isCleanExitInProgress.value) return
+        _isExitConfirmOpen.value = false
+        syncOverlayTrackpadAndCursorState()
+    }
+
+    fun resolveOemHomeLauncherLabel(): String {
+        val candidate = resolveOemHomeResolveInfo()
+        val label = candidate?.let { runCatching { it.loadLabel(appContext.packageManager)?.toString() }.getOrNull() }
+        return label?.takeIf { it.isNotBlank() } ?: "Launcher Bawaan"
+    }
+
+    fun confirmCleanExitToSystemLauncher(context: Context, openHomeSettingsAfter: Boolean = false) {
+        if (_isCleanExitInProgress.value) return
+        _isCleanExitInProgress.value = true
+        appScope.launch {
+            val targetIme = resolvePreferredNormalImeId()
+            // 1) Synchronously restore every global Android/XOS override on IO before leaving.
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                if (daemonBridge.isReady) {
+                    daemonBridge.prepareCleanExitSync(restoreImeId = targetIme, timeoutMs = 2500L)
+                }
+            }
+
+            // 2) Tear down all DroidDesktop overlays, trackers, and foreground service cleanly.
+            exitedToOtherLauncher = true
+            _otherHomeInForeground.value = true
+            _isExitConfirmOpen.value = false
+            _isSystemSettingsOpen.value = false
+            _isSetupWizardOpen.value = false
+            dismissAllPopups()
+
+            densitySyncJob?.cancel()
+            densitySyncJob = null
+            _appliedSystemDensityDpi.value = null
+            recomputeEffectiveOverlayUiScale()
+            DisplayInsetsReader.ignoreHiddenNavBar = false
+            DisplayInsetsReader.clearCache()
+
+            stopDaemonTaskPoller()
+            floatingPairingOverlay.hide()
+            floatingKeyboardOverlay.setVisible(false)
+            detachCursorOverlay()
+            detachOverlays()
+            com.droiddesktop.launcher.ui.DesktopOverlayForegroundService.stop(appContext)
+            daemonBridge.disconnectDaemon()
+
+            // 3) Launch stock OEM launcher (e.g. XOS Launcher) or Home Settings cleanly.
+            val targetIntent = if (openHomeSettingsAfter) {
+                Intent(Settings.ACTION_HOME_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            } else {
+                findFallbackHomeIntent() ?: Intent(Settings.ACTION_HOME_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            val launched = runCatching {
+                context.startActivity(targetIntent)
+                true
+            }.getOrDefault(false)
+            if (!launched) {
+                runCatching {
+                    appContext.startActivity(
+                        Intent(Settings.ACTION_HOME_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    )
+                }
+            }
+            _isCleanExitInProgress.value = false
+            Toast.makeText(
+                appContext,
+                "Keluar bersih — tampilan sistem dipulihkan",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun bringDesktopActivityToFront() {
+        runCatching {
+            val intent = Intent(appContext, DesktopActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            appContext.startActivity(intent)
+        }
+    }
+
+    private fun resolveOemHomeResolveInfo(): android.content.pm.ResolveInfo? {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val candidates = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.packageManager.queryIntentActivities(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+        }.getOrDefault(emptyList()).filter { info ->
+            val pkg = info.activityInfo?.packageName
+            !pkg.isNullOrBlank() && pkg != appContext.packageName && pkg != "android"
+        }
+        return candidates.minByOrNull { info ->
+            val pkg = info.activityInfo.packageName.lowercase()
+            when {
+                pkg.contains("xoslauncher") || pkg.contains("hilauncher") || pkg.contains("transsion") -> 0
+                pkg.contains("launcher") || pkg.contains("home") -> 1
+                else -> 2
+            }
+        }
+    }
+
+    private fun findFallbackHomeIntent(): Intent? {
+        val info = resolveOemHomeResolveInfo() ?: return null
+        val act = info.activityInfo ?: return null
+        return Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_HOME)
+            .setComponent(ComponentName(act.packageName, act.name))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+    }
+
+    private fun resolvePreferredNormalImeId(): String? {
+        val previous = settingsStore.settingsFlow.value.previousImeId
+        val nullImeId = getNullImeComponentId()
+        if (!previous.isNullOrBlank() && previous != nullImeId && !isVoiceOrTtsIme(previous)) {
+            return previous
+        }
+        val candidates = runCatching { inputMethodManager?.enabledInputMethodList }
+            .getOrNull()
+            .orEmpty()
+            .filter { it.packageName != appContext.packageName && !isVoiceOrTtsIme(it.id) }
+        return candidates.minByOrNull { info ->
+            val pkg = info.packageName.lowercase()
+            when {
+                pkg == "com.google.android.inputmethod.latin" -> 0
+                pkg == "com.touchtype.swiftkey" -> 1
+                pkg == "com.samsung.android.honeyboard" -> 2
+                pkg.contains("transsion") ||
+                    pkg.contains("tecno") ||
+                    pkg.contains("infinix") ||
+                    pkg.contains("kika") ||
+                    pkg.contains("facemoji") -> 3
+                else -> 4
+            }
+        }?.id
+    }
+
+    fun readStreamVolumeFraction(streamType: Int): Float {
+        val am = audioManager ?: return 0.5f
+        return runCatching {
+            val max = am.getStreamMaxVolume(streamType).coerceAtLeast(1)
+            val cur = am.getStreamVolume(streamType)
+            (cur.toFloat() / max.toFloat()).coerceIn(0f, 1f)
+        }.getOrDefault(0.5f)
+    }
+
+    fun setStreamVolumeFraction(streamType: Int, fraction: Float) {
+        val am = audioManager ?: return
+        val clamped = fraction.coerceIn(0f, 1f)
+        runCatching {
+            val max = am.getStreamMaxVolume(streamType).coerceAtLeast(1)
+            val target = (clamped * max).roundToInt().coerceIn(0, max)
+            am.setStreamVolume(streamType, target, 0)
+        }
+        if (streamType == AudioManager.STREAM_MUSIC) {
+            _volumeFraction.value = readVolumeFraction()
+        }
     }
 
     fun dismissAllPopups() {
@@ -1425,7 +1662,10 @@ class AppContainer(context: Context) {
         val daemonReady = daemonBridge.isReady
         val desktopInForeground = _isActivityResumed.value && tilingCoordinator.visibleWindows.value.isEmpty()
         val wizardOpen = _isSetupWizardOpen.value
-        val suppressOverlays = wizardOpen || _otherHomeInForeground.value
+        val suppressOverlays = wizardOpen ||
+            _isSystemSettingsOpen.value ||
+            _isExitConfirmOpen.value ||
+            _otherHomeInForeground.value
         val pairingOpen = _isPairingOverlayOpen.value
 
         val captureEnabled = OverlayTrackpadPolicy.shouldCaptureOverlayTrackpad(

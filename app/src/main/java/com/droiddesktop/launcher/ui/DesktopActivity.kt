@@ -100,10 +100,12 @@ class DesktopActivity : ComponentActivity() {
             container.openSetupWizard(launchActivityIfBackground = false)
         }
 
-        // Back button dismisses popups / wizard instead of leaving the Home desktop.
+        // Back button dismisses dialogs / settings / popups instead of leaving the Home desktop.
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    container.isExitConfirmOpen.value -> container.dismissExitLauncher()
+                    container.isSystemSettingsOpen.value -> container.closeSystemSettings()
                     container.contextMenuState.value != null -> container.dismissContextMenu()
                     container.isStartMenuOpen.value || container.isControlPanelOpen.value -> container.dismissAllPopups()
                     container.floatingPairingOverlay.isVisible -> container.floatingPairingOverlay.hide()
@@ -149,6 +151,8 @@ class DesktopActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        container.onDesktopReentered()
+        DesktopOverlayForegroundService.start(this)
         configureTranslucentSystemBars()
         applySystemNavigationBarVisibility(container.settingsStore.settingsFlow.value.hideNavBarEnabled)
         container.setActivityResumed(true)

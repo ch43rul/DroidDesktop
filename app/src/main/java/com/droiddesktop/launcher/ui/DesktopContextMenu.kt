@@ -1,6 +1,7 @@
 package com.droiddesktop.launcher.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,7 +51,9 @@ import com.droiddesktop.launcher.input.OverlayHitTarget
 import com.droiddesktop.launcher.shader.LiquidGlassShaderEngine
 import com.droiddesktop.launcher.shader.liquidGlass
 import com.droiddesktop.launcher.tiling.PixelRect
+import com.droiddesktop.launcher.ui.theme.DesktopThemeMode
 import com.droiddesktop.launcher.ui.theme.GlassPalette
+import com.droiddesktop.launcher.ui.theme.Win11Palette
 import kotlin.math.roundToInt
 
 /**
@@ -175,7 +179,14 @@ fun DesktopContextMenu(
             topInsetPx = topInsetPx
         )
     }
-    val shape = remember { RoundedCornerShape(10.dp) }
+    val isWin11 = if (container != null) {
+        val settings by container.settingsStore.settingsFlow.collectAsState()
+        settings.desktopThemeMode == DesktopThemeMode.WINDOWS_11
+    } else {
+        false
+    }
+    val cornerDp = if (isWin11) 8.dp else 10.dp
+    val shape = remember(isWin11) { RoundedCornerShape(cornerDp) }
 
     val hitEpoch = LocalHitRefreshEpoch.current
     var containerCoords by remember(container, request) { mutableStateOf<LayoutCoordinates?>(null) }
@@ -215,19 +226,29 @@ fun DesktopContextMenu(
         modifier
     }
 
-    Box(
-        modifier = positionedModifier
-            .width(with(density) { bounds.width.toDp() })
-            .heightIn(max = with(density) { bounds.height.toDp() })
+    val surfaceModifier = if (isWin11) {
+        Modifier
+            .clip(shape)
+            .background(Win11Palette.FlyoutBg)
+            .border(1.dp, Win11Palette.FlyoutBorder, shape)
+    } else {
+        Modifier
             .liquidGlass(
                 shaderEngine = shaderEngine,
-                cornerRadius = 10.dp,
+                cornerRadius = cornerDp,
                 tintColor = GlassPalette.GlassSurfaceElevated,
                 borderWidth = 0.75.dp,
                 elevationShadow = true
             )
             .clip(shape)
             .background(GlassPalette.DeepObsidian.copy(alpha = 0.64f))
+    }
+
+    Box(
+        modifier = positionedModifier
+            .width(with(density) { bounds.width.toDp() })
+            .heightIn(max = with(density) { bounds.height.toDp() })
+            .then(surfaceModifier)
             .onGloballyPositioned { coords ->
                 containerCoords = coords
                 registerContainer(coords)
@@ -241,7 +262,7 @@ fun DesktopContextMenu(
             if (!request.title.isNullOrBlank()) {
                 Text(
                     text = request.title,
-                    color = GlassPalette.TextMuted,
+                    color = if (isWin11) Win11Palette.TextMuted else GlassPalette.TextMuted,
                     fontSize = 8.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -250,7 +271,7 @@ fun DesktopContextMenu(
                 )
                 HorizontalDivider(
                     thickness = 0.5.dp,
-                    color = GlassPalette.GlassBorderSubtle
+                    color = if (isWin11) Win11Palette.FlyoutBorder else GlassPalette.GlassBorderSubtle
                 )
                 Spacer(modifier = Modifier.height(1.dp))
             }
@@ -261,6 +282,7 @@ fun DesktopContextMenu(
                     action = action,
                     request = request,
                     hitEpoch = hitEpoch,
+                    isWin11 = isWin11,
                     container = container,
                     onDismiss = onDismiss
                 )
@@ -275,10 +297,21 @@ private fun ContextMenuActionRow(
     action: ContextMenuAction,
     request: ContextMenuRequest,
     hitEpoch: Int,
+    isWin11: Boolean,
     container: AppContainer?,
     onDismiss: () -> Unit
 ) {
-    val accent = if (action.isDestructive) GlassPalette.PrismRose else GlassPalette.TextPrimary
+    val destructiveColor = if (isWin11) Win11Palette.CloseRed else GlassPalette.PrismRose
+    val iconColor = when {
+        action.isDestructive -> destructiveColor
+        isWin11 -> Win11Palette.AccentBlue
+        else -> GlassPalette.PrismCyan
+    }
+    val textColor = when {
+        action.isDestructive -> if (isWin11) androidx.compose.ui.graphics.Color(0xFFFF8A96) else GlassPalette.PrismRose
+        isWin11 -> Win11Palette.TextPrimary
+        else -> GlassPalette.TextPrimary
+    }
     val currentOnDismiss by rememberUpdatedState(onDismiss)
     val currentActionClick by rememberUpdatedState(action.onClick)
     val invokeAction: () -> Unit = {
@@ -316,7 +349,7 @@ private fun ContextMenuActionRow(
         modifier = Modifier
             .fillMaxWidth()
             .height(ContextMenuRowHeightDp)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(if (isWin11) 4.dp else 6.dp))
             .onGloballyPositioned { coords ->
                 lastCoords = coords
                 registerRow(coords)
@@ -334,7 +367,7 @@ private fun ContextMenuActionRow(
             Icon(
                 imageVector = action.icon,
                 contentDescription = null,
-                tint = if (action.isDestructive) GlassPalette.PrismRose else GlassPalette.PrismCyan,
+                tint = iconColor,
                 modifier = Modifier.size(12.dp)
             )
         } else {
@@ -342,18 +375,12 @@ private fun ContextMenuActionRow(
                 modifier = Modifier
                     .size(4.dp)
                     .clip(RoundedCornerShape(2.dp))
-                    .background(
-                        if (action.isDestructive) {
-                            GlassPalette.PrismRose.copy(alpha = 0.85f)
-                        } else {
-                            GlassPalette.PrismCyan.copy(alpha = 0.55f)
-                        }
-                    )
+                    .background(iconColor.copy(alpha = 0.75f))
             )
         }
         Text(
             text = action.label,
-            color = accent,
+            color = textColor,
             fontSize = 9.5.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,

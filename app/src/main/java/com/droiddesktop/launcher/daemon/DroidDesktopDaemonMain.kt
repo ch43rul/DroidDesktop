@@ -55,6 +55,7 @@ object DroidDesktopDaemonMain {
     private const val MAX_TASKS = 32
     private const val INVALID_DISPLAY = -1
     private const val SHELL_CALLING_PACKAGE = "com.android.shell"
+    private const val WINDOWING_MODE_FULLSCREEN = 1
     private const val WINDOWING_MODE_FREEFORM = DaemonTaskInfo.WINDOWING_MODE_FREEFORM
     private const val ACTIVITY_TYPE_STANDARD = 1
     private const val ACTIVITY_TYPE_HOME = 2
@@ -126,6 +127,16 @@ object DroidDesktopDaemonMain {
     @Volatile
     private var navBarHiddenApplied = false
     private var savedPolicyControl: String? = null
+
+    @Volatile
+    private var freeformSettingsApplied = false
+    private val savedFreeformSettings = HashMap<String, String?>()
+    private val freeformSettingKeys = listOf(
+        "enable_freeform_support",
+        "force_resizable_activities",
+        "enable_non_resizable_multi_window",
+        "freeform_window_management"
+    )
 
     private val asyncPool = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "DroidDesktop-DaemonAsync").apply { isDaemon = true }
@@ -680,6 +691,46 @@ object DroidDesktopDaemonMain {
                 }
             }
 
+            DaemonProtocol.CMD_PREPARE_CLEAN_EXIT -> {
+                val restoreIme = parts.getOrNull(1)?.takeIf { SystemSettingsPolicy.isValidImeId(it) }
+                prepareCleanExitImmediate(restoreIme)
+                DaemonProtocol.RESP_OK to false
+            }
+
+            DaemonProtocol.CMD_GET_SYS_SETTING -> {
+                val ns = parts.getOrNull(1).orEmpty()
+                val key = parts.getOrNull(2).orEmpty()
+                if (!SystemSettingsPolicy.isAllowedRead(ns, key)) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val value = readAndroidSetting(ns, key).orEmpty()
+                    "${DaemonProtocol.RESP_OK} $value" to false
+                }
+            }
+
+            DaemonProtocol.CMD_SET_SYS_SETTING -> {
+                val ns = parts.getOrNull(1).orEmpty()
+                val key = parts.getOrNull(2).orEmpty()
+                val value = parts.getOrNull(3).orEmpty()
+                if (parts.size != 4 || !SystemSettingsPolicy.isAllowedWrite(ns, key, value)) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val ok = writeAndroidSetting(ns, key, value)
+                    if (ok) DaemonProtocol.RESP_OK to false else "${DaemonProtocol.RESP_ERR} APPLY_FAILED" to false
+                }
+            }
+
+            DaemonProtocol.CMD_SET_RADIO -> {
+                val radio = parts.getOrNull(1).orEmpty()
+                val flag = parts.getOrNull(2).orEmpty()
+                if (parts.size != 3 || !SystemSettingsPolicy.isAllowedRadio(radio, flag)) {
+                    "${DaemonProtocol.RESP_ERR} BAD_ARGS" to false
+                } else {
+                    val ok = applyRadioState(radio, flag == "1")
+                    if (ok) DaemonProtocol.RESP_OK to false else "${DaemonProtocol.RESP_ERR} APPLY_FAILED" to false
+                }
+            }
+
             DaemonProtocol.CMD_GET_TOP_HOME -> {
                 val pkg = queryRawTasks(MAX_TASKS)
                     .firstOrNull { it.isVisible && it.activityType == ACTIVITY_TYPE_HOME && !it.packageName.isNullOrBlank() }
@@ -744,14 +795,16 @@ object DroidDesktopDaemonMain {
     }
 
     private fun enableFreeformSettings() {
-        val keys = listOf(
-            "enable_freeform_support",
-            "force_resizable_activities",
-            "enable_non_resizable_multi_window",
-            "freeform_window_management"
-        )
-        for (key in keys) {
-            runCommand(arrayOf("settings", "put", "global", key, "1"))
+        synchronized(systemOverrideLock) {
+            if (!freeformSettingsApplied) {
+                for (key in freeformSettingKeys) {
+                    savedFreeformSettings[key] = readGlobalSetting(key)
+                }
+            }
+            for (key in freeformSettingKeys) {
+                runCommand(arrayOf("settings", "put", "global", key, "1"))
+            }
+            freeformSettingsApplied = true
         }
     }
 
@@ -1541,6 +1594,56 @@ object DroidDesktopDaemonMain {
         navBarHiddenApplied = false
     }
 
+    private fun restoreFreeformSettingsLocked(forceZero: Boolean) {
+        if (!forceZero && !freeformSettingsApplied) return
+        for (key in freeformSettingKeys) {
+            val prev = if (forceZero) null else savedFreeformSettings[key]?.trim()
+            val target = if (prev.isNullOrEmpty() || prev == "null" || forceZero) "0" else prev
+            runCommand(arrayOf("settings", "put", "global", key, target))
+        }
+        savedFreeformSettings.clear()
+        freeformSettingsApplied = false
+    }
+
+    private fun prepareCleanExitImmediate(restoreImeId: String?) {
+        // 1) Normalize any active freeform app tasks out of floating popup mode so XOS sees a clean workspace.
+        val openFreeform = queryRawTasks(MAX_TASKS).filter {
+            !it.isHomeOrRecents && it.windowingMode == WINDOWING_MODE_FREEFORM
+        }
+        for (task in openFreeform) {
+            runCatching { setTaskWindowingMode(task.taskId, WINDOWING_MODE_FULLSCREEN) }
+            runCatching { minimizeTask(task.taskId) }
+        }
+        // 2) Unconditionally reset global display density to physical DPI.
+        resetDisplayDensityImmediate()
+        // 3) Synchronously restore animation scales, nav bar policy_control, and all 4 freeform global flags.
+        synchronized(systemOverrideLock) {
+            val winScale = savedWindowAnimScale?.takeIf { it.isNotBlank() && it != "null" && it != "0" && it != "0.0" } ?: "1.0"
+            val transScale = savedTransitionAnimScale?.takeIf { it.isNotBlank() && it != "null" && it != "0" && it != "0.0" } ?: "1.0"
+            runCommand(arrayOf("settings", "put", "global", "window_animation_scale", winScale))
+            runCommand(arrayOf("settings", "put", "global", "transition_animation_scale", transScale))
+            savedWindowAnimScale = null
+            savedTransitionAnimScale = null
+            fastAnimationsApplied = false
+
+            val prevPolicy = savedPolicyControl?.trim()
+            if (prevPolicy.isNullOrEmpty() || prevPolicy == "null") {
+                runCommand(arrayOf("settings", "delete", "global", "policy_control"))
+            } else {
+                runCommand(arrayOf("settings", "put", "global", "policy_control", prevPolicy))
+            }
+            savedPolicyControl = null
+            navBarHiddenApplied = false
+
+            restoreFreeformSettingsLocked(forceZero = true)
+        }
+        // 4) Restore visible system pointer icon and user's normal Android IME synchronously.
+        setSystemCursorVisibility(true)
+        if (!restoreImeId.isNullOrBlank() && SystemSettingsPolicy.isValidImeId(restoreImeId)) {
+            setActiveIme(restoreImeId)
+        }
+    }
+
     private fun restoreAllSystemOverridesImmediate() {
         if (customDensityApplied) {
             resetDisplayDensityImmediate()
@@ -1548,12 +1651,42 @@ object DroidDesktopDaemonMain {
         synchronized(systemOverrideLock) {
             restoreFastAnimationsLocked()
             restoreNavBarHiddenLocked()
+            restoreFreeformSettingsLocked(forceZero = false)
         }
     }
 
-    private fun readGlobalSetting(key: String): String? {
-        val output = runCommandWithOutput(arrayOf("settings", "get", "global", key))?.trim()
+    private fun readGlobalSetting(key: String): String? =
+        readAndroidSetting(SystemSettingsPolicy.NS_GLOBAL, key)
+
+    private fun readAndroidSetting(namespace: String, key: String): String? {
+        val output = runCommandWithOutput(arrayOf("settings", "get", namespace, key))?.trim()
         return if (output.isNullOrEmpty() || output == "null") null else output
+    }
+
+    private fun writeAndroidSetting(namespace: String, key: String, value: String): Boolean {
+        if (!SystemSettingsPolicy.isAllowedWrite(namespace, key, value)) return false
+        return runCommand(arrayOf("settings", "put", namespace, key, value.trim())) == 0
+    }
+
+    private fun applyRadioState(radio: String, enabled: Boolean): Boolean {
+        return when (radio) {
+            SystemSettingsPolicy.RADIO_WIFI -> {
+                val cmdArg = if (enabled) "enabled" else "disabled"
+                val svcArg = if (enabled) "enable" else "disable"
+                runCommand(arrayOf("cmd", "wifi", "set-wifi-enabled", cmdArg)) == 0 ||
+                    runCommand(arrayOf("svc", "wifi", svcArg)) == 0
+            }
+            SystemSettingsPolicy.RADIO_BLUETOOTH -> {
+                val arg = if (enabled) "enable" else "disable"
+                runCommand(arrayOf("cmd", "bluetooth_manager", arg)) == 0 ||
+                    runCommand(arrayOf("svc", "bluetooth", arg)) == 0
+            }
+            SystemSettingsPolicy.RADIO_AIRPLANE -> {
+                val arg = if (enabled) "enable" else "disable"
+                runCommand(arrayOf("cmd", "connectivity", "airplane-mode", arg)) == 0
+            }
+            else -> false
+        }
     }
 
     private fun queryRawTasks(maxNum: Int): List<TaskSnapshot> {

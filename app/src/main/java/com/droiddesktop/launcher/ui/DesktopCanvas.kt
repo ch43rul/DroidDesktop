@@ -27,7 +27,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tune
@@ -70,6 +72,7 @@ import com.droiddesktop.launcher.shader.LiquidMeshWallpaper
 import com.droiddesktop.launcher.shader.WallpaperMode
 import com.droiddesktop.launcher.shader.liquidGlass
 import com.droiddesktop.launcher.tiling.PixelRect
+import com.droiddesktop.launcher.ui.theme.DesktopThemeMode
 import com.droiddesktop.launcher.ui.theme.GlassPalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -110,10 +113,13 @@ fun DesktopCanvas(
     val controlOpen by container.isControlPanelOpen.collectAsState()
     val contextMenu by container.contextMenuState.collectAsState()
     val wizardOpen by container.isSetupWizardOpen.collectAsState()
+    val systemSettingsOpen by container.isSystemSettingsOpen.collectAsState()
+    val exitConfirmOpen by container.isExitConfirmOpen.collectAsState()
     val isActivityResumed by container.isActivityResumed.collectAsState()
     val chromeSlots by container.tilingCoordinator.chromeEligibleSlots.collectAsState()
     val desktopTargetsActive = isActivityResumed || chromeSlots.isNotEmpty()
     val currentDesktopTargetsActive by rememberUpdatedState(desktopTargetsActive)
+    val isWin11 = settings.desktopThemeMode == DesktopThemeMode.WINDOWS_11
 
     val fallbackStatusBarDp = remember(context, density.density) {
         val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
@@ -135,14 +141,15 @@ fun DesktopCanvas(
 
     val iconCellW = with(density) { 56.dp.toPx() }
     val iconCellH = with(density) { 64.dp.toPx() }
-    val topMarginPx = with(density) { (statusBarDp + 54.dp).toPx() }
+    val topMarginPx = with(density) { (statusBarDp + if (isWin11) 14.dp else 54.dp).toPx() }
     val leftMarginPx = with(density) { (leftInsetDp + 10.dp).toPx() }
     val rightMarginPx = with(density) { (rightInsetDp + 10.dp).toPx() }
     val reservedBottomPx = FloatingTaskbarOverlay
         .taskbarReservedBottomPx(
             context.resources.displayMetrics.density,
             navBarBottomPx,
-            effectiveUiScale
+            effectiveUiScale,
+            settings.desktopThemeMode
         )
         .toFloat()
 
@@ -189,6 +196,16 @@ fun DesktopCanvas(
                 title = "DroidDesktop",
                 actions = listOf(
                     ContextMenuAction(
+                        label = "Settings",
+                        icon = Icons.Rounded.Settings,
+                        onClick = { container.openSystemSettings("system") }
+                    ),
+                    ContextMenuAction(
+                        label = "Tema: ${settings.desktopThemeMode.toggle().shortLabel}",
+                        icon = Icons.Rounded.Palette,
+                        onClick = { container.toggleDesktopTheme() }
+                    ),
+                    ContextMenuAction(
                         label = "Wall",
                         icon = Icons.Rounded.Wallpaper,
                         onClick = {
@@ -214,19 +231,10 @@ fun DesktopCanvas(
                         onClick = { container.toggleVirtualKeyboard() }
                     ),
                     ContextMenuAction(
-                        label = "Panel",
-                        icon = Icons.Rounded.Tune,
-                        onClick = { container.toggleControlPanel() }
-                    ),
-                    ContextMenuAction(
-                        label = "Setup",
-                        icon = Icons.Rounded.Settings,
-                        onClick = { container.openSetupWizard() }
-                    ),
-                    ContextMenuAction(
-                        label = "Desktop",
-                        icon = Icons.Rounded.DesktopWindows,
-                        onClick = { container.tilingCoordinator.showDesktop() }
+                        label = "Keluar",
+                        icon = Icons.Rounded.PowerSettingsNew,
+                        isDestructive = true,
+                        onClick = { container.requestExitLauncher() }
                     )
                 )
             )
@@ -287,23 +295,26 @@ fun DesktopCanvas(
                 }
             )
     ) {
-        // Wallpaper surface
+        // Wallpaper surface (Win11 Bloom vs Liquid Glass dark ribbon)
         LiquidMeshWallpaper(
             modifier = Modifier.fillMaxSize(),
             shaderEngine = container.shaderEngine,
             wallpaperMode = settings.wallpaperMode,
-            customWallpaperUri = settings.customWallpaperUri
+            customWallpaperUri = settings.customWallpaperUri,
+            themeMode = settings.desktopThemeMode
         )
 
-        // Ultra-minimal ambient Liquid Glass clock pill (top-left)
-        DesktopAmbientWidget(
-            daemonState = daemonState,
-            isFreeformReady = devStatus.isFreeformReady,
-            container = container,
-            modifier = Modifier
-                .align(AbsoluteAlignment.TopLeft)
-                .absolutePadding(left = leftInsetDp + 12.dp, top = statusBarDp + 6.dp)
-        )
+        // Ambient clock pill shown in Liquid Glass theme (Windows 11 keeps a clean desktop)
+        if (!isWin11) {
+            DesktopAmbientWidget(
+                daemonState = daemonState,
+                isFreeformReady = devStatus.isFreeformReady,
+                container = container,
+                modifier = Modifier
+                    .align(AbsoluteAlignment.TopLeft)
+                    .absolutePadding(left = leftInsetDp + 12.dp, top = statusBarDp + 6.dp)
+            )
+        }
 
         // Collision-free draggable desktop shortcut icons
         val maxX = (displaySize.first - rightMarginPx - iconCellW).coerceAtLeast(leftMarginPx)
@@ -330,17 +341,26 @@ fun DesktopCanvas(
         if (!taskbarAttached) {
             val navBarBottomDp = with(density) { navBarBottomPx.toDp() }
             val safeWidthDp = ((displaySize.first - safeInsets.left - safeInsets.right).coerceAtLeast(320)) / density.density
-            val sideInsetDp = (safeWidthDp * 0.025f).coerceAtLeast(8f).dp
-            val popupBottomDp = navBarBottomDp +
+            val sideInsetDp = if (isWin11) 8.dp else (safeWidthDp * 0.025f).coerceAtLeast(8f).dp
+            val popupBottomDp = navBarBottomDp + if (isWin11) {
+                (FloatingTaskbarOverlay.WIN11_TASKBAR_HEIGHT_DP + 8f).dp
+            } else {
                 (FloatingTaskbarOverlay.TASKBAR_HEIGHT_DP +
                     FloatingTaskbarOverlay.TASKBAR_BOTTOM_MARGIN_DP + 6f).dp
+            }
 
             if (startOpen) {
                 StartMenuOverlay(
                     container = container,
-                    modifier = Modifier
-                        .align(AbsoluteAlignment.BottomLeft)
-                        .absolutePadding(left = leftInsetDp + sideInsetDp, bottom = popupBottomDp)
+                    modifier = if (isWin11) {
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = popupBottomDp)
+                    } else {
+                        Modifier
+                            .align(AbsoluteAlignment.BottomLeft)
+                            .absolutePadding(left = leftInsetDp + sideInsetDp, bottom = popupBottomDp)
+                    }
                 )
             }
             if (controlOpen) {
@@ -370,11 +390,28 @@ fun DesktopCanvas(
 
             TaskbarPillContent(
                 container = container,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .absolutePadding(left = leftInsetDp, right = rightInsetDp)
-                    .fillMaxWidth(FloatingTaskbarOverlay.TASKBAR_WIDTH_FRACTION)
-                    .padding(bottom = navBarBottomDp + FloatingTaskbarOverlay.TASKBAR_BOTTOM_MARGIN_DP.dp)
+                modifier = if (isWin11) {
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .absolutePadding(left = leftInsetDp, right = rightInsetDp)
+                        .fillMaxWidth()
+                        .padding(bottom = navBarBottomDp)
+                } else {
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .absolutePadding(left = leftInsetDp, right = rightInsetDp)
+                        .fillMaxWidth(FloatingTaskbarOverlay.TASKBAR_WIDTH_FRACTION)
+                        .padding(bottom = navBarBottomDp + FloatingTaskbarOverlay.TASKBAR_BOTTOM_MARGIN_DP.dp)
+                }
+            )
+        }
+
+        // Full Windows 11-style System Settings Window
+        if (systemSettingsOpen) {
+            Windows11SettingsWindow(
+                container = container,
+                onPickGalleryWallpaper = onPickGalleryWallpaper,
+                onDismiss = { container.closeSystemSettings() }
             )
         }
 
@@ -384,6 +421,14 @@ fun DesktopCanvas(
                 container = container,
                 onDismiss = { container.dismissSetupWizard(markDismissed = true) },
                 onRequestNotificationPermission = onRequestNotificationPermission
+            )
+        }
+
+        // Dedicated Clean Exit Confirmation Dialog (always topmost)
+        if (exitConfirmOpen) {
+            ExitConfirmDialog(
+                container = container,
+                onDismiss = { container.dismissExitLauncher() }
             )
         }
     }

@@ -22,8 +22,10 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -36,6 +38,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.BatteryFull
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropSquare
@@ -43,8 +46,10 @@ import androidx.compose.material.icons.rounded.FilterNone
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Usb
@@ -97,8 +102,10 @@ import com.droiddesktop.launcher.tiling.ManagedWindow
 import com.droiddesktop.launcher.tiling.PixelRect
 import com.droiddesktop.launcher.tiling.SystemSafeInsets
 import com.droiddesktop.launcher.tiling.TilingLayoutMode
+import com.droiddesktop.launcher.ui.theme.DesktopThemeMode
 import com.droiddesktop.launcher.ui.theme.DroidDesktopTheme
 import com.droiddesktop.launcher.ui.theme.GlassPalette
+import com.droiddesktop.launcher.ui.theme.Win11Palette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -158,6 +165,7 @@ class FloatingTaskbarOverlay(
     private var lastDisplayHeight = 2400
     private var lastInsets: SystemSafeInsets = SystemSafeInsets()
     private var uiScale: Float = SettingsStore.DEFAULT_UI_SCALE_PERCENT / 100f
+    private var themeMode: DesktopThemeMode = DesktopThemeMode.WINDOWS_11
 
     private val _isAttachedFlow = MutableStateFlow(false)
     val isAttachedFlow: StateFlow<Boolean> = _isAttachedFlow.asStateFlow()
@@ -169,11 +177,30 @@ class FloatingTaskbarOverlay(
         get() = Companion.taskbarReservedBottomPx(
             context.resources.displayMetrics.density,
             DisplayInsetsReader.read(context, windowManager).bottom,
-            uiScale
+            uiScale,
+            themeMode
         )
 
     private var pendingTaskbarRefresh: Runnable? = null
     private var pendingPopupRefresh: Runnable? = null
+
+    fun setThemeMode(mode: DesktopThemeMode) {
+        runOnMain {
+            if (themeMode == mode) return@runOnMain
+            themeMode = mode
+            val wm = windowManager ?: return@runOnMain
+            val insets = DisplayInsetsReader.read(context, wm)
+            lastInsets = insets
+            val tView = taskbarView
+            val tParams = taskbarParams
+            if (tView != null && tParams != null) {
+                applyTaskbarBounds(wm, tView, tParams, insets)
+            }
+            if (!isHiddenForWizard && lastPopupSnapshot.anyVisible) {
+                updatePopupWindowState(lastPopupSnapshot)
+            }
+        }
+    }
 
     private fun scheduleTaskbarHitRefresh(view: ComposeView) {
         pendingTaskbarRefresh?.let {
@@ -215,13 +242,20 @@ class FloatingTaskbarOverlay(
     ) {
         val rawDensity = context.resources.displayMetrics.density
         val safeW = (lastDisplayWidth - insets.left - insets.right).coerceAtLeast(240)
-        val pillWidth = (safeW * TASKBAR_WIDTH_FRACTION).roundToInt()
-            .coerceIn(minOf(240, safeW), safeW)
+        val isWin11 = themeMode == DesktopThemeMode.WINDOWS_11
+        val pillWidth = if (isWin11) {
+            safeW
+        } else {
+            (safeW * TASKBAR_WIDTH_FRACTION).roundToInt()
+                .coerceIn(minOf(240, safeW), safeW)
+        }
+        val barHeightDp = if (isWin11) WIN11_TASKBAR_HEIGHT_DP else TASKBAR_HEIGHT_DP
+        val bottomMarginDp = if (isWin11) WIN11_TASKBAR_BOTTOM_MARGIN_DP else TASKBAR_BOTTOM_MARGIN_DP
         tParams.gravity = Gravity.BOTTOM or Gravity.LEFT
         tParams.width = pillWidth
-        tParams.height = (TASKBAR_HEIGHT_DP * rawDensity * uiScale).roundToInt()
-        tParams.x = insets.left + (safeW - pillWidth) / 2
-        tParams.y = insets.bottom + (TASKBAR_BOTTOM_MARGIN_DP * rawDensity * uiScale).roundToInt()
+        tParams.height = (barHeightDp * rawDensity * uiScale).roundToInt()
+        tParams.x = if (isWin11) insets.left else insets.left + (safeW - pillWidth) / 2
+        tParams.y = insets.bottom + (bottomMarginDp * rawDensity * uiScale).roundToInt()
         runCatching { wm.updateViewLayout(tView, tParams) }
         scheduleTaskbarHitRefresh(tView)
     }
@@ -262,6 +296,7 @@ class FloatingTaskbarOverlay(
             lastDisplayWidth = initW.coerceAtLeast(320)
             lastDisplayHeight = initH.coerceAtLeast(320)
             lastInsets = DisplayInsetsReader.read(context, windowManager)
+            themeMode = container.settingsStore.settingsFlow.value.desktopThemeMode
             uiScale = container.effectiveOverlayUiScale.value.coerceIn(
                 SettingsStore.MIN_UI_SCALE_PERCENT / 100f,
                 MAX_EFFECTIVE_UI_SCALE
@@ -468,16 +503,24 @@ class FloatingTaskbarOverlay(
         val pParams = popupParams ?: return
         val pOwner = popupOwner ?: return
 
-        val wasVisible = pView.visibility == View.VISIBLE
         if (snapshot.anyVisible) {
             val rawDensity = context.resources.displayMetrics.density
             val insets = DisplayInsetsReader.read(context, wm)
             lastInsets = insets
             val safeW = (lastDisplayWidth - insets.left - insets.right).coerceAtLeast(1)
-            val sideInsetPx = (safeW * 0.025f).roundToInt()
-                .coerceAtLeast((8f * rawDensity * uiScale).roundToInt())
-            val popupBottomOffsetPx = insets.bottom +
-                ((TASKBAR_HEIGHT_DP + TASKBAR_BOTTOM_MARGIN_DP + 6f) * rawDensity * uiScale).roundToInt()
+            val isWin11 = themeMode == DesktopThemeMode.WINDOWS_11
+            val sideInsetPx = if (isWin11) {
+                (8f * rawDensity * uiScale).roundToInt()
+            } else {
+                (safeW * 0.025f).roundToInt()
+                    .coerceAtLeast((8f * rawDensity * uiScale).roundToInt())
+            }
+            val barTotalDp = if (isWin11) {
+                WIN11_TASKBAR_HEIGHT_DP + WIN11_TASKBAR_BOTTOM_MARGIN_DP + 8f
+            } else {
+                TASKBAR_HEIGHT_DP + TASKBAR_BOTTOM_MARGIN_DP + 6f
+            }
+            val popupBottomOffsetPx = insets.bottom + (barTotalDp * rawDensity * uiScale).roundToInt()
 
             val focusableForSearch: Boolean
             when {
@@ -509,10 +552,15 @@ class FloatingTaskbarOverlay(
                     focusableForSearch = false
                 }
                 snapshot.startOpen -> {
-                    pParams.gravity = Gravity.BOTTOM or Gravity.LEFT
+                    if (isWin11) {
+                        pParams.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                        pParams.x = (insets.left - insets.right) / 2
+                    } else {
+                        pParams.gravity = Gravity.BOTTOM or Gravity.LEFT
+                        pParams.x = insets.left + sideInsetPx
+                    }
                     pParams.width = WindowManager.LayoutParams.WRAP_CONTENT
                     pParams.height = WindowManager.LayoutParams.WRAP_CONTENT
-                    pParams.x = insets.left + sideInsetPx
                     pParams.y = popupBottomOffsetPx
                     focusableForSearch = true
                 }
@@ -556,10 +604,17 @@ class FloatingTaskbarOverlay(
     ): WindowManager.LayoutParams {
         val rawDensity = context.resources.displayMetrics.density
         val safeW = (displayWidth - insets.left - insets.right).coerceAtLeast(240)
-        val pillWidth = (safeW * TASKBAR_WIDTH_FRACTION).roundToInt()
-            .coerceIn(minOf(240, safeW), safeW)
-        val pillHeight = (TASKBAR_HEIGHT_DP * rawDensity * uiScale).roundToInt()
-        val bottomOffset = insets.bottom + (TASKBAR_BOTTOM_MARGIN_DP * rawDensity * uiScale).roundToInt()
+        val isWin11 = themeMode == DesktopThemeMode.WINDOWS_11
+        val pillWidth = if (isWin11) {
+            safeW
+        } else {
+            (safeW * TASKBAR_WIDTH_FRACTION).roundToInt()
+                .coerceIn(minOf(240, safeW), safeW)
+        }
+        val barHeightDp = if (isWin11) WIN11_TASKBAR_HEIGHT_DP else TASKBAR_HEIGHT_DP
+        val bottomMarginDp = if (isWin11) WIN11_TASKBAR_BOTTOM_MARGIN_DP else TASKBAR_BOTTOM_MARGIN_DP
+        val pillHeight = (barHeightDp * rawDensity * uiScale).roundToInt()
+        val bottomOffset = insets.bottom + (bottomMarginDp * rawDensity * uiScale).roundToInt()
         val params = WindowManager.LayoutParams(
             pillWidth,
             pillHeight,
@@ -570,7 +625,7 @@ class FloatingTaskbarOverlay(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.LEFT
-            x = insets.left + (safeW - pillWidth) / 2
+            x = if (isWin11) insets.left else insets.left + (safeW - pillWidth) / 2
             y = bottomOffset
             fitInsetsTypes = 0
             fitInsetsSides = 0
@@ -619,6 +674,9 @@ class FloatingTaskbarOverlay(
         const val TASKBAR_EXTRA_CLEARANCE_DP = 4f
         const val TASKBAR_CORNER_RADIUS_DP = 18f
         const val TASKBAR_WIDTH_FRACTION = 0.95f
+        const val WIN11_TASKBAR_HEIGHT_DP = 44f
+        const val WIN11_TASKBAR_BOTTOM_MARGIN_DP = 0f
+        const val WIN11_TASKBAR_EXTRA_CLEARANCE_DP = 2f
         const val MAX_EFFECTIVE_UI_SCALE = 3.20f
 
         fun readSystemNavBarBottomPx(context: Context, windowManager: WindowManager? = null): Int =
@@ -627,11 +685,17 @@ class FloatingTaskbarOverlay(
         fun taskbarReservedBottomPx(
             density: Float,
             navBarBottomPx: Int = 0,
-            uiScale: Float = 1f
-        ): Int =
-            navBarBottomPx.coerceAtLeast(0) +
-                ((TASKBAR_HEIGHT_DP + TASKBAR_BOTTOM_MARGIN_DP + TASKBAR_EXTRA_CLEARANCE_DP) *
-                    density * uiScale.coerceIn(0.50f, MAX_EFFECTIVE_UI_SCALE)).roundToInt()
+            uiScale: Float = 1f,
+            themeMode: DesktopThemeMode = DesktopThemeMode.LIQUID_GLASS
+        ): Int {
+            val totalDp = if (themeMode == DesktopThemeMode.WINDOWS_11) {
+                WIN11_TASKBAR_HEIGHT_DP + WIN11_TASKBAR_BOTTOM_MARGIN_DP + WIN11_TASKBAR_EXTRA_CLEARANCE_DP
+            } else {
+                TASKBAR_HEIGHT_DP + TASKBAR_BOTTOM_MARGIN_DP + TASKBAR_EXTRA_CLEARANCE_DP
+            }
+            return navBarBottomPx.coerceAtLeast(0) +
+                (totalDp * density * uiScale.coerceIn(0.50f, MAX_EFFECTIVE_UI_SCALE)).roundToInt()
+        }
     }
 }
 
@@ -727,19 +791,22 @@ fun TaskbarPillContent(
     val controlOpen by container.isControlPanelOpen.collectAsState()
     val displaySize by container.currentDisplaySize.collectAsState()
 
-    val isCompact = (displaySize.first / (context.resources.displayMetrics.density * effectiveUiScale)) < 520f
+    val isWin11 = settings.desktopThemeMode == DesktopThemeMode.WINDOWS_11
+    val widthDp = displaySize.first / (context.resources.displayMetrics.density * effectiveUiScale)
+    val isCompact = widthDp < 520f
+    val isWide = widthDp >= 700f
     val appRowScrollState = rememberScrollState()
     val hitEpoch = LocalHitRefreshEpoch.current
 
     var clockText by remember { mutableStateOf(formatTime()) }
-    var dateText by remember { mutableStateOf(formatDate()) }
+    var dateText by remember { mutableStateOf(formatDate(isWin11 && !isCompact)) }
     var batteryPct by remember { mutableIntStateOf(readBatteryPct(context)) }
     var wifiOn by remember { mutableStateOf(readWifiConnected(context)) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(isWin11, isCompact) {
         while (true) {
             clockText = formatTime()
-            dateText = formatDate()
+            dateText = formatDate(isWin11 && !isCompact)
             batteryPct = readBatteryPct(context)
             wifiOn = readWifiConnected(context)
             container.memoryGuard.refresh()
@@ -769,11 +836,19 @@ fun TaskbarPillContent(
 
     val daemonStatusColor = when {
         daemonState == DaemonConnectionState.CONNECTED -> GlassPalette.PrismEmerald
-        devStatus.isFreeformReady -> GlassPalette.PrismCyan
+        devStatus.isFreeformReady -> if (isWin11) Win11Palette.AccentBlue else GlassPalette.PrismCyan
         else -> GlassPalette.PrismAmber
     }
 
     val currentToggleStart by rememberUpdatedState { container.toggleStartMenu() }
+    val currentOpenSearch by rememberUpdatedState {
+        if (!container.isStartMenuOpen.value) {
+            container.toggleStartMenu()
+        } else {
+            container.toggleStartMenu()
+        }
+    }
+    val currentOpenSettings by rememberUpdatedState { container.openSystemSettings("system") }
     val currentCycleLayout by rememberUpdatedState {
         val next = layoutMode.next()
         container.settingsStore.setLayoutMode(next)
@@ -781,13 +856,17 @@ fun TaskbarPillContent(
     }
     val currentToggleTrackpad by rememberUpdatedState { container.toggleTrackpadMode() }
     val currentToggleControl by rememberUpdatedState { container.toggleControlPanel() }
+    val currentRequestExit by rememberUpdatedState { container.requestExitLauncher() }
     val currentShowDesktop by rememberUpdatedState { container.tilingCoordinator.showDesktop() }
 
     var barCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var widgetsCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var searchCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var mouseToggleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var trayCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var controlCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var clockCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var exitCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var showDesktopCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     fun registerRect(
@@ -815,38 +894,59 @@ fun TaskbarPillContent(
         )
     }
 
-    LaunchedEffect(hitEpoch, barCoords) {
+    LaunchedEffect(hitEpoch, isWin11, barCoords) {
         barCoords?.let { registerRect(it, "taskbar:bar", AppContainer.Z_TASKBAR - 1, HoverContext.DEFAULT) }
     }
-    LaunchedEffect(hitEpoch, mouseToggleCoords) {
+    LaunchedEffect(hitEpoch, isWin11, widgetsCoords) {
+        widgetsCoords?.let {
+            registerRect(it, "taskbar:widgets", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
+                currentOpenSettings()
+            }
+        }
+    }
+    LaunchedEffect(hitEpoch, isWin11, searchCoords) {
+        searchCoords?.let {
+            registerRect(it, "taskbar:search", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
+                currentOpenSearch()
+            }
+        }
+    }
+    LaunchedEffect(hitEpoch, isWin11, mouseToggleCoords) {
         mouseToggleCoords?.let {
             registerRect(it, "taskbar:mouse_toggle", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
                 currentToggleTrackpad()
             }
         }
     }
-    LaunchedEffect(hitEpoch, trayCoords) {
+    LaunchedEffect(hitEpoch, isWin11, trayCoords) {
         trayCoords?.let {
             registerRect(it, "taskbar:tray", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
                 currentToggleControl()
             }
         }
     }
-    LaunchedEffect(hitEpoch, controlCoords) {
+    LaunchedEffect(hitEpoch, isWin11, controlCoords) {
         controlCoords?.let {
             registerRect(it, "taskbar:control", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
                 currentToggleControl()
             }
         }
     }
-    LaunchedEffect(hitEpoch, clockCoords) {
+    LaunchedEffect(hitEpoch, isWin11, clockCoords) {
         clockCoords?.let {
             registerRect(it, "taskbar:clock", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
                 currentToggleControl()
             }
         }
     }
-    LaunchedEffect(hitEpoch, showDesktopCoords) {
+    LaunchedEffect(hitEpoch, isWin11, exitCoords) {
+        exitCoords?.let {
+            registerRect(it, "taskbar:exit", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
+                currentRequestExit()
+            }
+        }
+    }
+    LaunchedEffect(hitEpoch, isWin11, showDesktopCoords) {
         showDesktopCoords?.let {
             registerRect(it, "taskbar:show_desktop", AppContainer.Z_TASKBAR + 1, HoverContext.CLICKABLE) {
                 currentShowDesktop()
@@ -854,12 +954,381 @@ fun TaskbarPillContent(
         }
     }
 
-    DisposableEffect(container) {
+    DisposableEffect(container, isWin11) {
         onDispose {
             container.hitTestRegistry.unregisterByPrefix("taskbar:")
         }
     }
 
+    if (isWin11) {
+        // =========================================================================
+        // TEMA 1: WINDOWS 11 DARK ACRYLIC TASKBAR (Full-width, centered Start/Apps)
+        // =========================================================================
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .height(FloatingTaskbarOverlay.WIN11_TASKBAR_HEIGHT_DP.dp)
+                .background(Win11Palette.TaskbarBg)
+                .onGloballyPositioned { coords ->
+                    barCoords = coords
+                    registerRect(coords, "taskbar:bar", AppContainer.Z_TASKBAR - 1, HoverContext.DEFAULT)
+                }
+        ) {
+            // Subtle 1dp Windows 11 top acrylic highlight hairline
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .align(Alignment.TopCenter)
+                    .background(Win11Palette.TaskbarBorderTop)
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                // Far-left Win11 Widgets-style system pill (on non-compact screens)
+                if (!isCompact) {
+                    Row(
+                        modifier = Modifier
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color.White.copy(alpha = 0.04f))
+                            .onGloballyPositioned { coords ->
+                                widgetsCoords = coords
+                                registerRect(
+                                    coords,
+                                    "taskbar:widgets",
+                                    AppContainer.Z_TASKBAR + 1,
+                                    HoverContext.CLICKABLE
+                                ) { currentOpenSettings() }
+                            }
+                            .clickable { currentOpenSettings() }
+                            .padding(horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(daemonStatusColor)
+                        )
+                        if (otgConnected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Usb,
+                                contentDescription = "Mouse OTG aktif",
+                                tint = GlassPalette.PrismEmerald,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                        Text(
+                            text = "${availRamMb}M",
+                            color = if (underPressure) GlassPalette.PrismAmber else Win11Palette.TextSecondary,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                // Centered Windows 11 Dock: Start (DroidDesktop Win11 Logo) + Search + Layout + Apps
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val viewportW = maxWidth
+                    Row(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .horizontalScroll(appRowScrollState)
+                            .widthIn(min = viewportW),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally)
+                    ) {
+                        StartEmblemButton(
+                            active = startOpen,
+                            isWin11 = true,
+                            container = container,
+                            onClick = { currentToggleStart() }
+                        )
+
+                        // Win11 Search button / compact pill
+                        Row(
+                            modifier = Modifier
+                                .height(32.dp)
+                                .clip(RoundedCornerShape(if (isWide) 16.dp else 4.dp))
+                                .background(
+                                    if (isWide) Color.White.copy(alpha = 0.09f)
+                                    else Color.Transparent
+                                )
+                                .border(
+                                    width = if (isWide) 0.6.dp else 0.dp,
+                                    color = if (isWide) Win11Palette.CardBorder else Color.Transparent,
+                                    shape = RoundedCornerShape(if (isWide) 16.dp else 4.dp)
+                                )
+                                .onGloballyPositioned { coords ->
+                                    searchCoords = coords
+                                    registerRect(
+                                        coords,
+                                        "taskbar:search",
+                                        AppContainer.Z_TASKBAR + 1,
+                                        HoverContext.CLICKABLE
+                                    ) { currentOpenSearch() }
+                                }
+                                .clickable { currentOpenSearch() }
+                                .padding(horizontal = if (isWide) 10.dp else 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = "Cari",
+                                tint = Win11Palette.TextPrimary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            if (isWide) {
+                                Text(
+                                    text = "Cari",
+                                    color = Win11Palette.TextSecondary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        // Task View / Snap Layout Switcher
+                        LayoutSwitcherChip(
+                            mode = layoutMode,
+                            compact = isCompact,
+                            isWin11 = true,
+                            container = container,
+                            onClick = { currentCycleLayout() }
+                        )
+
+                        // Pinned & Running Windows 11 App Icons
+                        taskbarEntries.forEach { entry ->
+                            key(entry.packageName) {
+                                val isFocused = entry.window != null &&
+                                    !entry.window.isMinimized &&
+                                    entry.window.id == focusedWindowId
+                                TaskbarAppIcon(
+                                    entry = entry,
+                                    isFocused = isFocused,
+                                    isWin11 = true,
+                                    container = container,
+                                    scrollValue = appRowScrollState.value
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Far-right Windows 11 System Tray
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    // Mouse Pad / Direct Touch toggle
+                    val mousePadOn = settings.trackpadEnabled
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(
+                                if (mousePadOn) Win11Palette.AccentBlue.copy(alpha = 0.22f)
+                                else Color.Transparent
+                            )
+                            .border(
+                                width = if (mousePadOn) 0.75.dp else 0.dp,
+                                color = if (mousePadOn) Win11Palette.AccentBlue.copy(alpha = 0.75f)
+                                else Color.Transparent,
+                                shape = RoundedCornerShape(4.dp)
+                            )
+                            .onGloballyPositioned { coords ->
+                                mouseToggleCoords = coords
+                                registerRect(
+                                    coords,
+                                    "taskbar:mouse_toggle",
+                                    AppContainer.Z_TASKBAR + 1,
+                                    HoverContext.CLICKABLE
+                                ) { currentToggleTrackpad() }
+                            }
+                            .clickable { currentToggleTrackpad() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (mousePadOn) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                            contentDescription = if (mousePadOn) "Mouse Pad" else "Sentuh",
+                            tint = if (mousePadOn) Win11Palette.AccentBlue else Win11Palette.TextSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+
+                    // Unified Windows 11 Quick Settings cluster (Wi-Fi + Volume + Battery)
+                    Row(
+                        modifier = Modifier
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(
+                                if (controlOpen) Win11Palette.HoverTile
+                                else Color.Transparent
+                            )
+                            .onGloballyPositioned { coords ->
+                                trayCoords = coords
+                                registerRect(
+                                    coords,
+                                    "taskbar:tray",
+                                    AppContainer.Z_TASKBAR + 1,
+                                    HoverContext.CLICKABLE
+                                ) { currentToggleControl() }
+                            }
+                            .clickable { currentToggleControl() }
+                            .padding(horizontal = if (isCompact) 4.dp else 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 6.dp)
+                    ) {
+                        if (isCompact) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.5.dp)
+                                    .clip(CircleShape)
+                                    .background(daemonStatusColor)
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Wifi,
+                            contentDescription = "Wi-Fi",
+                            tint = if (wifiOn) Win11Palette.TextPrimary else Win11Palette.TextMuted,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        if (!isCompact) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                                contentDescription = "Volume",
+                                tint = Win11Palette.TextPrimary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.BatteryFull,
+                                contentDescription = "Baterai",
+                                tint = if (batteryPct <= 20) Win11Palette.CloseRed else Win11Palette.TextPrimary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            if (!isCompact) {
+                                Text(
+                                    text = "$batteryPct%",
+                                    color = Win11Palette.TextSecondary,
+                                    fontSize = 8.5.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    // Windows 11 2-line stacked Clock & Date
+                    Column(
+                        modifier = Modifier
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (controlOpen) Win11Palette.HoverTile else Color.Transparent)
+                            .onGloballyPositioned { coords ->
+                                clockCoords = coords
+                                registerRect(
+                                    coords,
+                                    "taskbar:clock",
+                                    AppContainer.Z_TASKBAR + 1,
+                                    HoverContext.CLICKABLE
+                                ) { currentToggleControl() }
+                            }
+                            .clickable { currentToggleControl() }
+                            .padding(horizontal = 5.dp),
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = clockText,
+                            color = Win11Palette.TextPrimary,
+                            fontSize = 9.5.sp,
+                            lineHeight = 11.sp,
+                            fontWeight = FontWeight.Normal,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = dateText,
+                            color = Win11Palette.TextSecondary,
+                            fontSize = 8.sp,
+                            lineHeight = 9.5.sp,
+                            fontWeight = FontWeight.Normal,
+                            maxLines = 1
+                        )
+                    }
+
+                    // Dedicated 1-tap Clean Exit Launcher button
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Win11Palette.CloseRed.copy(alpha = 0.16f))
+                            .border(0.6.dp, Win11Palette.CloseRed.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                            .onGloballyPositioned { coords ->
+                                exitCoords = coords
+                                registerRect(
+                                    coords,
+                                    "taskbar:exit",
+                                    AppContainer.Z_TASKBAR + 1,
+                                    HoverContext.CLICKABLE
+                                ) { currentRequestExit() }
+                            }
+                            .clickable { currentRequestExit() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            contentDescription = "Keluar Launcher",
+                            tint = Color(0xFFFF8A96),
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+
+                    // Windows 11 far-right Show Desktop sliver
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .height(22.dp)
+                            .background(Win11Palette.TaskbarBorderTop)
+                            .onGloballyPositioned { coords ->
+                                showDesktopCoords = coords
+                                registerRect(
+                                    coords,
+                                    "taskbar:show_desktop",
+                                    AppContainer.Z_TASKBAR + 1,
+                                    HoverContext.CLICKABLE
+                                ) { currentShowDesktop() }
+                            }
+                            .clickable { currentShowDesktop() }
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    // =========================================================================
+    // TEMA 2: LIQUID GLASS FLOATING TASKBAR PILL
+    // =========================================================================
     val cornerRadius = FloatingTaskbarOverlay.TASKBAR_CORNER_RADIUS_DP.dp
 
     Box(
@@ -886,9 +1355,10 @@ fun TaskbarPillContent(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // --- LEFT: Start Button ---
+            // --- LEFT: Start Button (Official DroidDesktop Glass Logo) ---
             StartEmblemButton(
                 active = startOpen,
+                isWin11 = false,
                 container = container,
                 onClick = { currentToggleStart() }
             )
@@ -897,6 +1367,7 @@ fun TaskbarPillContent(
             LayoutSwitcherChip(
                 mode = layoutMode,
                 compact = isCompact,
+                isWin11 = false,
                 container = container,
                 onClick = { currentCycleLayout() }
             )
@@ -918,6 +1389,7 @@ fun TaskbarPillContent(
                         TaskbarAppIcon(
                             entry = entry,
                             isFocused = isFocused,
+                            isWin11 = false,
                             container = container,
                             scrollValue = appRowScrollState.value
                         )
@@ -1073,6 +1545,33 @@ fun TaskbarPillContent(
                     )
                 }
 
+                // Dedicated 1-tap Clean Exit Launcher button
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(GlassPalette.PrismRose.copy(alpha = 0.16f))
+                        .border(0.65.dp, GlassPalette.PrismRose.copy(alpha = 0.55f), RoundedCornerShape(9.dp))
+                        .onGloballyPositioned { coords ->
+                            exitCoords = coords
+                            registerRect(
+                                coords,
+                                "taskbar:exit",
+                                AppContainer.Z_TASKBAR + 1,
+                                HoverContext.CLICKABLE
+                            ) { currentRequestExit() }
+                        }
+                        .clickable { currentRequestExit() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PowerSettingsNew,
+                        contentDescription = "Keluar Launcher",
+                        tint = GlassPalette.PrismRose,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+
                 // Compact Clock & Date
                 Column(
                     modifier = Modifier
@@ -1143,6 +1642,7 @@ fun TaskbarPillContent(
 @Composable
 private fun StartEmblemButton(
     active: Boolean,
+    isWin11: Boolean,
     container: AppContainer,
     onClick: () -> Unit
 ) {
@@ -1169,50 +1669,76 @@ private fun StartEmblemButton(
         )
     }
 
-    LaunchedEffect(hitEpoch, lastCoords) {
+    LaunchedEffect(hitEpoch, isWin11, lastCoords) {
         lastCoords?.let(::registerButton)
     }
 
-    Box(
-        modifier = Modifier
-            .size(28.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(
-                if (active) {
-                    Brush.linearGradient(
-                        listOf(
-                            GlassPalette.PrismCyan.copy(alpha = 0.44f),
-                            GlassPalette.PrismBlue.copy(alpha = 0.34f)
-                        )
-                    )
-                } else {
-                    Brush.linearGradient(
-                        listOf(
-                            GlassPalette.PrismCyan.copy(alpha = 0.22f),
-                            GlassPalette.PrismViolet.copy(alpha = 0.18f)
-                        )
-                    )
+    if (isWin11) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(if (active) Win11Palette.HoverTile else Color.Transparent)
+                .border(
+                    width = if (active) 0.65.dp else 0.dp,
+                    color = if (active) Win11Palette.CardBorder else Color.Transparent,
+                    shape = RoundedCornerShape(4.dp)
+                )
+                .onGloballyPositioned { coords ->
+                    lastCoords = coords
+                    registerButton(coords)
                 }
+                .clickable { currentOnClick() },
+            contentAlignment = Alignment.Center
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.ic_droiddesktop_win11),
+                contentDescription = "DroidDesktop Start",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.size(22.dp)
             )
-            .border(
-                0.85.dp,
-                if (active) GlassPalette.PrismCyan else GlassPalette.GlassBorderHighlight.copy(alpha = 0.55f),
-                RoundedCornerShape(10.dp)
+        }
+    } else {
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(
+                    if (active) {
+                        Brush.linearGradient(
+                            listOf(
+                                GlassPalette.PrismCyan.copy(alpha = 0.44f),
+                                GlassPalette.PrismBlue.copy(alpha = 0.34f)
+                            )
+                        )
+                    } else {
+                        Brush.linearGradient(
+                            listOf(
+                                GlassPalette.PrismCyan.copy(alpha = 0.18f),
+                                GlassPalette.PrismViolet.copy(alpha = 0.15f)
+                            )
+                        )
+                    }
+                )
+                .border(
+                    0.85.dp,
+                    if (active) GlassPalette.PrismCyan else GlassPalette.GlassBorderHighlight.copy(alpha = 0.55f),
+                    RoundedCornerShape(10.dp)
+                )
+                .onGloballyPositioned { coords ->
+                    lastCoords = coords
+                    registerButton(coords)
+                }
+                .clickable { currentOnClick() },
+            contentAlignment = Alignment.Center
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.ic_droiddesktop_glass),
+                contentDescription = "DroidDesktop Start",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.size(20.dp)
             )
-            .onGloballyPositioned { coords ->
-                lastCoords = coords
-                registerButton(coords)
-            }
-            .clickable { currentOnClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        // Iconic DroidDesktop faceted 'D' monolith + piercing cursor emblem
-        Icon(
-            painter = painterResource(id = R.drawable.ic_launcher_monochrome),
-            contentDescription = "Start",
-            tint = if (active) Color.White else GlassPalette.PrismCyan,
-            modifier = Modifier.size(20.dp)
-        )
+        }
     }
 }
 
@@ -1220,6 +1746,7 @@ private fun StartEmblemButton(
 private fun LayoutSwitcherChip(
     mode: TilingLayoutMode,
     compact: Boolean,
+    isWin11: Boolean,
     container: AppContainer,
     onClick: () -> Unit
 ) {
@@ -1257,40 +1784,49 @@ private fun LayoutSwitcherChip(
         )
     }
 
-    LaunchedEffect(hitEpoch, lastCoords) {
+    LaunchedEffect(hitEpoch, isWin11, lastCoords) {
         lastCoords?.let(::registerChip)
     }
 
+    val shape = RoundedCornerShape(if (isWin11) 4.dp else 9.dp)
     Row(
         modifier = Modifier
-            .height(26.dp)
-            .clip(RoundedCornerShape(9.dp))
+            .height(if (isWin11) 32.dp else 26.dp)
+            .clip(shape)
             .background(
-                if (isTiled) GlassPalette.PrismCyan.copy(alpha = 0.16f)
-                else Color.White.copy(alpha = 0.08f)
+                when {
+                    isWin11 && isTiled -> Color.White.copy(alpha = 0.08f)
+                    isWin11 -> Color.Transparent
+                    isTiled -> GlassPalette.PrismCyan.copy(alpha = 0.16f)
+                    else -> Color.White.copy(alpha = 0.08f)
+                }
             )
             .border(
-                width = if (isTiled) 0.75.dp else 0.65.dp,
-                color = if (isTiled) GlassPalette.PrismCyan.copy(alpha = 0.55f)
-                else GlassPalette.GlassBorderSubtle,
-                shape = RoundedCornerShape(9.dp)
+                width = if (isWin11) 0.5.dp else if (isTiled) 0.75.dp else 0.65.dp,
+                color = when {
+                    isWin11 && isTiled -> Win11Palette.CardBorder
+                    isWin11 -> Color.Transparent
+                    isTiled -> GlassPalette.PrismCyan.copy(alpha = 0.55f)
+                    else -> GlassPalette.GlassBorderSubtle
+                },
+                shape = shape
             )
             .onGloballyPositioned { coords ->
                 lastCoords = coords
                 registerChip(coords)
             }
             .clickable { currentOnClick() }
-            .padding(horizontal = if (compact) 5.dp else 7.dp),
+            .padding(horizontal = if (compact) 6.dp else 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = mode.displayName,
-            tint = GlassPalette.PrismCyan,
-            modifier = Modifier.size(12.dp)
+            tint = if (isWin11) Win11Palette.AccentBlue else GlassPalette.PrismCyan,
+            modifier = Modifier.size(if (isWin11) 14.dp else 12.dp)
         )
-        if (!compact) {
+        if (!compact && !isWin11) {
             Text(
                 text = shortLabel,
                 color = GlassPalette.TextPrimary,
@@ -1308,6 +1844,7 @@ private fun LayoutSwitcherChip(
 private fun TaskbarAppIcon(
     entry: TaskbarAppEntry,
     isFocused: Boolean,
+    isWin11: Boolean,
     container: AppContainer,
     scrollValue: Int
 ) {
@@ -1421,7 +1958,7 @@ private fun TaskbarAppIcon(
         )
     }
 
-    LaunchedEffect(hitEpoch, scrollValue, lastCoords) {
+    LaunchedEffect(hitEpoch, isWin11, scrollValue, lastCoords) {
         lastCoords?.let(::registerIcon)
     }
 
@@ -1431,21 +1968,29 @@ private fun TaskbarAppIcon(
         }
     }
 
+    val tileShape = RoundedCornerShape(if (isWin11) 4.dp else 9.dp)
     Box(
         modifier = Modifier
-            .size(28.dp)
-            .clip(RoundedCornerShape(9.dp))
+            .size(if (isWin11) 34.dp else 28.dp)
+            .clip(tileShape)
             .background(
                 when {
+                    isWin11 && isFocused -> Win11Palette.HoverTile
+                    isWin11 && entry.window != null -> Color.White.copy(alpha = 0.06f)
+                    isWin11 -> Color.Transparent
                     isFocused -> GlassPalette.PrismCyan.copy(alpha = 0.24f)
                     entry.window != null -> Color.White.copy(alpha = 0.10f)
                     else -> Color.Transparent
                 }
             )
             .border(
-                width = if (isFocused) 0.85.dp else 0.dp,
-                color = if (isFocused) GlassPalette.PrismCyan.copy(alpha = 0.72f) else Color.Transparent,
-                shape = RoundedCornerShape(9.dp)
+                width = if (isFocused) (if (isWin11) 0.55.dp else 0.85.dp) else 0.dp,
+                color = when {
+                    !isFocused -> Color.Transparent
+                    isWin11 -> Win11Palette.CardBorder
+                    else -> GlassPalette.PrismCyan.copy(alpha = 0.72f)
+                },
+                shape = tileShape
             )
             .onGloballyPositioned { coords ->
                 lastCoords = coords
@@ -1457,26 +2002,27 @@ private fun TaskbarAppIcon(
             ),
         contentAlignment = Alignment.Center
     ) {
+        val iconSize = if (isWin11) 21.dp else 20.dp
         if (iconBitmap != null) {
             Image(
                 bitmap = iconBitmap!!.asImageBitmap(),
                 contentDescription = entry.label,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(20.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .size(iconSize)
+                    .clip(RoundedCornerShape(if (isWin11) 5.dp else 6.dp))
             )
         } else {
             Box(
                 modifier = Modifier
-                    .size(20.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(GlassPalette.GlassSurfaceElevated),
+                    .size(iconSize)
+                    .clip(RoundedCornerShape(if (isWin11) 5.dp else 6.dp))
+                    .background(if (isWin11) Win11Palette.CardBg else GlassPalette.GlassSurfaceElevated),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = entry.label.take(1).uppercase(Locale.ROOT),
-                    color = GlassPalette.PrismCyan,
+                    color = if (isWin11) Win11Palette.AccentBlue else GlassPalette.PrismCyan,
                     fontSize = 9.5.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -1484,18 +2030,23 @@ private fun TaskbarAppIcon(
         }
 
         if (entry.window != null) {
+            val pillWidth = if (isWin11) {
+                if (isFocused) 16.dp else if (!entry.window.isMinimized) 6.dp else 4.dp
+            } else {
+                if (isFocused) 10.dp else if (!entry.window.isMinimized) 6.dp else 3.dp
+            }
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 1.5.dp)
-                    .width(if (isFocused) 10.dp else if (!entry.window.isMinimized) 6.dp else 3.dp)
-                    .height(2.dp)
+                    .padding(bottom = if (isWin11) 2.dp else 1.5.dp)
+                    .width(pillWidth)
+                    .height(if (isWin11) 2.5.dp else 2.dp)
                     .clip(CircleShape)
                     .background(
                         when {
-                            isFocused -> GlassPalette.PrismCyan
-                            !entry.window.isMinimized -> GlassPalette.TextSecondary
-                            else -> GlassPalette.TextMuted
+                            isFocused -> if (isWin11) Win11Palette.ActiveTileIndicator else GlassPalette.PrismCyan
+                            !entry.window.isMinimized -> if (isWin11) Win11Palette.InactiveTileIndicator else GlassPalette.TextSecondary
+                            else -> if (isWin11) Win11Palette.TextMuted else GlassPalette.TextMuted
                         }
                     )
             )
@@ -1506,8 +2057,8 @@ private fun TaskbarAppIcon(
 private fun formatTime(): String =
     SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
 
-private fun formatDate(): String =
-    SimpleDateFormat("dd MMM", Locale.getDefault()).format(Date())
+private fun formatDate(numericWin11: Boolean = false): String =
+    SimpleDateFormat(if (numericWin11) "dd/MM/yyyy" else "dd MMM", Locale.getDefault()).format(Date())
 
 private fun readBatteryPct(context: Context): Int {
     val bm = context.getSystemService(BatteryManager::class.java) ?: return 100

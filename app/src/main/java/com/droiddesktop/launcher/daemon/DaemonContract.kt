@@ -74,6 +74,10 @@ object DaemonProtocol {
     const val CMD_SET_DENSITY = "SET_DENSITY"
     const val CMD_SET_FAST_ANIMATIONS = "SET_FAST_ANIMATIONS"
     const val CMD_SET_NAV_BAR_HIDDEN = "SET_NAV_BAR_HIDDEN"
+    const val CMD_PREPARE_CLEAN_EXIT = "PREPARE_CLEAN_EXIT"
+    const val CMD_GET_SYS_SETTING = "GET_SYS_SETTING"
+    const val CMD_SET_SYS_SETTING = "SET_SYS_SETTING"
+    const val CMD_SET_RADIO = "SET_RADIO"
     const val CMD_SHUTDOWN = "SHUTDOWN"
 
     const val RESP_OK = "OK"

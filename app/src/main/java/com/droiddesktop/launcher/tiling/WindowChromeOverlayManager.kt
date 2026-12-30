@@ -2,6 +2,7 @@ package com.droiddesktop.launcher.tiling
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
@@ -17,8 +18,10 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import com.droiddesktop.launcher.R
 import com.droiddesktop.launcher.shader.GlassQualityPreset
 import com.droiddesktop.launcher.shader.LiquidGlassMath
+import com.droiddesktop.launcher.ui.theme.DesktopThemeMode
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -33,7 +36,7 @@ data class ResizeHandleHitTarget(
 )
 
 /**
- * Exact screen-space hit targets emitted for each visible custom Liquid Glass titlebar
+ * Exact screen-space hit targets emitted for each visible custom titlebar
  * and its unoccluded freeform resize handles.
  */
 data class TitlebarHitTarget(
@@ -64,13 +67,14 @@ private class CachedTitlebarDrawEntry(
     val isFocused: Boolean,
     val isMaximized: Boolean,
     val isSwapPreviewTarget: Boolean,
+    val isWin11Theme: Boolean,
+    val brandLogo: Bitmap?,
+    val brandLogoRectF: RectF,
     val icon: Bitmap?,
     val initialChar: String,
     val ellipsizedLabel: String,
     val labelX: Float,
     val labelBaselineY: Float,
-    val gripX: Float,
-    val gripCenterY: Float,
     val iconLeft: Float,
     val iconTop: Float,
     val iconSize: Float,
@@ -104,9 +108,8 @@ private data class ResizeTouchSpec(
  * Zero-occlusion recycled native Canvas titlebar & invisible perimeter resize pool:
  * - ZERO `MATCH_PARENT` window covering app content (completely eliminates Android 12–15
  *   `BLOCK_UNTRUSTED_TOUCHES` and `filterTouchesWhenObscured` lockouts inside Gallery & 3P apps).
- * - Each recycled `TitlebarSpanView` renders strictly inside its unoccluded titlebar strip
- *   (`visibleRect` from [WindowOcclusionSolver]) with zero `FLAG_BLUR_BEHIND`, zero Compose,
- *   and zero permanent blue corner grips.
+ * - Renders both **Windows 11 Dark Mica** and **Liquid Glass** titlebars with the official
+ *   DroidDesktop logo mark cleanly placed on every window header.
  */
 class WindowChromeOverlayManager(
     private val context: Context,
@@ -180,7 +183,7 @@ class WindowChromeOverlayManager(
 
         private fun drawTitlebar(canvas: Canvas, e: CachedTitlebarDrawEntry) {
             val s = e.scalePx
-            val corner = 8f * s
+            val corner = if (e.isWin11Theme) 6f * s else 8f * s
 
             fillPaint.shader = e.surfaceGradient
             fillPaint.color = COLOR_WHITE
@@ -189,20 +192,16 @@ class WindowChromeOverlayManager(
 
             strokePaint.shader = e.borderGradient
             strokePaint.color = COLOR_WHITE
-            strokePaint.strokeWidth = (if (e.isFocused || e.isSwapPreviewTarget) 1.2f else 0.7f) * s
+            strokePaint.strokeWidth = (if (e.isFocused || e.isSwapPreviewTarget) 1.0f else 0.7f) * s
             canvas.drawRoundRect(e.titlebarRectF, corner, corner, strokePaint)
             strokePaint.shader = null
 
-            // Grip dots (2x3).
-            fillPaint.color = if (e.isFocused || e.isSwapPreviewTarget) COLOR_GRIP_ACTIVE else COLOR_GRIP_IDLE
-            val dotR = 1.0f * s
-            val dxStep = 2.6f * s
-            val dyStep = 3.0f * s
-            for (col in 0..1) {
-                val dotX = e.gripX + col * dxStep
-                canvas.drawCircle(dotX, e.gripCenterY - dyStep, dotR, fillPaint)
-                canvas.drawCircle(dotX, e.gripCenterY, dotR, fillPaint)
-                canvas.drawCircle(dotX, e.gripCenterY + dyStep, dotR, fillPaint)
+            // Signature DroidDesktop logo badge on every window titlebar.
+            val logoBmp = e.brandLogo
+            if (logoBmp != null && !logoBmp.isRecycled && e.brandLogoRectF.width() > 2f) {
+                iconPaint.alpha = if (e.isFocused) 255 else 175
+                canvas.drawBitmap(logoBmp, null, e.brandLogoRectF, iconPaint)
+                iconPaint.alpha = 255
             }
 
             // App icon or initial fallback badge.
@@ -224,29 +223,34 @@ class WindowChromeOverlayManager(
                 val tSave = canvas.save()
                 canvas.clipRect(e.labelX, e.titlebarRect.top.toFloat(), e.dragRect.right.toFloat(), e.titlebarRect.bottom.toFloat())
                 labelPaint.textSize = (9.6f * s).coerceAtLeast(10f)
-                labelPaint.isFakeBoldText = e.isFocused
-                labelPaint.color = if (e.isFocused) COLOR_TEXT_PRIMARY else COLOR_TEXT_SECONDARY
+                labelPaint.isFakeBoldText = e.isFocused && !e.isWin11Theme
+                labelPaint.color = when {
+                    e.isWin11Theme && e.isFocused -> COLOR_WHITE
+                    e.isWin11Theme -> COLOR_WIN11_TEXT_MUTED
+                    e.isFocused -> COLOR_TEXT_PRIMARY
+                    else -> COLOR_TEXT_SECONDARY
+                }
                 canvas.drawText(e.ellipsizedLabel, e.labelX, e.labelBaselineY, labelPaint)
                 canvas.restoreToCount(tSave)
             }
 
             // Control buttons: Minimize (-), Maximize/Restore (□ / ❐), Close (×).
-            val btnCorner = 4.5f * s
+            val btnCorner = if (e.isWin11Theme) 4f * s else 4.5f * s
             val iconHalf = (3.4f * s).coerceAtLeast(2.5f)
             if (!e.minimizeRect.isEmpty()) {
-                fillPaint.color = COLOR_BTN_MIN_BG
+                fillPaint.color = if (e.isWin11Theme) COLOR_WIN11_BTN_BG else COLOR_BTN_MIN_BG
                 canvas.drawRoundRect(e.minBtnRectF, btnCorner, btnCorner, fillPaint)
-                strokePaint.color = COLOR_TEXT_PRIMARY
-                strokePaint.strokeWidth = (1.3f * s).coerceAtLeast(1.2f)
+                strokePaint.color = if (e.isWin11Theme) COLOR_WHITE else COLOR_TEXT_PRIMARY
+                strokePaint.strokeWidth = (if (e.isWin11Theme) 1.15f else 1.3f) * s
                 val cx = e.minBtnRectF.centerX()
                 val cy = e.minBtnRectF.centerY()
                 canvas.drawLine(cx - iconHalf, cy, cx + iconHalf, cy, strokePaint)
             }
             if (!e.maximizeRect.isEmpty()) {
-                fillPaint.color = COLOR_BTN_MAX_BG
+                fillPaint.color = if (e.isWin11Theme) COLOR_WIN11_BTN_BG else COLOR_BTN_MAX_BG
                 canvas.drawRoundRect(e.maxBtnRectF, btnCorner, btnCorner, fillPaint)
-                strokePaint.color = COLOR_TEXT_PRIMARY
-                strokePaint.strokeWidth = (1.2f * s).coerceAtLeast(1.1f)
+                strokePaint.color = if (e.isWin11Theme) COLOR_WHITE else COLOR_TEXT_PRIMARY
+                strokePaint.strokeWidth = (if (e.isWin11Theme) 1.1f else 1.2f) * s
                 val cx = e.maxBtnRectF.centerX()
                 val cy = e.maxBtnRectF.centerY()
                 if (e.isMaximized) {
@@ -257,10 +261,14 @@ class WindowChromeOverlayManager(
                 }
             }
             if (!e.closeRect.isEmpty()) {
-                fillPaint.color = COLOR_BTN_CLOSE_BG
+                fillPaint.color = when {
+                    e.isWin11Theme && e.isFocused -> COLOR_WIN11_CLOSE_RED
+                    e.isWin11Theme -> COLOR_WIN11_CLOSE_IDLE
+                    else -> COLOR_BTN_CLOSE_BG
+                }
                 canvas.drawRoundRect(e.closeBtnRectF, btnCorner, btnCorner, fillPaint)
-                strokePaint.color = COLOR_PRISM_ROSE
-                strokePaint.strokeWidth = (1.35f * s).coerceAtLeast(1.2f)
+                strokePaint.color = if (e.isWin11Theme) COLOR_WHITE else COLOR_PRISM_ROSE
+                strokePaint.strokeWidth = (if (e.isWin11Theme) 1.25f else 1.35f) * s
                 val cx = e.closeBtnRectF.centerX()
                 val cy = e.closeBtnRectF.centerY()
                 canvas.drawLine(cx - iconHalf, cy - iconHalf, cx + iconHalf, cy + iconHalf, strokePaint)
@@ -414,9 +422,28 @@ class WindowChromeOverlayManager(
     private var lastQualityPreset: GlassQualityPreset = GlassQualityPreset.BALANCED
     private var lastUiScale: Float = 0.80f
     private var lastPlatformZOrderTaskIds: List<Int> = emptyList()
+    private var themeMode: DesktopThemeMode = DesktopThemeMode.WINDOWS_11
+
+    private val win11LogoBitmap: Bitmap? by lazy {
+        runCatching { BitmapFactory.decodeResource(context.resources, R.drawable.ic_droiddesktop_win11) }.getOrNull()
+    }
+    private val glassLogoBitmap: Bitmap? by lazy {
+        runCatching { BitmapFactory.decodeResource(context.resources, R.drawable.ic_droiddesktop_glass) }.getOrNull()
+    }
 
     private val measureLabelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         isSubpixelText = true
+    }
+
+    fun setThemeMode(mode: DesktopThemeMode) {
+        runOnMain {
+            if (themeMode == mode) return@runOnMain
+            themeMode = mode
+            val wm = windowManager ?: return@runOnMain
+            if (!suppressed) {
+                applyChromeInternal(wm)
+            }
+        }
     }
 
     fun attach(windowManager: WindowManager) {
@@ -717,12 +744,25 @@ class WindowChromeOverlayManager(
         val padX = buttons.padX.toFloat()
         val rectF = RectF(rect.left.toFloat(), rect.top.toFloat(), rect.right.toFloat(), rect.bottom.toFloat())
         val btnVPad = (3f * scalePx).coerceAtMost(rect.height * 0.16f)
+        val isWin11 = themeMode == DesktopThemeMode.WINDOWS_11
 
         val surfaceGradient = when {
             isSwap -> LinearGradient(
                 rectF.left, rectF.top, rectF.right, rectF.top,
                 intArrayOf(0x5734D399, 0x4772E8FF, 0x527AA7FF),
                 null,
+                Shader.TileMode.CLAMP
+            )
+            isWin11 && isFocused -> LinearGradient(
+                rectF.left, rectF.top, rectF.left, rectF.bottom,
+                0xF5202020.toInt(),
+                0xF51A1C22.toInt(),
+                Shader.TileMode.CLAMP
+            )
+            isWin11 -> LinearGradient(
+                rectF.left, rectF.top, rectF.left, rectF.bottom,
+                0xEB2B2B2B.toInt(),
+                0xEB242424.toInt(),
                 Shader.TileMode.CLAMP
             )
             isFocused -> LinearGradient(
@@ -745,6 +785,16 @@ class WindowChromeOverlayManager(
                 null,
                 Shader.TileMode.CLAMP
             )
+            isWin11 && isFocused -> LinearGradient(
+                rectF.left, rectF.top, rectF.right, rectF.top,
+                0x28FFFFFF, 0x28FFFFFF,
+                Shader.TileMode.CLAMP
+            )
+            isWin11 -> LinearGradient(
+                rectF.left, rectF.top, rectF.right, rectF.top,
+                0x16FFFFFF, 0x16FFFFFF,
+                Shader.TileMode.CLAMP
+            )
             isFocused -> LinearGradient(
                 rectF.left, rectF.top, rectF.right, rectF.top,
                 intArrayOf(0xEA72E8FF.toInt(), 0x99DDF4FF.toInt(), 0xD87AA7FF.toInt()),
@@ -758,22 +808,31 @@ class WindowChromeOverlayManager(
             )
         }
 
-        val gripX = rectF.left + padX
-        val gripCenterY = rectF.centerY()
+        val centerY = rectF.centerY()
+        val brandLogoSize = (13f * scalePx).coerceAtMost((rect.height - 4f).coerceAtLeast(8f))
+        val brandLogoLeft = rectF.left + padX
+        val brandLogoTop = centerY - brandLogoSize * 0.5f
+        val brandLogoRectF = RectF(
+            brandLogoLeft,
+            brandLogoTop,
+            brandLogoLeft + brandLogoSize,
+            brandLogoTop + brandLogoSize
+        )
+
         val iconSize = (13f * scalePx).coerceAtMost((rect.height - 4f).coerceAtLeast(8f))
-        val iconLeft = gripX + 7f * scalePx
-        val iconTop = gripCenterY - iconSize * 0.5f
+        val iconLeft = brandLogoRectF.right + 4f * scalePx
+        val iconTop = centerY - iconSize * 0.5f
         val labelX = iconLeft + iconSize + 5f * scalePx
         val availLabelW = (buttons.drag.right - labelX - 4f * scalePx).coerceAtLeast(0f)
 
         measureLabelPaint.textSize = (9.6f * scalePx).coerceAtLeast(10f)
-        measureLabelPaint.isFakeBoldText = isFocused
+        measureLabelPaint.isFakeBoldText = isFocused && !isWin11
         val ellipsized = if (availLabelW > 6f) {
             TextUtils.ellipsize(window.label, measureLabelPaint, availLabelW, TextUtils.TruncateAt.END).toString()
         } else {
             ""
         }
-        val labelBaselineY = gripCenterY - (measureLabelPaint.descent() + measureLabelPaint.ascent()) * 0.5f
+        val labelBaselineY = centerY - (measureLabelPaint.descent() + measureLabelPaint.ascent()) * 0.5f
         val bmp = runCatching { iconProvider(window.packageName) }.getOrNull()
 
         return CachedTitlebarDrawEntry(
@@ -788,13 +847,14 @@ class WindowChromeOverlayManager(
             isFocused = isFocused,
             isMaximized = window.isMaximized,
             isSwapPreviewTarget = isSwap,
+            isWin11Theme = isWin11,
+            brandLogo = if (isWin11) win11LogoBitmap else glassLogoBitmap,
+            brandLogoRectF = brandLogoRectF,
             icon = bmp,
             initialChar = window.label.firstOrNull()?.uppercaseChar()?.toString() ?: "A",
             ellipsizedLabel = ellipsized,
             labelX = labelX,
             labelBaselineY = labelBaselineY,
-            gripX = gripX,
-            gripCenterY = gripCenterY,
             iconLeft = iconLeft,
             iconTop = iconTop,
             iconSize = iconSize,
@@ -992,6 +1052,10 @@ class WindowChromeOverlayManager(
         val COLOR_BTN_MIN_BG = 0x26FBBF24
         val COLOR_BTN_MAX_BG = 0x2472E8FF
         val COLOR_BTN_CLOSE_BG = 0x2EFF6B8A
+        val COLOR_WIN11_TEXT_MUTED = 0xFFAAAAAA.toInt()
+        val COLOR_WIN11_BTN_BG = 0x16FFFFFF
+        val COLOR_WIN11_CLOSE_RED = 0xFFE81123.toInt()
+        val COLOR_WIN11_CLOSE_IDLE = 0x26FFFFFF
 
         fun withAlpha(rgbHex: Int, alpha: Float): Int {
             val a = (alpha.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)

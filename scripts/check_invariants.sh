@@ -115,4 +115,15 @@ if git rev-parse --verify origin/canva-lite >/dev/null 2>&1; then
   fi
 fi
 
+# 10. Clean Exit XOS isolation & strictly 2 desktop themes (Windows 11 & Liquid Glass).
+if ! grep -q "prepareCleanExitImmediate" app/src/main/java/com/droiddesktop/launcher/daemon/DroidDesktopDaemonMain.kt || \
+   ! grep -q "restoreFreeformSettingsLocked" app/src/main/java/com/droiddesktop/launcher/daemon/DroidDesktopDaemonMain.kt; then
+  fail "Clean exit / freeform settings restoration missing in DroidDesktopDaemonMain.kt"
+elif ! grep -q 'WINDOWS_11("Windows 11"' app/src/main/java/com/droiddesktop/launcher/ui/theme/DesktopThemeMode.kt || \
+     ! grep -q 'LIQUID_GLASS("Liquid Glass"' app/src/main/java/com/droiddesktop/launcher/ui/theme/DesktopThemeMode.kt; then
+  fail "DesktopThemeMode must define WINDOWS_11 and LIQUID_GLASS themes"
+else
+  pass "Clean exit XOS override reset and 2-theme architecture verified"
+fi
+
 exit "$FAIL"

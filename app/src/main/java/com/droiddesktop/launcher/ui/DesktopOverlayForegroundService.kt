@@ -164,5 +164,12 @@ class DesktopOverlayForegroundService : Service() {
                 context.startForegroundService(intent)
             }
         }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, DesktopOverlayForegroundService::class.java)
+            runCatching {
+                context.stopService(intent)
+            }
+        }
     }
 }

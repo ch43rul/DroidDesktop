@@ -504,6 +504,92 @@ class LocalShellDaemonBridge(private val context: Context) {
     }
 
     /**
+     * Synchronously resets all DroidDesktop system overrides (DPI, 4 freeform global flags,
+     * animation scales, nav bar policy_control, system cursor, active freeform tasks, and IME)
+     * so switching back to XOS Launcher leaves zero desktop artifacts behind.
+     */
+    fun prepareCleanExitSync(
+        restoreImeId: String? = null,
+        timeoutMs: Long = CLEAN_EXIT_TIMEOUT_MS
+    ): Boolean {
+        if (destroyed || socketExecutor.isShutdown || !isReady) return false
+        val safeIme = restoreImeId?.takeIf { SystemSettingsPolicy.isValidImeId(it) }
+        val cmd = if (safeIme != null) {
+            "${DaemonProtocol.CMD_PREPARE_CLEAN_EXIT} $safeIme"
+        } else {
+            DaemonProtocol.CMD_PREPARE_CLEAN_EXIT
+        }
+        val future = runCatching {
+            socketExecutor.submit<String?> { sendLineSync(cmd) }
+        }.getOrNull() ?: return false
+        return runCatching {
+            val resp = future.get(timeoutMs.coerceAtLeast(100L), TimeUnit.MILLISECONDS)
+            resp != null && resp.startsWith(DaemonProtocol.RESP_OK)
+        }.onFailure {
+            future.cancel(true)
+        }.getOrDefault(false)
+    }
+
+    fun getSystemSetting(namespace: String, key: String, onResult: (String?) -> Unit) {
+        if (!SystemSettingsPolicy.isAllowedRead(namespace, key)) {
+            mainHandler.post { onResult(null) }
+            return
+        }
+        dispatchQuery(
+            command = "${DaemonProtocol.CMD_GET_SYS_SETTING} $namespace $key",
+            fallback = { null },
+            parser = { response ->
+                if (response.startsWith(DaemonProtocol.RESP_OK)) {
+                    response.removePrefix(DaemonProtocol.RESP_OK).trim().ifEmpty { null }
+                } else {
+                    null
+                }
+            },
+            onResult = onResult
+        )
+    }
+
+    fun setSystemSetting(
+        namespace: String,
+        key: String,
+        value: String,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        if (!SystemSettingsPolicy.isAllowedWrite(namespace, key, value)) {
+            if (onComplete != null) {
+                mainHandler.post { onComplete(false) }
+            }
+            return
+        }
+        dispatchCommand("${DaemonProtocol.CMD_SET_SYS_SETTING} $namespace $key ${value.trim()}") { resp ->
+            val ok = resp != null && resp.startsWith(DaemonProtocol.RESP_OK)
+            if (onComplete != null) {
+                mainHandler.post { onComplete(ok) }
+            }
+        }
+    }
+
+    fun setRadioState(
+        radio: String,
+        enabled: Boolean,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val flag = if (enabled) "1" else "0"
+        if (!SystemSettingsPolicy.isAllowedRadio(radio, flag)) {
+            if (onComplete != null) {
+                mainHandler.post { onComplete(false) }
+            }
+            return
+        }
+        dispatchCommand("${DaemonProtocol.CMD_SET_RADIO} $radio $flag") { resp ->
+            val ok = resp != null && resp.startsWith(DaemonProtocol.RESP_OK)
+            if (onComplete != null) {
+                mainHandler.post { onComplete(ok) }
+            }
+        }
+    }
+
+    /**
      * Closes the local TCP socket without shutting down the remote daemon process so it can
      * be reconnected later without Wireless Debugging.
      */
@@ -1056,6 +1142,7 @@ class LocalShellDaemonBridge(private val context: Context) {
         private const val COMMAND_READ_TIMEOUT_MS = 5000
         private const val SOCKET_CONNECT_FUTURE_TIMEOUT_MS = 4500L
         private const val CURSOR_RESTORE_TIMEOUT_MS = 250L
+        private const val CLEAN_EXIT_TIMEOUT_MS = 2500L
 
         private val HEX_DIGITS = "0123456789abcdef".toCharArray()
         private val SHELL_PROMPT_ONLY_REGEX = Regex("^\\S+\\s*[$#]$")

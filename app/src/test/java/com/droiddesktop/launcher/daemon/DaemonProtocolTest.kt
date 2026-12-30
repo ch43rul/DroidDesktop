@@ -261,4 +261,12 @@ class DaemonProtocolTest {
         assertEquals("SET_FAST_ANIMATIONS", DaemonProtocol.CMD_SET_FAST_ANIMATIONS)
         assertEquals("SET_NAV_BAR_HIDDEN", DaemonProtocol.CMD_SET_NAV_BAR_HIDDEN)
     }
+
+    @Test
+    fun cleanExitAndSystemSettingsCommands_haveStableWireTokens() {
+        assertEquals("PREPARE_CLEAN_EXIT", DaemonProtocol.CMD_PREPARE_CLEAN_EXIT)
+        assertEquals("GET_SYS_SETTING", DaemonProtocol.CMD_GET_SYS_SETTING)
+        assertEquals("SET_SYS_SETTING", DaemonProtocol.CMD_SET_SYS_SETTING)
+        assertEquals("SET_RADIO", DaemonProtocol.CMD_SET_RADIO)
+    }
 }

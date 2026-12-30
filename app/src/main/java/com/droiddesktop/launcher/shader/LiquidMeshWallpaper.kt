@@ -45,7 +45,9 @@ fun LiquidMeshWallpaper(
     modifier: Modifier = Modifier,
     shaderEngine: LiquidGlassShaderEngine,
     wallpaperMode: WallpaperMode,
-    customWallpaperUri: String? = null
+    customWallpaperUri: String? = null,
+    themeMode: com.droiddesktop.launcher.ui.theme.DesktopThemeMode =
+        com.droiddesktop.launcher.ui.theme.DesktopThemeMode.LIQUID_GLASS
 ) {
     val context = LocalContext.current
 
@@ -106,7 +108,7 @@ fun LiquidMeshWallpaper(
                     )
                 }
             } else {
-                StaticDefaultWallpaper(modifier = modifier)
+                StaticDefaultWallpaper(themeMode = themeMode, modifier = modifier)
             }
         }
 
@@ -144,15 +146,22 @@ fun LiquidMeshWallpaper(
         }
 
         WallpaperMode.LIQUID_MESH -> {
-            StaticDefaultWallpaper(modifier = modifier)
+            StaticDefaultWallpaper(themeMode = themeMode, modifier = modifier)
         }
     }
 }
 
 @Composable
-private fun StaticDefaultWallpaper(modifier: Modifier = Modifier) {
+private fun StaticDefaultWallpaper(
+    themeMode: com.droiddesktop.launcher.ui.theme.DesktopThemeMode,
+    modifier: Modifier = Modifier
+) {
+    val resId = when (themeMode) {
+        com.droiddesktop.launcher.ui.theme.DesktopThemeMode.WINDOWS_11 -> R.drawable.win11_bloom_wallpaper
+        com.droiddesktop.launcher.ui.theme.DesktopThemeMode.LIQUID_GLASS -> R.drawable.default_desktop_wallpaper
+    }
     Image(
-        painter = painterResource(id = R.drawable.default_desktop_wallpaper),
+        painter = painterResource(id = resId),
         contentDescription = null,
         contentScale = ContentScale.Crop,
         modifier = modifier.fillMaxSize()

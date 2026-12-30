@@ -52,7 +52,9 @@ data class DroidDesktopSettings(
     val silentKeyboardEnabled: Boolean = true,
     val appDpiScalingEnabled: Boolean = false,
     val appScalePreset: String = com.droiddesktop.launcher.daemon.AppScalePreset.OFF.name,
-    val hideNavBarEnabled: Boolean = false
+    val hideNavBarEnabled: Boolean = false,
+    val desktopThemeMode: com.droiddesktop.launcher.ui.theme.DesktopThemeMode =
+        com.droiddesktop.launcher.ui.theme.DesktopThemeMode.WINDOWS_11
 ) {
     val uiScale: Float
         get() = uiScalePercent.coerceIn(
@@ -214,6 +216,10 @@ class SettingsStore(
         update { prefs -> prefs[Keys.HIDE_NAV_BAR_ENABLED] = enabled }
     }
 
+    fun setDesktopThemeMode(mode: com.droiddesktop.launcher.ui.theme.DesktopThemeMode) {
+        update { prefs -> prefs[Keys.DESKTOP_THEME_MODE] = mode.name }
+    }
+
     private fun update(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
         scope.launch {
             dataStore.edit { prefs -> block(prefs) }
@@ -227,6 +233,12 @@ class SettingsStore(
         val appScalePresetName = com.droiddesktop.launcher.daemon.AppScalePreset
             .fromName(this[Keys.APP_SCALE_PRESET])
             .name
+        val savedThemeRaw = this[Keys.DESKTOP_THEME_MODE]
+        val desktopThemeMode = if (savedThemeRaw == null) {
+            com.droiddesktop.launcher.ui.theme.DesktopThemeMode.WINDOWS_11
+        } else {
+            com.droiddesktop.launcher.ui.theme.DesktopThemeMode.fromName(savedThemeRaw)
+        }
         return DroidDesktopSettings(
             glassQualityPreset = GlassQualityPreset.entries
                 .firstOrNull { it.name == presetName } ?: GlassQualityPreset.BALANCED,
@@ -256,7 +268,8 @@ class SettingsStore(
             silentKeyboardEnabled = this[Keys.SILENT_KEYBOARD_ENABLED] ?: true,
             appDpiScalingEnabled = this[Keys.APP_DPI_SCALING_ENABLED] ?: false,
             appScalePreset = appScalePresetName,
-            hideNavBarEnabled = this[Keys.HIDE_NAV_BAR_ENABLED] ?: false
+            hideNavBarEnabled = this[Keys.HIDE_NAV_BAR_ENABLED] ?: false,
+            desktopThemeMode = desktopThemeMode
         )
     }
 
@@ -319,6 +332,7 @@ class SettingsStore(
         val APP_DPI_SCALING_ENABLED = booleanPreferencesKey("app_dpi_scaling_enabled")
         val APP_SCALE_PRESET = stringPreferencesKey("app_scale_preset_v1")
         val HIDE_NAV_BAR_ENABLED = booleanPreferencesKey("hide_nav_bar_enabled")
+        val DESKTOP_THEME_MODE = stringPreferencesKey("desktop_theme_mode_v1")
     }
 
     companion object {
@@ -328,10 +342,10 @@ class SettingsStore(
         const val UI_SCALE_STEP_PERCENT = 5
 
         private const val PACKAGE_DELIMITER = "\n"
-        private const val MIN_SENSITIVITY = 0.2f
-        private const val MAX_SENSITIVITY = 4.0f
-        private const val MIN_ACCELERATION = 0.5f
-        private const val MAX_ACCELERATION = 3.0f
+        const val MIN_SENSITIVITY = 0.2f
+        const val MAX_SENSITIVITY = 4.0f
+        const val MIN_ACCELERATION = 0.5f
+        const val MAX_ACCELERATION = 3.0f
         private const val MIN_EDGE_SCROLL_DP = 12f
         private const val MAX_EDGE_SCROLL_DP = 80f
     }
